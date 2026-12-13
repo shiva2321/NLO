@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
-fn write_ppm(path: &Path, engine: &CpuTransport, rad: &[f32], sc: &SceneFields, exposure: f32) -> std::io::Result<()> {
+fn render_rgb_bytes(engine: &CpuTransport, rad: &[f32], sc: &SceneFields, exposure: f32) -> Vec<u8> {
     let h = sc.height;
     let w = sc.width;
     let hw = h * w;
@@ -21,8 +21,6 @@ fn write_ppm(path: &Path, engine: &CpuTransport, rad: &[f32], sc: &SceneFields, 
     let mut vol_tmp = vec![0.0f32; if sc.phase_g.abs() < 1e-6 { 3 * hw } else { engine.num_dirs * 3 * hw }];
     engine.compute_sources(rad, sc, &mut wall_rad, &mut vol_tmp);
 
-    let mut f = File::create(path)?;
-    writeln!(f, "P6\n{w} {h}\n255")?;
     let mut bytes = Vec::with_capacity(hw * 3);
     for p in 0..hw {
         let sol = sc.solid[p];
@@ -35,7 +33,77 @@ fn write_ppm(path: &Path, engine: &CpuTransport, rad: &[f32], sc: &SceneFields, 
             bytes.push((ldr * 255.0).round() as u8);
         }
     }
-    f.write_all(&bytes)
+    bytes
+}
+
+fn crc32_ieee(tag: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in tag.iter().chain(data.iter()) {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32_ieee(tag, data).to_be_bytes());
+}
+
+fn write_png_rgb24(path: &Path, w: usize, h: usize, rgb: &[u8]) -> std::io::Result<()> {
+    let mut raw = Vec::with_capacity(h * (1 + w * 3));
+    for y in 0..h {
+        raw.push(0u8); // filter type 0 (None)
+        raw.extend_from_slice(&rgb[y * w * 3..(y + 1) * w * 3]);
+    }
+
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.extend_from_slice(&[0x78u8, 0x01u8]);
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let chunk_len = (raw.len() - pos).min(65535);
+        let bfinal = if pos + chunk_len == raw.len() { 1u8 } else { 0u8 };
+        let l16 = chunk_len as u16;
+        zlib.push(bfinal);
+        zlib.extend_from_slice(&l16.to_le_bytes());
+        zlib.extend_from_slice(&(!l16).to_le_bytes());
+        zlib.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+    }
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for &b in &raw {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8u8, 2u8, 0u8, 0u8, 0u8]);
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &zlib);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    File::create(path)?.write_all(&png)
+}
+
+fn write_image(path: &Path, engine: &CpuTransport, rad: &[f32], sc: &SceneFields, exposure: f32) -> std::io::Result<()> {
+    let rgb = render_rgb_bytes(engine, rad, sc, exposure);
+    let is_png = path.extension().and_then(|e| e.to_str()).map_or(false, |e| e.eq_ignore_ascii_case("png"));
+    if is_png {
+        write_png_rgb24(path, sc.width, sc.height, &rgb)
+    } else {
+        let mut f = File::create(path)?;
+        writeln!(f, "P6\n{} {}\n255", sc.width, sc.height)?;
+        f.write_all(&rgb)
+    }
 }
 
 fn main() {
@@ -83,9 +151,9 @@ fn main() {
             final_rad = r_fg.radiance;
         }
         let cpu_eng = CpuTransport::new(h, h, d, 1.0);
-        if let Some(out_ppm) = args.get(5) {
-            write_ppm(Path::new(out_ppm), &cpu_eng, &final_rad, &sc, 1.2).expect("PPM write failed");
-            println!("Wrote PPM render to {out_ppm}");
+        if let Some(out_img) = args.get(5) {
+            write_image(Path::new(out_img), &cpu_eng, &final_rad, &sc, 1.2).expect("Image write failed");
+            println!("Wrote image render to {out_img}");
         }
     } else {
         let cpu_eng = CpuTransport::new(h, h, d, 1.0);
