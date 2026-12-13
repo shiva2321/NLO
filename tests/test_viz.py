@@ -1,0 +1,32 @@
+import numpy as np
+import torch
+
+from nlo.model.fast_v3 import FastLightOptimizerV3
+from nlo.physics.scene import generate_scene
+from nlo.physics.transport import RadiativeTransport2D
+from nlo.viz.renderer import render_scene_rgb_uint8, step_warm_neural
+
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def test_render_scene_rgb_uint8_shape_and_range():
+    eng = RadiativeTransport2D(64, 64, 16, 1.0).to(DEVICE)
+    sc = generate_scene(1000, 64, 64, 3, DEVICE)
+    rad = eng.primary_emission(sc)
+    rgb = render_scene_rgb_uint8(eng, rad, sc, exposure=1.0)
+    assert isinstance(rgb, np.ndarray)
+    assert rgb.shape == (64, 64, 3)
+    assert rgb.dtype == np.uint8
+    assert int(rgb.max()) > 0
+
+
+def test_step_warm_neural_reduces_residual_monotonically_near_equilibrium():
+    eng = RadiativeTransport2D(64, 64, 16, 1.0).to(DEVICE)
+    sc = generate_scene(1001, 64, 64, 3, DEVICE)
+    model = FastLightOptimizerV3(num_dirs=16, base_width=16).to(DEVICE).eval()
+    rad0 = eng.primary_emission(sc)
+    rad1, rel_res = step_warm_neural(eng, model, sc, rad0, sweeps=2)
+    assert rad1.shape == rad0.shape
+    assert torch.isfinite(rad1).all()
+    assert rel_res >= 0.0

@@ -214,3 +214,32 @@ def test_scene_generator_disjoint_and_deterministic():
     assert torch.equal(s1.solid, s2.solid)
     assert torch.equal(s1.vol_emission, s2.vol_emission)
     assert not torch.equal(s1.solid, s3.solid)
+
+
+def test_transport_sweep_autograd_matches_finite_differences():
+    """Verify FastSweep custom adjoint gradient matches finite differences on scene radiation."""
+    H, W, D, C = 24, 24, 8, 2
+    engine = RadiativeTransport2D(height=H, width=W, num_dirs=D, step_size=1.0).to(DEVICE)
+    scene = generate_scene(seed=1005, height=H, width=W, channels=C, device=DEVICE)
+    scene.phase_g = 0.0
+
+    gen = torch.Generator(device=DEVICE).manual_seed(11)
+    rad = (torch.rand((1, D, C, H, W), generator=gen, device=DEVICE) * 0.5).requires_grad_(True)
+    weights = torch.randn((1, D, C, H, W), generator=gen, device=DEVICE)
+
+    out = engine.step_source_iteration(rad, scene)
+    loss = (out * weights).sum()
+    loss.backward()
+    analytic_grad = rad.grad.detach()
+
+    # Check random entries with central finite differences (linear in rad -> eps=0.5 avoids float32 cancellation)
+    eps = 0.5
+    for idx_pos in [(0, 0, 0, 10, 10), (0, 3, 1, 12, 14), (0, 5, 0, 15, 8)]:
+        delta = torch.zeros_like(rad)
+        delta[idx_pos] = eps
+        with torch.no_grad():
+            lp = (engine.step_source_iteration(rad.detach() + delta, scene) * weights).sum().item()
+            lm = (engine.step_source_iteration(rad.detach() - delta, scene) * weights).sum().item()
+        fd = (lp - lm) / (2.0 * eps)
+        ag = analytic_grad[idx_pos].item()
+        assert math.isclose(ag, fd, rel_tol=1e-3, abs_tol=1e-4), f"Grad mismatch at {idx_pos}: {ag} vs {fd}"

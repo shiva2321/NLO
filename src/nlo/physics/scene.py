@@ -38,8 +38,8 @@ def generate_scene(
     base_alb = 0.75 if high_albedo else 0.45
     albedo[:, :, :, :] = base_alb + 0.17 * torch.rand((1, channels, 1, 1), generator=gen)
     # Left wall warm/red tint, right wall cool/blue tint with randomized saturation
-    left_color = torch.tensor([0.92, 0.25, 0.20]) if channels == 3 else torch.tensor([0.85])
-    right_color = torch.tensor([0.20, 0.40, 0.92]) if channels == 3 else torch.tensor([0.85])
+    left_color = torch.tensor([0.92, 0.25, 0.20]) if channels == 3 else torch.full((channels,), 0.85)
+    right_color = torch.tensor([0.20, 0.40, 0.92]) if channels == 3 else torch.full((channels,), 0.85)
     if torch.rand((1,), generator=gen).item() < 0.7:
         albedo[0, :, :, :2] = left_color.view(channels, 1, 1)
         albedo[0, :, :, -2:] = right_color.view(channels, 1, 1)
@@ -83,8 +83,8 @@ def generate_scene(
         power = float(torch.rand((1,), generator=gen).item() * 4.0 + 1.5)
         if idx == 0 and torch.rand((1,), generator=gen).item() < 0.5:
             # Ceiling area strip light
-            lx = int(torch.randint(10, width - 20, (1,), generator=gen).item())
-            lw = int(torch.randint(8, 16, (1,), generator=gen).item())
+            lw = int(torch.randint(max(3, width // 8), max(4, width // 4) + 1, (1,), generator=gen).item())
+            lx = int(torch.randint(4, max(5, width - lw - 4), (1,), generator=gen).item())
             wall_emission[0, :, :2, lx : lx + lw] = (color * power).view(channels, 1, 1)
         else:
             # Volumetric glowing lamp placed in non-solid region (carving air if needed)

@@ -29,6 +29,40 @@ class SceneFields:
         return int(self.albedo.shape[1])
 
 
+class _FastIsotropicSweep(torch.autograd.Function):
+    """Exact ray sweep forward + contention-free pre-indexed adjoint backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        emit_hw: torch.Tensor,
+        T_before: torch.Tensor,
+        idx_flat: torch.Tensor,
+        rev_idx_flat: torch.Tensor,
+        dims: tuple[int, int, int, int, int, int, int],
+    ) -> torch.Tensor:
+        B, D, C, H, W, S, max_deg = dims
+        HW = H * W
+        pad_zero = torch.zeros((1, B, C), device=emit_hw.device, dtype=emit_hw.dtype)
+        emit_pad = torch.cat([emit_hw, pad_zero], dim=0)  # (HW+1, B, C)
+        e = emit_pad[idx_flat].view(D, H, W, S, B, C)
+        ctx.save_for_backward(T_before, rev_idx_flat)
+        ctx.dims = dims
+        return (T_before * e).sum(dim=3).permute(3, 0, 4, 1, 2).contiguous()
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        T_before, rev_idx_flat = ctx.saved_tensors
+        B, D, C, H, W, S, max_deg = ctx.dims
+        HW = H * W
+        go = grad_out.permute(1, 3, 4, 0, 2).unsqueeze(3)  # (D, H, W, 1, B, C)
+        contrib_grad = (T_before * go).reshape(D * H * W * S, B * C)
+        zero_pad = torch.zeros((1, B * C), device=contrib_grad.device, dtype=contrib_grad.dtype)
+        cg_pad = torch.cat([contrib_grad, zero_pad], dim=0)
+        g_emit_hw = cg_pad[rev_idx_flat].view(HW, max_deg, B, C).sum(dim=1)
+        return g_emit_hw, None, None, None, None
+
+
 class RadiativeTransport2D(nn.Module):
     """Exact 1-bounce 2D discrete-ordinates ray sweep and local bounce operator.
 
@@ -77,14 +111,32 @@ class RadiativeTransport2D(nn.Module):
         sample_y = torch.floor(ys - steps * dy).to(torch.long)
 
         in_bounds = (sample_x >= 0) & (sample_x < width) & (sample_y >= 0) & (sample_y < height)
-        # Store indices in (D, H, W, S) layout so ray step S is inner-adjacent
         flat_idx = torch.where(
             in_bounds,
             sample_y.clamp(0, height - 1) * width + sample_x.clamp(0, width - 1),
             torch.full_like(sample_x, height * width),
         ).permute(0, 2, 3, 1).contiguous()
         self.register_buffer("flat_idx_dhws", flat_idx)          # (D, H, W, S)
+        self.register_buffer("flat_idx_1d", flat_idx.reshape(-1))
         self.register_buffer("step1_idx", flat_idx[:, :, :, 0])  # (D, H, W)
+
+        # Build reverse gather index table for contention-free exact adjoint backward
+        HW = height * width
+        total_rays = num_dirs * HW * self.max_steps
+        valid_src = torch.nonzero(self.flat_idx_1d < HW, as_tuple=False).squeeze(-1)
+        valid_q = self.flat_idx_1d[valid_src]
+        order = torch.argsort(valid_q)
+        sorted_q = valid_q[order]
+        sorted_src = valid_src[order]
+        counts = torch.bincount(sorted_q, minlength=HW)
+        self.rev_max_deg = int(counts.max().item()) if counts.numel() > 0 else 1
+        offsets = torch.zeros(HW + 1, dtype=torch.long)
+        offsets[1:] = torch.cumsum(counts, dim=0)
+        q_ids = torch.repeat_interleave(torch.arange(HW, dtype=torch.long), counts)
+        pos_in_row = torch.arange(sorted_src.numel(), dtype=torch.long) - offsets[q_ids]
+        rev_idx = torch.full((HW, self.rev_max_deg), total_rays, dtype=torch.long)
+        rev_idx[q_ids, pos_in_row] = sorted_src
+        self.register_buffer("rev_idx_flat", rev_idx.reshape(-1))
 
     def phase_matrix(self, g: float, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         """Compute normalized 2D Henyey-Greenstein / Poisson phase matrix P[d_out, d_in]."""
@@ -149,33 +201,51 @@ class RadiativeTransport2D(nn.Module):
         B, D, C, H, W = vol_source.shape
         HW = H * W
 
-        sigma_t = (scene.sigma_a + scene.sigma_s) * (1.0 - scene.solid)
-        trans_cell, beta_cell = self._exp_integrator(sigma_t, self.step_size)
-        trans_cell = trans_cell * (1.0 - scene.solid)
+        with torch.no_grad():
+            sigma_t = (scene.sigma_a + scene.sigma_s) * (1.0 - scene.solid)
+            trans_cell, beta_cell = self._exp_integrator(sigma_t, self.step_size)
+            trans_cell = trans_cell * (1.0 - scene.solid)
 
-        # Fast isotropic path: local emission is direction-independent -> single packed gather
+        # Fast isotropic path: single packed gather + contention-free custom adjoint
         if abs(scene.phase_g) < 1e-6:
             local_emit = scene.solid * wall_radiosity + (1.0 - scene.solid) * (vol_source[:, 0] * beta_cell)
+            emit_hw = local_emit.view(B, C, HW).permute(2, 0, 1).contiguous()  # (HW, B, C)
+
+            if self.dir_chunk == D:
+                with torch.no_grad():
+                    pad_t = torch.cat(
+                        [
+                            trans_cell.view(B, C, HW).permute(2, 0, 1),
+                            torch.ones((1, B, C), device=trans_cell.device, dtype=trans_cell.dtype),
+                        ],
+                        dim=0,
+                    )
+                    t_m = pad_t[self.flat_idx_1d].view(D, H, W, self.max_steps, B, C)
+                    ones_head = torch.ones((D, H, W, 1, B, C), device=t_m.device, dtype=t_m.dtype)
+                    T_before = torch.cumprod(torch.cat([ones_head, t_m[..., :-1, :, :]], dim=3), dim=3)
+                return _FastIsotropicSweep.apply(
+                    emit_hw,
+                    T_before,
+                    self.flat_idx_1d,
+                    self.rev_idx_flat,
+                    (B, D, C, H, W, self.max_steps, self.rev_max_deg),
+                )
+
             pad_t = torch.cat(
                 [trans_cell.view(B, C, HW).permute(2, 0, 1), torch.ones((1, B, C), device=trans_cell.device, dtype=trans_cell.dtype)],
                 dim=0,
             )
-            pad_e = torch.cat(
-                [local_emit.view(B, C, HW).permute(2, 0, 1), torch.zeros((1, B, C), device=local_emit.device, dtype=local_emit.dtype)],
-                dim=0,
-            )
-            packed = torch.cat([pad_t, pad_e], dim=-1).contiguous()  # (HW+1, B, 2C)
-
+            pad_e = torch.cat([emit_hw, torch.zeros((1, B, C), device=emit_hw.device, dtype=emit_hw.dtype)], dim=0)
             out_rad = torch.empty((B, D, C, H, W), device=vol_source.device, dtype=vol_source.dtype)
             for d0 in range(0, D, self.dir_chunk):
                 d1 = min(d0 + self.dir_chunk, D)
                 dc = d1 - d0
                 idx_flat = self.flat_idx_dhws[d0:d1].reshape(-1)
-                g = packed[idx_flat].view(dc, H, W, self.max_steps, B, 2 * C)
-                t_m = g[..., :C]
-                e_m = g[..., C:]
-                ones_head = torch.ones((dc, H, W, 1, B, C), device=t_m.device, dtype=t_m.dtype)
-                T_before = torch.cumprod(torch.cat([ones_head, t_m[..., :-1, :, :]], dim=3), dim=3)
+                with torch.no_grad():
+                    t_m = pad_t[idx_flat].view(dc, H, W, self.max_steps, B, C)
+                    ones_head = torch.ones((dc, H, W, 1, B, C), device=t_m.device, dtype=t_m.dtype)
+                    T_before = torch.cumprod(torch.cat([ones_head, t_m[..., :-1, :, :]], dim=3), dim=3)
+                e_m = pad_e[idx_flat].view(dc, H, W, self.max_steps, B, C)
                 out_rad[:, d0:d1] = (T_before * e_m).sum(dim=3).permute(3, 0, 4, 1, 2)
             return out_rad
 
@@ -194,8 +264,6 @@ class RadiativeTransport2D(nn.Module):
             [vol_scale.view(B, C, HW).permute(2, 0, 1), torch.zeros((1, B, C), device=vol_scale.device, dtype=vol_scale.dtype)],
             dim=0,
         )
-        packed_spatial = torch.cat([pad_t, pad_w, pad_vs], dim=-1).contiguous()
-
         vol_flat = torch.cat(
             [vol_source.view(B, D, C, HW), torch.zeros((B, D, C, 1), device=vol_source.device, dtype=vol_source.dtype)],
             dim=-1,
@@ -206,18 +274,19 @@ class RadiativeTransport2D(nn.Module):
             d1 = min(d0 + self.dir_chunk, D)
             dc = d1 - d0
             idx = self.flat_idx_dhws[d0:d1]
-            g = packed_spatial[idx.reshape(-1)].view(dc, H, W, self.max_steps, B, 3 * C)
-            t_m = g[..., :C]
-            w_m = g[..., C : 2 * C]
-            vs_m = g[..., 2 * C :]
+            idx_flat = idx.reshape(-1)
+            with torch.no_grad():
+                t_m = pad_t[idx_flat].view(dc, H, W, self.max_steps, B, C)
+                ones_head = torch.ones((dc, H, W, 1, B, C), device=t_m.device, dtype=t_m.dtype)
+                T_before = torch.cumprod(torch.cat([ones_head, t_m[..., :-1, :, :]], dim=3), dim=3)
+            w_m = pad_w[idx_flat].view(dc, H, W, self.max_steps, B, C)
+            vs_m = pad_vs[idx_flat].view(dc, H, W, self.max_steps, B, C)
 
             idx_v = idx.view(1, dc, 1, H * W * self.max_steps).expand(B, dc, C, -1)
             v_m = torch.gather(vol_flat[:, d0:d1], dim=-1, index=idx_v).view(B, dc, C, H, W, self.max_steps)
             v_m = v_m.permute(1, 3, 4, 5, 0, 2)
 
             e_m = w_m + vs_m * v_m
-            ones_head = torch.ones((dc, H, W, 1, B, C), device=t_m.device, dtype=t_m.dtype)
-            T_before = torch.cumprod(torch.cat([ones_head, t_m[..., :-1, :, :]], dim=3), dim=3)
             out_rad[:, d0:d1] = (T_before * e_m).sum(dim=3).permute(3, 0, 4, 1, 2)
         return out_rad
 
