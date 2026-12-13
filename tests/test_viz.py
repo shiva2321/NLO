@@ -4,6 +4,7 @@ import torch
 from nlo.model.fast_v3 import FastLightOptimizerV3
 from nlo.physics.scene import generate_scene
 from nlo.physics.transport import RadiativeTransport2D
+from nlo.viz.presets import PRESET_NAMES, build_preset_scene
 from nlo.viz.renderer import render_scene_rgb_uint8, step_warm_neural
 
 
@@ -30,3 +31,13 @@ def test_step_warm_neural_reduces_residual_monotonically_near_equilibrium():
     assert rad1.shape == rad0.shape
     assert torch.isfinite(rad1).all()
     assert rel_res >= 0.0
+
+
+def test_presets_construct_valid_scenes_across_resolutions():
+    for name in PRESET_NAMES:
+        for H in (64, 128):
+            sc = build_preset_scene(name, height=H, width=H, device=DEVICE)
+            assert sc.solid.shape == (1, 1, H, W := H)
+            assert sc.vol_emission.max().item() + sc.wall_emission.max().item() > 0.0
+            assert torch.isfinite(sc.albedo).all()
+            assert (sc.solid >= 0.0).all() and (sc.solid <= 1.0).all()

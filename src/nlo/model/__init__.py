@@ -19,6 +19,13 @@ from nlo.model.fast_v3 import (
     solve_v3_iterative,
     solve_v3_precond_anderson,
 )
+from nlo.model.ufno_fgmres import (
+    SpectralLightPreconditioner,
+    UFNOOpticalCache,
+    prepare_ufno_cache,
+    solve_gmres,
+    solve_fgmres,
+)
 
 __all__ = [
     "NeuralLightOptimizer",
@@ -34,4 +41,9 @@ __all__ = [
     "prepare_scene_cache",
     "solve_v3_iterative",
     "solve_v3_precond_anderson",
+    "SpectralLightPreconditioner",
+    "UFNOOpticalCache",
+    "prepare_ufno_cache",
+    "solve_gmres",
+    "solve_fgmres",
 ]
