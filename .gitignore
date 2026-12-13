@@ -8,3 +8,5 @@ build/
 results/*/checkpoints/
 results/*/plots/*.png
 .venv/
+target/
+*.ppm

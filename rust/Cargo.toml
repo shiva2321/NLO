@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nlo_core",
+    "crates/nlo_cuda",
+    "crates/nlo_cli",
+]
+exclude = [
+    "crates/nlo_py",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

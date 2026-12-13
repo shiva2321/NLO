@@ -41,3 +41,35 @@ def test_presets_construct_valid_scenes_across_resolutions():
             assert sc.vol_emission.max().item() + sc.wall_emission.max().item() > 0.0
             assert torch.isfinite(sc.albedo).all()
             assert (sc.solid >= 0.0).all() and (sc.solid <= 1.0).all()
+
+
+def test_interactive_studio_headless_rust_and_pytorch():
+    import tkinter as tk
+    from nlo.viz.interactive import InteractiveLightApp
+
+    try:
+        app = InteractiveLightApp()
+    except tk.TclError:
+        import pytest
+        pytest.skip("Tk display unavailable in headless environment")
+
+    try:
+        app.root.withdraw()
+        app.sweeps_var.set(4)
+        rel_r, sw_r, tag_r = app._solve_frame()
+        assert torch.isfinite(app.rad).all()
+        assert sw_r == 4
+        assert rel_r >= 0.0
+
+        app.res_var.set("128x128 (D=32) HQ")
+        app._on_res_change()
+        rel_128, sw_128, _ = app._solve_frame()
+        assert app.rad.shape == (1, 32, 3, 128, 128)
+        assert torch.isfinite(app.rad).all() and sw_128 == 4 and rel_128 >= 0.0
+
+        app.backend_var.set("PyTorch")
+        rel_pt, sw_pt, tag_pt = app._solve_frame()
+        assert tag_pt in ("CUDA", "PyTorch")
+        assert torch.isfinite(app.rad).all() and sw_pt == 4 and rel_pt >= 0.0
+    finally:
+        app.root.destroy()

@@ -1,0 +1,8 @@
+[package]
+name = "nlo_core"
+version = "0.1.0"
+edition = "2021"
+description = "From-scratch pure-Rust radiative transport, FFT/U-FNO preconditioner, Krylov solvers, and inverse optimization"
+
+[dependencies]
+rayon = "1.10"

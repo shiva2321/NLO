@@ -1,0 +1,15 @@
+[package]
+name = "nlo_rs"
+version = "0.1.0"
+edition = "2021"
+description = "PyO3/NumPy native Rust CPU & CUDA extension for Neural Light Optimizer"
+
+[lib]
+name = "nlo_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module"] }
+numpy = "0.24"
+nlo_core = { path = "../nlo_core" }
+nlo_cuda = { path = "../nlo_cuda" }

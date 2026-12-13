@@ -1,0 +1,9 @@
+[package]
+name = "nlo_cli"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone native Rust+CUDA Neural Light Optimizer CLI and benchmark runner"
+
+[dependencies]
+nlo_core = { path = "../nlo_core" }
+nlo_cuda = { path = "../nlo_cuda" }

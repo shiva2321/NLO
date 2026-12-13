@@ -1,0 +1,15 @@
+[package]
+name = "nlo_cuda"
+version = "0.1.0"
+edition = "2021"
+description = "System & kernel-level Rust CUDA driver backend with fused transport, U-FNO, Krylov, and adjoint kernels"
+
+[dependencies]
+cudarc = { version = "0.19", default-features = false, features = [
+    "std",
+    "driver",
+    "nvrtc",
+    "cuda-13030",
+    "dynamic-loading",
+] }
+nlo_core = { path = "../nlo_core" }

@@ -36,9 +36,11 @@ class UFNOTrainConfig:
     grad_clip: float = 1.0
     seed: int = 601
     val_eval_every: int = 200
+    aniso_prob: float = 0.0
+    max_phase_g: float = 0.70
 
 
-def _stack_scenes(scenes: list[SceneFields]) -> SceneFields:
+def _stack_scenes(scenes: list[SceneFields], phase_g: float = 0.0) -> SceneFields:
     return SceneFields(
         solid=torch.cat([s.solid for s in scenes], dim=0),
         albedo=torch.cat([s.albedo for s in scenes], dim=0),
@@ -46,7 +48,7 @@ def _stack_scenes(scenes: list[SceneFields]) -> SceneFields:
         sigma_a=torch.cat([s.sigma_a for s in scenes], dim=0),
         sigma_s=torch.cat([s.sigma_s for s in scenes], dim=0),
         vol_emission=torch.cat([s.vol_emission for s in scenes], dim=0),
-        phase_g=0.0,
+        phase_g=float(phase_g),
     )
 
 
@@ -67,6 +69,7 @@ def _fresh_item(
     train_pool: list[int],
     engine: RadiativeTransport2D,
     device: torch.device,
+    phase_g: float = 0.0,
 ) -> tuple[SceneFields, torch.Tensor]:
     seed = rng.choice(train_pool)
     sc = generate_scene(
@@ -77,7 +80,7 @@ def _fresh_item(
         device=device,
         high_albedo=(rng.random() < 0.85),
     )
-    sc.phase_g = 0.0
+    sc.phase_g = float(phase_g)
     with torch.no_grad():
         b = engine.primary_emission(sc)
         bn = float(b.norm().item()) + 1e-8
@@ -90,14 +93,17 @@ def _eval_val_sweeps(
     engine: RadiativeTransport2D,
     val_count: int = 25,
     device: torch.device | str = "cuda",
+    aniso_eval: bool = False,
 ) -> tuple[float, float, float]:
     """Evaluate strictly on disjoint VAL_SEEDS: return (mean_sweeps_1e3, mean_ms_1e3, mean_res4)."""
     sweeps_list: list[int] = []
     ms_list: list[float] = []
     res4_list: list[float] = []
     model.eval()
-    for s in list(VAL_SEEDS[:val_count]):
+    for idx, s in enumerate(list(VAL_SEEDS[:val_count])):
         sc = generate_scene(seed=s, height=engine.height, width=engine.width, channels=3, device=device)
+        if aniso_eval and idx % 3 == 2:
+            sc.phase_g = 0.55
         r_thr = solve_fgmres(engine, model, sc, max_sweeps=40, tol=1e-3)
         sweeps_list.append(r_thr.sweeps)
         ms_list.append(r_thr.elapsed_ms)
@@ -148,13 +154,17 @@ def train_ufno_operator(
 
     for step in range(1, cfg.steps + 1):
         model.train()
-        batch_items = [_fresh_item(rng, train_pool, engine, device) for _ in range(n_fresh)]
+        batch_g = 0.0
+        if cfg.aniso_prob > 0.0 and rng.random() < cfg.aniso_prob:
+            batch_g = rng.uniform(0.15, cfg.max_phase_g)
+
+        batch_items = [_fresh_item(rng, train_pool, engine, device, phase_g=batch_g) for _ in range(n_fresh)]
         if n_tail > 0:
             tail_indices = rng.sample(range(cfg.pool_size), n_tail)
             batch_items.extend([pool[i] for i in tail_indices])
 
         scenes = [it[0] for it in batch_items]
-        scene_b = _stack_scenes(scenes)
+        scene_b = _stack_scenes(scenes, phase_g=batch_g)
         zero_b = _zero_emission_scene(scene_b)
         b_unit = torch.cat([it[1] for it in batch_items], dim=0).view(cfg.batch_size, N)
 
@@ -231,7 +241,9 @@ def train_ufno_operator(
                 "elapsed_s": elapsed,
             }
             if step % cfg.val_eval_every == 0 or step == cfg.steps:
-                val_sw, val_ms, val_r4 = _eval_val_sweeps(ema_model, engine, val_count=25, device=device)
+                val_sw, val_ms, val_r4 = _eval_val_sweeps(
+                    ema_model, engine, val_count=25, device=device, aniso_eval=(cfg.aniso_prob > 0.0)
+                )
                 rec["val_sweeps_1e3"] = val_sw
                 rec["val_ms_1e3"] = val_ms
                 rec["val_res4"] = val_r4

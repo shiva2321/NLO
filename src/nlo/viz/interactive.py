@@ -22,14 +22,24 @@ from nlo.physics.transport import RadiativeTransport2D, SceneFields
 from nlo.viz.presets import PRESET_NAMES, build_preset_scene
 from nlo.viz.renderer import render_scene_rgb_uint8, step_warm_neural
 
+try:
+    import nlo_rs
+except ImportError:
+    nlo_rs = None
+
+
+def _resolve_checkpoint(path: Path, fallback: str) -> Path:
+    return path if path.exists() else Path(fallback)
+
 
 class InteractiveLightApp:
     """Interactive Tkinter RTX 3060 Studio for live GI, spoke-free 128x128 rendering, and inverse lighting."""
 
     def __init__(
         self,
-        checkpoint_path: str | Path = "results/exp_006_ufno_fgmres/checkpoints/ufno_w16_m5_k5.pt",
+        checkpoint_path: str | Path = "results/exp_007_ufno_plus/checkpoints/ufno_plus_w16_m5_aniso.pt",
         v3_checkpoint_path: str | Path = "results/exp_005_fast_v3/checkpoints/v3_w16_k5_ema.pt",
+        nlom_path: str | Path = "results/exp_007_ufno_plus/ufno_plus.nlom",
     ) -> None:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.H = 64
@@ -40,7 +50,13 @@ class InteractiveLightApp:
 
         self.ufno_model: SpectralLightPreconditioner | None = None
         self.v3_model: FastLightOptimizerV3 | None = None
-        self._load_models(Path(checkpoint_path), Path(v3_checkpoint_path))
+        ckpt_resolved = _resolve_checkpoint(Path(checkpoint_path), "results/exp_006_ufno_fgmres/checkpoints/ufno_w16_m5_k5.pt")
+        self._load_models(ckpt_resolved, Path(v3_checkpoint_path))
+
+        self.rust_cuda = None
+        if nlo_rs is not None and self.device.type == "cuda":
+            nlom_p = Path(nlom_path)
+            self.rust_cuda = nlo_rs.RustCudaSolver(str(nlom_p) if nlom_p.exists() else None, 0)
 
         self.engine = self._make_engine(self.H, self.W, self.D)
         self.seed_idx = 0
@@ -75,6 +91,13 @@ class InteractiveLightApp:
         res_row.pack(fill="x", pady=(2, 4))
         for rmode in ["64x64 (D=16)", "128x128 (D=32) HQ"]:
             ttk.Radiobutton(res_row, text=rmode, variable=self.res_var, value=rmode, command=self._on_res_change).pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Label(ctrl, text="Compute Engine", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        self.backend_var = tk.StringVar(value="Rust+CUDA (Fast)" if self.rust_cuda is not None else "PyTorch")
+        eng_row = ttk.Frame(ctrl)
+        eng_row.pack(fill="x", pady=(2, 4))
+        for bname in (["Rust+CUDA (Fast)", "PyTorch"] if self.rust_cuda is not None else ["PyTorch"]):
+            ttk.Radiobutton(eng_row, text=bname, variable=self.backend_var, value=bname, command=self._reset_accum).pack(side=tk.LEFT, padx=(0, 6))
 
         ttk.Separator(ctrl, orient="horizontal").pack(fill="x", pady=4)
         ttk.Label(ctrl, text="Solver Mode", font=("Segoe UI", 10, "bold")).pack(anchor="w")
@@ -270,19 +293,44 @@ class InteractiveLightApp:
             self.scene.sigma_a[:, :, gy - r : gy + r + 1, gx - r : gx + r + 1] = 0.0
         self._reset_accum()
 
-    def _tick(self) -> None:
-        t0 = time.perf_counter()
+    def _scene_numpy(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+        sc = self.scene
+        return (
+            np.ascontiguousarray(sc.solid[0, 0].detach().cpu().numpy(), dtype=np.float32),
+            np.ascontiguousarray(sc.albedo[0].detach().cpu().numpy(), dtype=np.float32),
+            np.ascontiguousarray(sc.wall_emission[0].detach().cpu().numpy(), dtype=np.float32),
+            np.ascontiguousarray(sc.sigma_a[0].detach().cpu().numpy(), dtype=np.float32),
+            np.ascontiguousarray(sc.sigma_s[0].detach().cpu().numpy(), dtype=np.float32),
+            np.ascontiguousarray(sc.vol_emission[0].detach().cpu().numpy(), dtype=np.float32),
+            float(sc.phase_g),
+        )
+
+    def _solve_frame(self) -> tuple[float, int, str]:
         self.scene.phase_g = float(self.g_var.get())
         mode = self.solver_var.get()
         sweeps = max(2, int(self.sweeps_var.get()))
+        phase = ((self.frame_idx * 0.6180339887) % 1.0) * (2.0 * math.pi / self.D) if (self.aa_var.get() and mode != "Reference (60 sw)") else 0.0
+        self.frame_idx += 1
+
+        rust_map = {
+            "U-FNO + FGMRES (90K)": ("ufno_fgmres", sweeps, None),
+            "GMRES": ("gmres", sweeps, None),
+            "BiCGSTAB": ("bicgstab", sweeps, None),
+            "Anderson (m=5)": ("anderson", sweeps, None),
+            "Source Iteration": ("source_iter", sweeps, None),
+            "Reference (60 sw)": ("gmres", 60, 1e-6),
+        }
+
+        if self.rust_cuda is not None and self.backend_var.get().startswith("Rust") and mode in rust_map:
+            r_method, r_sw, r_tol = rust_map[mode]
+            rad_np, used_sw, rel_res, _k_ms, _hist = self.rust_cuda.solve(
+                r_method, *self._scene_numpy(), self.D, r_sw, r_tol, float(phase)
+            )
+            self.rad = torch.from_numpy(rad_np).unsqueeze(0).to(self.device)
+            return float(rel_res), int(used_sw), "Rust+CUDA"
 
         if isinstance(self.engine, CudaRadiativeTransport2D):
-            if self.aa_var.get() and mode != "Reference (60 sw)":
-                phase = ((self.frame_idx * 0.6180339887) % 1.0) * (2.0 * math.pi / self.D)
-                self.engine.set_angle_offset(phase)
-            else:
-                self.engine.set_angle_offset(0.0)
-        self.frame_idx += 1
+            self.engine.set_angle_offset(phase)
 
         if mode == "Direct 1-Bounce":
             self.rad = self.engine.primary_emission(self.scene)
@@ -316,6 +364,13 @@ class InteractiveLightApp:
             else:
                 res = solve_gmres(self.engine, self.scene, max_sweeps=sweeps, tol=None)
             self.rad, rel_res, used_sw = res.radiance, res.rel_residual, res.sweeps
+        btag = "CUDA" if isinstance(self.engine, CudaRadiativeTransport2D) else "PyTorch"
+        return float(rel_res), int(used_sw), btag
+
+    def _tick(self) -> None:
+        t0 = time.perf_counter()
+        rel_res, used_sw, backend_tag = self._solve_frame()
+        mode = self.solver_var.get()
 
         rgb = render_scene_rgb_uint8(self.engine, self.rad, self.scene, exposure=float(self.exp_var.get()))
         if self.aa_var.get() and mode != "Reference (60 sw)":
@@ -339,7 +394,7 @@ class InteractiveLightApp:
         scene_label = self.active_preset or f"test_{TEST_SEEDS[self.seed_idx]}"
         g_tag = "" if "g=" in scene_label else f" (g={self.scene.phase_g:.2f})"
         self.hud_var.set(
-            f"Backend: {'CUDA' if isinstance(self.engine, CudaRadiativeTransport2D) else 'PyTorch'} {self.H}x{self.W} D={self.D}\n"
+            f"Backend: {backend_tag} {self.H}x{self.W} D={self.D}\n"
             f"Scene  : {scene_label}{g_tag}\n"
             f"Sweeps : {used_sw} | RelRes: {rel_res:.2e}\n"
             f"Frame  : {dt_ms:.1f} ms ({fps:.1f} FPS)\n"
