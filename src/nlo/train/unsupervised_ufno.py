@@ -15,7 +15,14 @@ from nlo.model.ufno_fgmres import (
     prepare_ufno_cache,
     solve_fgmres,
 )
-from nlo.physics.scene import TRAIN_SEEDS, VAL_SEEDS, generate_scene
+from nlo.physics.scene import (
+    TRAIN_SEEDS,
+    TRAIN_SEEDS_DENSE,
+    VAL_SEEDS,
+    VAL_SEEDS_DENSE,
+    generate_dense_scene,
+    generate_scene,
+)
 from nlo.physics.solvers import _zero_emission_scene
 from nlo.physics.transport import RadiativeTransport2D, SceneFields
 
@@ -39,6 +46,7 @@ class UFNOTrainConfig:
     aniso_prob: float = 0.0
     max_phase_g: float = 0.70
     direct_res_weight: float = 0.0
+    dense_media: bool = False
 
 
 def _stack_scenes(scenes: list[SceneFields], phase_g: float = 0.0) -> SceneFields:
@@ -71,16 +79,20 @@ def _fresh_item(
     engine: RadiativeTransport2D,
     device: torch.device,
     phase_g: float = 0.0,
+    dense_media: bool = False,
 ) -> tuple[SceneFields, torch.Tensor]:
     seed = rng.choice(train_pool)
-    sc = generate_scene(
-        seed=seed,
-        height=engine.height,
-        width=engine.width,
-        channels=3,
-        device=device,
-        high_albedo=(rng.random() < 0.85),
-    )
+    if dense_media:
+        sc = generate_dense_scene(seed=seed, height=engine.height, width=engine.width, channels=3, device=device)
+    else:
+        sc = generate_scene(
+            seed=seed,
+            height=engine.height,
+            width=engine.width,
+            channels=3,
+            device=device,
+            high_albedo=(rng.random() < 0.85),
+        )
     sc.phase_g = float(phase_g)
     with torch.no_grad():
         b = engine.primary_emission(sc)
@@ -95,17 +107,20 @@ def _eval_val_sweeps(
     val_count: int = 25,
     device: torch.device | str = "cuda",
     aniso_eval: bool = False,
+    dense_media: bool = False,
 ) -> tuple[float, float, float]:
     """Evaluate strictly on disjoint VAL_SEEDS: return (mean_sweeps_1e3, mean_ms_1e3, mean_res4)."""
     sweeps_list: list[int] = []
     ms_list: list[float] = []
     res4_list: list[float] = []
     model.eval()
-    for idx, s in enumerate(list(VAL_SEEDS[:val_count])):
-        sc = generate_scene(seed=s, height=engine.height, width=engine.width, channels=3, device=device)
+    val_pool = list((VAL_SEEDS_DENSE if dense_media else VAL_SEEDS)[:val_count])
+    max_sw = 120 if dense_media else 40
+    for idx, s in enumerate(val_pool):
+        sc = generate_dense_scene(seed=s, height=engine.height, width=engine.width, channels=3, device=device) if dense_media else generate_scene(seed=s, height=engine.height, width=engine.width, channels=3, device=device)
         if aniso_eval and idx % 3 == 2:
             sc.phase_g = 0.55
-        r_thr = solve_fgmres(engine, model, sc, max_sweeps=40, tol=1e-3)
+        r_thr = solve_fgmres(engine, model, sc, max_sweeps=max_sw, tol=1e-3)
         sweeps_list.append(r_thr.sweeps)
         ms_list.append(r_thr.elapsed_ms)
         r_4 = solve_fgmres(engine, model, sc, max_sweeps=4, tol=None)
@@ -125,7 +140,7 @@ def train_ufno_operator(
 ) -> tuple[SpectralLightPreconditioner, list[dict[str, float]], dict[str, Any]]:
     torch.manual_seed(cfg.seed)
     rng = random.Random(cfg.seed)
-    train_pool = list(TRAIN_SEEDS)
+    train_pool = list(TRAIN_SEEDS_DENSE if cfg.dense_media else TRAIN_SEEDS)
 
     model = SpectralLightPreconditioner(base_width=cfg.base_width, modes=cfg.modes).to(device)
     ema_model = copy.deepcopy(model).eval()
@@ -135,7 +150,7 @@ def train_ufno_operator(
 
     # Seed tail-residual replay pool with fresh normalized emission residuals
     pool: list[tuple[SceneFields, torch.Tensor]] = [
-        _fresh_item(rng, train_pool, engine, device) for _ in range(cfg.pool_size)
+        _fresh_item(rng, train_pool, engine, device, dense_media=cfg.dense_media) for _ in range(cfg.pool_size)
     ]
 
     best_state = copy.deepcopy(ema_model.state_dict())
@@ -159,7 +174,7 @@ def train_ufno_operator(
         if cfg.aniso_prob > 0.0 and rng.random() < cfg.aniso_prob:
             batch_g = rng.uniform(0.15, cfg.max_phase_g)
 
-        batch_items = [_fresh_item(rng, train_pool, engine, device, phase_g=batch_g) for _ in range(n_fresh)]
+        batch_items = [_fresh_item(rng, train_pool, engine, device, phase_g=batch_g, dense_media=cfg.dense_media) for _ in range(n_fresh)]
         if n_tail > 0:
             tail_indices = rng.sample(range(cfg.pool_size), n_tail)
             batch_items.extend([pool[i] for i in tail_indices])
@@ -234,7 +249,7 @@ def train_ufno_operator(
                     v_tail = (res_tail[b_i] / rn).view(shape_1).detach()
                     pool[rng.randrange(cfg.pool_size)] = (_extract_single_scene(scene_b, b_i), v_tail)
                 else:
-                    pool[rng.randrange(cfg.pool_size)] = _fresh_item(rng, train_pool, engine, device)
+                    pool[rng.randrange(cfg.pool_size)] = _fresh_item(rng, train_pool, engine, device, dense_media=cfg.dense_media)
 
         if step == 1 or step % log_every == 0 or step == cfg.steps:
             elapsed = time.perf_counter() - t0
@@ -246,7 +261,12 @@ def train_ufno_operator(
             }
             if step % cfg.val_eval_every == 0 or step == cfg.steps:
                 val_sw, val_ms, val_r4 = _eval_val_sweeps(
-                    ema_model, engine, val_count=25, device=device, aniso_eval=(cfg.aniso_prob > 0.0)
+                    ema_model,
+                    engine,
+                    val_count=25,
+                    device=device,
+                    aniso_eval=(cfg.aniso_prob > 0.0),
+                    dense_media=cfg.dense_media,
                 )
                 rec["val_sweeps_1e3"] = val_sw
                 rec["val_ms_1e3"] = val_ms

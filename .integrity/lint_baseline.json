@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "note": "Grandfathered violations. May only shrink. Fix the code, then run --shrink-baseline.",
+  "violations": [
+    {
+      "rule": "UNUSED_LOCAL_VARIABLE",
+      "file": "scripts/run_exp009_eval.py",
+      "snippet": "sc_p = sc.clone() if hasattr(sc, \"clone\") else sc",
+      "sig": "1dfbab464d498bc0",
+      "count": 1
+    },
+    {
+      "rule": "LITERAL_RESULT_STRING",
+      "file": "scripts/tune_exp009.py",
+      "snippet": "print(f\"Setup {skey}: GMRES 1e-3={baselines[skey]['0.001']['gmres']} | BiCG 1e-3={baselines[skey]['0.001']['bicgstab']}\", flush=True)",
+      "sig": "e607241c704e13f4",
+      "count": 1
+    },
+    {
+      "rule": "UNUSED_STATE_NEVER_READ",
+      "file": "src/nlo/model/ufno_3d.py",
+      "snippet": "self.in_channels = in_channels",
+      "sig": "da2b16dfc5b6487a",
+      "count": 1
+    },
+    {
+      "rule": "UNUSED_STATE_NEVER_READ",
+      "file": "src/nlo/model/ufno_3d.py",
+      "snippet": "self.widths = (w0, w1, w2)",
+      "sig": "c4ab0e38fbcce4b0",
+      "count": 1
+    },
+    {
+      "rule": "UNUSED_STATE_NEVER_READ",
+      "file": "src/nlo/model/ufno_fgmres.py",
+      "snippet": "self.in_channels = in_channels",
+      "sig": "ec0724472bd7b6dc",
+      "count": 1
+    },
+    {
+      "rule": "UNUSED_STATE_NEVER_READ",
+      "file": "src/nlo/model/ufno_fgmres.py",
+      "snippet": "self.widths = (w0, w1, w2)",
+      "sig": "0d545dfc8de346b2",
+      "count": 1
+    },
+    {
+      "rule": "UNUSED_LOCAL_VARIABLE",
+      "file": "src/nlo/physics/transport.py",
+      "snippet": "HW = H * W",
+      "sig": "ae31a8689b3a14e3",
+      "count": 1
+    },
+    {
+      "rule": "UNUSED_STATE_NEVER_READ",
+      "file": "src/nlo/physics/transport_3d.py",
+      "snippet": "self.theta_offset = float(theta_offset)",
+      "sig": "302270ac2f5552d7",
+      "count": 1
+    },
+    {
+      "rule": "UNUSED_LOCAL_VARIABLE",
+      "file": "tests/test_rust_parity.py",
+      "snippet": "eng = CudaRadiativeTransport2D(32, 32, 16, step_size=1.0).to(dev)",
+      "sig": "cb39f98567561151",
+      "count": 1
+    }
+  ]
+}

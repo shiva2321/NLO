@@ -516,6 +516,96 @@ impl CpuTransport3D {
         }
         phi
     }
+
+    /// Exact adjoint 3D transport sweep T^T for implicit equilibrium differentiation.
+    pub fn transport_sweep_adjoint(
+        &self,
+        grad_rad: &[f32],
+        scene: &SceneFields3D,
+        grad_wall: &mut [f32],
+        grad_vol: &mut [f32],
+    ) {
+        let (dz_n, h, w) = (self.depth, self.height, self.width);
+        let hw = h * w;
+        let vox = dz_n * hw;
+        let c_n = scene.channels;
+        let iso = scene.phase_g.abs() < 1e-6;
+
+        grad_wall.fill(0.0);
+        grad_vol.fill(0.0);
+
+        let mut trans = vec![0.0f32; c_n * vox];
+        let mut beta_all = vec![0.0f32; c_n * vox];
+        for c in 0..c_n {
+            for p in 0..vox {
+                let idx = c * vox + p;
+                let open = 1.0 - scene.solid[p];
+                let st = (scene.sigma_a[idx] + scene.sigma_s[idx]) * open;
+                let (tr, beta) = Self::exp_integrator(st, self.step_size);
+                trans[idx] = tr * open;
+                beta_all[idx] = beta * open;
+            }
+        }
+
+        for di in 0..self.num_dirs {
+            let [dx, dy, dz] = self.dirs[di];
+            let g_d = &grad_rad[di * c_n * vox..(di + 1) * c_n * vox];
+            let gv_off = if iso { 0 } else { di * c_n * vox };
+            for z in 0..dz_n {
+                let fz = z as f32 + 0.5;
+                for y in 0..h {
+                    let fy = y as f32 + 0.5;
+                    for x in 0..w {
+                        let fx = x as f32 + 0.5;
+                        let pin = z * hw + y * w + x;
+                        let mut go = [0.0f32; 4];
+                        let mut t_acc = [1.0f32; 4];
+                        let mut gmax = 0.0f32;
+                        for c in 0..c_n {
+                            go[c] = g_d[c * vox + pin];
+                            gmax = gmax.max(go[c].abs());
+                        }
+                        if gmax == 0.0 {
+                            continue;
+                        }
+                        for m in 1..=self.max_steps {
+                            let dist = (m as f32) * self.step_size;
+                            let sx = (fx - dist * dx).floor() as isize;
+                            let sy = (fy - dist * dy).floor() as isize;
+                            let sz = (fz - dist * dz).floor() as isize;
+                            if sx < 0
+                                || sx >= (w as isize)
+                                || sy < 0
+                                || sy >= (h as isize)
+                                || sz < 0
+                                || sz >= (dz_n as isize)
+                            {
+                                break;
+                            }
+                            let p = (sz as usize) * hw + (sy as usize) * w + (sx as usize);
+                            if scene.solid[p] > 0.5 {
+                                for c in 0..c_n {
+                                    grad_wall[c * vox + p] += go[c] * t_acc[c];
+                                }
+                                break;
+                            } else {
+                                let mut tmax = 0.0f32;
+                                for c in 0..c_n {
+                                    let idx = c * vox + p;
+                                    grad_vol[gv_off + idx] += go[c] * t_acc[c] * beta_all[idx];
+                                    t_acc[c] *= trans[idx];
+                                    tmax = tmax.max(t_acc[c]);
+                                }
+                                if tmax < 1e-7 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn solve_source_iter_3d_cpu(

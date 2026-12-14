@@ -1,0 +1,21 @@
+# Grandfathered results files without run metadata. May only shrink.
+results/exp_001_baselines/results.json
+results/exp_002_neural_solver/results.json
+results/exp_002_neural_solver/tuning_log.json
+results/exp_003_fast_hybrid/results.json
+results/exp_003_fast_hybrid/tuning_log.json
+results/exp_004_source_space/tuning_log.json
+results/exp_005_fast_v3/results.json
+results/exp_005_fast_v3/tuning_log.json
+results/exp_006_ufno_fgmres/results.json
+results/exp_006_ufno_fgmres/tuning_log.json
+results/exp_007_ufno_plus/results.json
+results/exp_007_ufno_plus/tuning_log.json
+results/exp_008_rust_cuda/results.json
+results/exp_009_fast_wall/results.json
+results/exp_009_fast_wall/tuning_log.json
+results/exp_010_3d_gi/candidates/lite3d_w6_m2/train_summary.json
+results/exp_010_3d_gi/candidates/std3d_w8_m3/train_summary.json
+results/exp_010_3d_gi/candidates/wide3d_w12_m3/train_summary.json
+results/exp_010_3d_gi/results.json
+results/exp_010_3d_gi/tuning_log.json

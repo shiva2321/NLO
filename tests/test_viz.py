@@ -77,5 +77,27 @@ def test_interactive_studio_headless_rust_and_pytorch():
         app._on_res_change()
         app._run_inverse_opt()
         assert "InvOpt" in app.inverse_note and torch.isfinite(app.rad).all()
+
+        # Mode 2: 3D Volumetric + InvOpt
+        app.studio_mode_var.set("3D Volumetric + InvOpt")
+        app._on_studio_mode_change()
+        app.yaw_var.set(12.0)
+        img3d, hud3d = app.step_once_image()
+        assert img3d.shape == (512, 512, 3) and img3d.dtype == np.uint8 and "3D Volumetric" in hud3d
+        assert app.vol3d_rad is not None and np.all(np.isfinite(app.vol3d_rad))
+        app._run_inverse_opt()
+        assert "InvOpt3D" in app.inverse_note
+
+        # Mode 3: 3D Continuous MC + Online NRC (on & pure MC toggle)
+        if torch.cuda.is_available():
+            app.studio_mode_var.set("3D Continuous MC + Online NRC")
+            app._on_studio_mode_change()
+            app.mc_nrc_on_var.set(True)
+            img_nrc, hud_nrc = app.step_once_image()
+            assert img_nrc.shape == (512, 512, 3) and "Online NRC" in hud_nrc
+            assert app.mc_hdr is not None and np.all(np.isfinite(app.mc_hdr))
+            app.mc_nrc_on_var.set(False)
+            img_mc, hud_mc = app.step_once_image()
+            assert img_mc.shape == (512, 512, 3) and "Pure MC" in hud_mc
     finally:
         app.root.destroy()

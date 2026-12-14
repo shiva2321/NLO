@@ -9,6 +9,10 @@ TRAIN_SEEDS = range(0, 1000)
 VAL_SEEDS = range(1000, 1100)
 TEST_SEEDS = range(2000, 2100)
 
+TRAIN_SEEDS_DENSE = range(5000, 5500)
+VAL_SEEDS_DENSE = range(5500, 5525)
+TEST_SEEDS_DENSE = range(6000, 6025)
+
 
 def generate_scene(
     seed: int,
@@ -126,4 +130,75 @@ def generate_batch(
         sigma_s=torch.cat([s.sigma_s for s in scenes], dim=0),
         vol_emission=torch.cat([s.vol_emission for s in scenes], dim=0),
         phase_g=0.0,
+    )
+
+
+def generate_dense_scene(
+    seed: int,
+    height: int = 64,
+    width: int = 64,
+    channels: int = 3,
+    device: torch.device | str = "cpu",
+) -> SceneFields:
+    """Deterministic optically thick, high-albedo closed participating-media 2D scene."""
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    solid = torch.zeros((1, 1, height, width), dtype=torch.float32)
+    solid[:, :, :2, :] = 1.0
+    solid[:, :, -2:, :] = 1.0
+    solid[:, :, :, :2] = 1.0
+    solid[:, :, :, -2:] = 1.0
+
+    albedo = torch.full((1, channels, height, width), 0.94, dtype=torch.float32) + 0.04 * torch.rand(
+        (1, channels, 1, 1), generator=gen
+    )
+    wall_emission = torch.zeros((1, channels, height, width), dtype=torch.float32)
+    vol_emission = torch.zeros((1, channels, height, width), dtype=torch.float32)
+
+    n_obs = int(torch.randint(2, 5, (1,), generator=gen).item())
+    for _ in range(n_obs):
+        oh = int(torch.randint(6, max(8, height // 3), (1,), generator=gen).item())
+        ow = int(torch.randint(6, max(8, width // 3), (1,), generator=gen).item())
+        oy = int(torch.randint(4, max(5, height - oh - 4), (1,), generator=gen).item())
+        ox = int(torch.randint(4, max(5, width - ow - 4), (1,), generator=gen).item())
+        solid[0, 0, oy : oy + oh, ox : ox + ow] = 1.0
+        albedo[0, :, oy : oy + oh, ox : ox + ow] = 0.90 + 0.08 * torch.rand((channels, 1, 1), generator=gen)
+
+    yy, xx = torch.meshgrid(
+        torch.arange(height, dtype=torch.float32),
+        torch.arange(width, dtype=torch.float32),
+        indexing="ij",
+    )
+    res_scale = 64.0 / float(min(height, width))
+    base_dens = float(0.18 + 0.14 * torch.rand((1,), generator=gen).item()) * res_scale
+    base_om = float(0.97 + 0.025 * torch.rand((1,), generator=gen).item())
+    sigma_s = torch.full((1, channels, height, width), base_dens * base_om, dtype=torch.float32)
+    sigma_a = torch.full((1, channels, height, width), base_dens * (1.0 - base_om), dtype=torch.float32)
+
+    for _ in range(3):
+        cy = float(torch.rand((1,), generator=gen).item() * (height - 12) + 6)
+        cx = float(torch.rand((1,), generator=gen).item() * (width - 12) + 6)
+        rad = float(torch.rand((1,), generator=gen).item() * (min(height, width) * 0.25) + 6.0)
+        blob = torch.exp(-(((yy - cy) ** 2 + (xx - cx) ** 2) / (rad * rad))).view(1, 1, height, width)
+        dens = float(0.35 + 0.45 * torch.rand((1,), generator=gen).item()) * res_scale
+        om = float(0.96 + 0.03 * torch.rand((1,), generator=gen).item())
+        tint = 0.85 + 0.15 * torch.rand((1, channels, 1, 1), generator=gen)
+        sigma_s += dens * blob * tint * om
+        sigma_a += dens * blob * tint * (1.0 - om)
+
+    for _ in range(2):
+        ly = int(torch.randint(6, max(7, height - 10), (1,), generator=gen).item())
+        lx = int(torch.randint(6, max(7, width - 10), (1,), generator=gen).item())
+        solid[0, 0, ly : ly + 3, lx : lx + 3] = 0.0
+        vol_emission[0, :, ly : ly + 3, lx : lx + 3] = 1.5 + 3.0 * torch.rand((channels, 1, 1), generator=gen)
+
+    phase_g = float(0.10 + 0.45 * torch.rand((1,), generator=gen).item())
+    dev = torch.device(device)
+    return SceneFields(
+        solid=solid.to(dev),
+        albedo=(albedo * solid).to(dev),
+        wall_emission=(wall_emission * solid).to(dev),
+        sigma_a=(sigma_a * (1.0 - solid)).to(dev),
+        sigma_s=(sigma_s * (1.0 - solid)).to(dev),
+        vol_emission=(vol_emission * (1.0 - solid)).to(dev),
+        phase_g=phase_g,
     )

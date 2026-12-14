@@ -1,6 +1,8 @@
 //! System & kernel-level Rust CUDA driver backend using cudarc + precompiled PTX kernels.
 
 pub mod cuda_3d;
+pub mod cuda_inv3d;
+pub mod cuda_mc;
 
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut, DriverError,

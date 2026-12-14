@@ -876,7 +876,7 @@ pub struct CudaKrylov3dWorkspace {
     pub restart: usize,
     tmp: Krylov3dTmp,
     b_dev: CudaSlice<f32>,
-    x_dev: CudaSlice<f32>,
+    pub x_dev: CudaSlice<f32>,
     r_dev: CudaSlice<f32>,
     tk_dev: CudaSlice<f32>,
     w_dev: CudaSlice<f32>,
@@ -1248,11 +1248,13 @@ impl CudaKrylov3dWorkspace {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn solve_bicgstab_ext(
         &mut self,
         eng: &CudaEngine,
         k3d: &Cuda3dKernels,
         sc: &CudaScene3dCache,
+        one_shot_precond: Option<(&CudaUfno3dWeights, &CudaUfno3dCache, &mut CudaUfno3dWorkspace)>,
         max_sweeps: usize,
         tol: Option<f32>,
         init_rad: Option<&[f32]>,
@@ -1263,13 +1265,8 @@ impl CudaKrylov3dWorkspace {
         let mut sweeps = 1usize;
         let qn = self.tmp.norm_f64(eng, self.b_dev.slice(..))? as f32 + 1e-8;
 
-        if let Some(r0) = init_rad {
-            eng.stream.memcpy_htod(r0, &mut self.x_dev)?;
-        } else {
+        if sweeps >= max_sweeps && init_rad.is_none() && one_shot_precond.is_none() {
             eng.stream.memcpy_dtod(&self.b_dev, &mut self.x_dev)?;
-        }
-
-        if sweeps >= max_sweeps {
             self.tmp.sweep_step(eng, k3d, sc, self.x_dev.slice(..), self.tk_dev.slice_mut(..), 1.0, 2)?;
             let fin_rel = (self.tmp.norm_f64(eng, self.tk_dev.slice(..))? as f32) / qn;
             eng.sync()?;
@@ -1282,10 +1279,21 @@ impl CudaKrylov3dWorkspace {
             });
         }
 
-        self.tmp.sweep_step(eng, k3d, sc, self.x_dev.slice(..), self.tk_dev.slice_mut(..), 0.0, 1)?;
-        sweeps += 1;
-        eng.stream.memcpy_dtod(&self.b_dev, &mut self.r_dev)?;
-        axpby_3d(eng, self.n, self.r_dev.slice_mut(..), -1.0, self.tk_dev.slice(..), 1.0)?;
+        if let Some(r0) = init_rad {
+            eng.stream.memcpy_htod(r0, &mut self.x_dev)?;
+            self.tmp.sweep_step(eng, k3d, sc, self.x_dev.slice(..), self.r_dev.slice_mut(..), 1.0, 2)?;
+            sweeps += 1;
+        } else if let Some((cw, uc, uws)) = one_shot_precond {
+            uws.forward_view(eng, k3d, sc, uc, cw, self.b_dev.slice(..), self.x_dev.slice_mut(..), true)?;
+            self.tmp.sweep_step(eng, k3d, sc, self.x_dev.slice(..), self.r_dev.slice_mut(..), 1.0, 2)?;
+            sweeps += 1;
+        } else {
+            eng.stream.memcpy_dtod(&self.b_dev, &mut self.x_dev)?;
+            self.tmp.sweep_step(eng, k3d, sc, self.x_dev.slice(..), self.tk_dev.slice_mut(..), 0.0, 1)?;
+            sweeps += 1;
+            eng.stream.memcpy_dtod(&self.b_dev, &mut self.r_dev)?;
+            axpby_3d(eng, self.n, self.r_dev.slice_mut(..), -1.0, self.tk_dev.slice(..), 1.0)?;
+        }
         eng.stream.memcpy_dtod(&self.r_dev, &mut self.r_hat_dev)?;
         eng.stream.memset_zeros(&mut self.p_dev)?;
         eng.stream.memset_zeros(&mut self.v_bicg_dev)?;

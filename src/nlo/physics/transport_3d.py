@@ -15,6 +15,10 @@ TRAIN_SEEDS_3D = range(3000, 3500)
 VAL_SEEDS_3D = range(3500, 3525)
 TEST_SEEDS_3D = range(4000, 4025)
 
+TRAIN_SEEDS_DENSE_3D = range(5000, 5500)
+VAL_SEEDS_DENSE_3D = range(5500, 5525)
+TEST_SEEDS_DENSE_3D = range(6000, 6025)
+
 
 @dataclass
 class SceneFields3D:
@@ -75,37 +79,94 @@ def fibonacci_sphere_dirs(
 
 
 class _FastIsotropic3dSweep(torch.autograd.Function):
-    """Exact 3D ray sweep forward + contention-free pre-indexed adjoint backward (matching 2D _FastIsotropicSweep)."""
+    """Memory-lean chunked 3D isotropic ray sweep forward + spread adjoint backward."""
 
     @staticmethod
-    def forward(
-        ctx,
-        emit_vox: torch.Tensor,   # (vox, B, C)
-        t_before: torch.Tensor,   # (D, vox, S, B, C)
-        idx_flat: torch.Tensor,   # (D * vox * S)
-        rev_idx_flat: torch.Tensor,
-        dims: tuple[int, int, int, int, int, int, int, int],
-    ) -> torch.Tensor:
-        B, D, C, Z, H, W, S, max_deg = dims
+    def forward(ctx, emit_vox: torch.Tensor, t_pad_in: torch.Tensor, cached_chunks: list, dims: tuple):
+        B, D, C, Z, H, W, S_d, dc = dims
         vox = Z * H * W
-        pad_zero = torch.zeros((1, B, C), device=emit_vox.device, dtype=emit_vox.dtype)
-        emit_pad = torch.cat([emit_vox, pad_zero], dim=0)
-        e = emit_pad[idx_flat].view(D, vox, S, B, C)
-        ctx.save_for_backward(t_before, rev_idx_flat)
+        pad_z = torch.zeros((4096, B, C), device=emit_vox.device, dtype=emit_vox.dtype)
+        e_pad = torch.cat([emit_vox, pad_z], dim=0)
+        ones_p = torch.ones((1, vox, 1, B, C), device=emit_vox.device, dtype=emit_vox.dtype)
+        chunks_out = []
+        for ci, d0 in enumerate(range(0, D, dc)):
+            d1 = min(D, d0 + dc)
+            cdc = d1 - d0
+            idx_c, idx_pad, _ = cached_chunks[ci]
+            tg = t_pad_in[idx_pad].view(cdc, vox, S_d, B, C)
+            tb_c = torch.cat([ones_p.expand(cdc, vox, 1, B, C), torch.cumprod(tg[:, :, :-1], dim=2)], dim=2)
+            eg = e_pad[idx_c].view(cdc, vox, S_d, B, C)
+            chunks_out.append((tb_c * eg).sum(dim=2).permute(2, 0, 3, 1))
+        ctx.save_for_backward(t_pad_in)
+        ctx.cached_chunks = cached_chunks
         ctx.dims = dims
-        return (t_before * e).sum(dim=2).permute(2, 0, 3, 1).contiguous().view(B, D, C, Z, H, W)
+        return torch.cat(chunks_out, dim=1).contiguous().view(B, D, C, Z, H, W)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        t_before, rev_idx_flat = ctx.saved_tensors
-        B, D, C, Z, H, W, S, max_deg = ctx.dims
+        (t_pad_in,) = ctx.saved_tensors
+        B, D, C, Z, H, W, S_d, dc = ctx.dims
         vox = Z * H * W
-        go = grad_out.view(B, D, C, Z * H * W).permute(1, 3, 0, 2).unsqueeze(2)  # (D, vox, 1, B, C)
-        contrib_grad = (t_before * go).reshape(D * vox * S, B * C)
-        zero_pad = torch.zeros((1, B * C), device=contrib_grad.device, dtype=contrib_grad.dtype)
-        cg_pad = torch.cat([contrib_grad, zero_pad], dim=0)
-        g_emit = cg_pad[rev_idx_flat].view(vox, max_deg, B, C).sum(dim=1)
-        return g_emit, None, None, None, None
+        go = grad_out.view(B, D, C, vox).permute(1, 3, 0, 2)
+        g_pad = torch.zeros((vox + 4096, B, C), device=grad_out.device, dtype=grad_out.dtype)
+        ones_p = torch.ones((1, vox, 1, B, C), device=grad_out.device, dtype=grad_out.dtype)
+        for ci, d0 in enumerate(range(0, D, dc)):
+            d1 = min(D, d0 + dc)
+            cdc = d1 - d0
+            idx_c, idx_pad, _ = ctx.cached_chunks[ci]
+            tg = t_pad_in[idx_pad].view(cdc, vox, S_d, B, C)
+            tb_c = torch.cat([ones_p.expand(cdc, vox, 1, B, C), torch.cumprod(tg[:, :, :-1], dim=2)], dim=2)
+            cg = (tb_c * go[d0:d1].unsqueeze(2)).reshape(-1, B, C)
+            g_pad.index_add_(0, idx_c, cg)
+        return g_pad[:vox], None, None, None
+
+
+class _FastAnisotropic3dSweep(torch.autograd.Function):
+    """Memory-lean chunked 3D anisotropic ray sweep forward + exact adjoint backward."""
+
+    @staticmethod
+    def forward(ctx, wall_hw: torch.Tensor, vol_dvox: torch.Tensor, t_pad_in: torch.Tensor, cached_chunks: list, dims: tuple):
+        B, D, C, Z, H, W, S_d, dc = dims
+        vox = Z * H * W
+        pad_z = torch.zeros((4096, B, C), device=wall_hw.device, dtype=wall_hw.dtype)
+        ones_p = torch.ones((1, vox, 1, B, C), device=wall_hw.device, dtype=wall_hw.dtype)
+        chunks_out = []
+        for ci, d0 in enumerate(range(0, D, dc)):
+            d1 = min(D, d0 + dc)
+            cdc = d1 - d0
+            _, idx_pad, idx_aniso = cached_chunks[ci]
+            tg = t_pad_in[idx_pad].view(cdc, vox, S_d, B, C)
+            tb_c = torch.cat([ones_p.expand(cdc, vox, 1, B, C), torch.cumprod(tg[:, :, :-1], dim=2)], dim=2)
+            e_dc = (wall_hw.unsqueeze(0) + vol_dvox[d0:d1]).reshape(cdc * vox, B, C)
+            eg = torch.cat([e_dc, pad_z], dim=0)[idx_aniso].view(cdc, vox, S_d, B, C)
+            chunks_out.append((tb_c * eg).sum(dim=2).permute(2, 0, 3, 1))
+        ctx.save_for_backward(t_pad_in)
+        ctx.cached_chunks = cached_chunks
+        ctx.dims = dims
+        return torch.cat(chunks_out, dim=1).contiguous().view(B, D, C, Z, H, W)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (t_pad_in,) = ctx.saved_tensors
+        B, D, C, Z, H, W, S_d, dc = ctx.dims
+        vox = Z * H * W
+        go = grad_out.view(B, D, C, vox).permute(1, 3, 0, 2)
+        g_wall = torch.zeros((vox, B, C), device=grad_out.device, dtype=grad_out.dtype)
+        g_vol = torch.zeros((D, vox, B, C), device=grad_out.device, dtype=grad_out.dtype)
+        ones_p = torch.ones((1, vox, 1, B, C), device=grad_out.device, dtype=grad_out.dtype)
+        for ci, d0 in enumerate(range(0, D, dc)):
+            d1 = min(D, d0 + dc)
+            cdc = d1 - d0
+            _, idx_pad, idx_aniso = ctx.cached_chunks[ci]
+            tg = t_pad_in[idx_pad].view(cdc, vox, S_d, B, C)
+            tb_c = torch.cat([ones_p.expand(cdc, vox, 1, B, C), torch.cumprod(tg[:, :, :-1], dim=2)], dim=2)
+            cg = (tb_c * go[d0:d1].unsqueeze(2)).reshape(-1, B, C)
+            g_dc_pad = torch.zeros((cdc * vox + 4096, B, C), device=grad_out.device, dtype=grad_out.dtype)
+            g_dc_pad.index_add_(0, idx_aniso, cg)
+            g_dc = g_dc_pad[: cdc * vox].view(cdc, vox, B, C)
+            g_wall.add_(g_dc.sum(dim=0))
+            g_vol[d0:d1].copy_(g_dc)
+        return g_wall, g_vol, None, None, None
 
 
 class RadiativeTransport3D(nn.Module):
@@ -168,44 +229,7 @@ class RadiativeTransport3D(nn.Module):
         )
         self.register_buffer("step2_idx", step2.reshape(num_dirs, vox))
         self.register_buffer("step2_in", in2.reshape(num_dirs, vox))
-        self._chunk_idx_cache: dict[tuple[str, int], list[torch.Tensor]] = {}
-        self._fast_iso_cache: tuple[torch.Tensor, torch.Tensor, int] | None = None
-
-    def _get_fast_iso_tables(self, dev: torch.device) -> tuple[torch.Tensor, torch.Tensor, int]:
-        if self._fast_iso_cache is not None and self._fast_iso_cache[0].device == dev:
-            return self._fast_iso_cache
-        Z, H, W, D, S = self.depth, self.height, self.width, self.num_dirs, self.max_steps
-        hw, vox = H * W, Z * H * W
-        zs = torch.arange(Z, device=dev, dtype=torch.float32).view(1, Z, 1, 1, 1) + 0.5
-        ys = torch.arange(H, device=dev, dtype=torch.float32).view(1, 1, H, 1, 1) + 0.5
-        xs = torch.arange(W, device=dev, dtype=torch.float32).view(1, 1, 1, W, 1) + 0.5
-        steps = (torch.arange(1, S + 1, device=dev, dtype=torch.float32) * self.step_size).view(1, 1, 1, 1, S)
-        dirs_d = self.dirs.to(device=dev)
-        dx, dy, dz = [dirs_d[:, i].view(D, 1, 1, 1, 1) for i in range(3)]
-        sx = torch.floor(xs - steps * dx).to(torch.long)
-        sy = torch.floor(ys - steps * dy).to(torch.long)
-        sz = torch.floor(zs - steps * dz).to(torch.long)
-        in_b = (sx >= 0) & (sx < W) & (sy >= 0) & (sy < H) & (sz >= 0) & (sz < Z)
-        idx_1d = torch.where(
-            in_b,
-            sz.clamp(0, Z - 1) * hw + sy.clamp(0, H - 1) * W + sx.clamp(0, W - 1),
-            torch.full_like(sx, vox),
-        ).reshape(-1)
-        valid_src = torch.nonzero(idx_1d < vox, as_tuple=False).squeeze(-1)
-        valid_q = idx_1d[valid_src]
-        order = torch.argsort(valid_q)
-        sorted_q = valid_q[order]
-        sorted_src = valid_src[order]
-        counts = torch.bincount(sorted_q, minlength=vox)
-        max_deg = int(counts.max().item()) if counts.numel() > 0 else 1
-        offsets = torch.zeros(vox + 1, device=dev, dtype=torch.long)
-        offsets[1:] = torch.cumsum(counts, dim=0)
-        q_ids = torch.repeat_interleave(torch.arange(vox, device=dev, dtype=torch.long), counts)
-        pos_in_row = torch.arange(sorted_src.numel(), device=dev, dtype=torch.long) - offsets[q_ids]
-        rev_idx = torch.full((vox, max_deg), D * vox * S, device=dev, dtype=torch.long)
-        rev_idx[q_ids, pos_in_row] = sorted_src
-        self._fast_iso_cache = (idx_1d, rev_idx.reshape(-1), max_deg)
-        return self._fast_iso_cache
+        self._chunk_idx_cache: dict[tuple[str, int], list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
 
     def phase_matrix(self, g: float, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         """3D Henyey-Greenstein phase matrix normalized so mean_j P[i, j] == 1.0."""
@@ -285,34 +309,9 @@ class RadiativeTransport3D(nn.Module):
         iso = abs(scene.phase_g) < 1e-6
         wall_hw = (scene.solid * wall_rad).view(B, C, vox).permute(2, 0, 1)
 
-        # Ultra-fast contention-free path when grad is active on manageable grids (e.g. 32^3 D=26)
-        if torch.is_grad_enabled() and wall_rad.requires_grad or (torch.is_grad_enabled() and vol_src.requires_grad):
-            if iso and D * vox * self.max_steps <= 60_000_000:
-                idx_1d, rev_1d, max_deg = self._get_fast_iso_tables(dev)
-                with torch.no_grad():
-                    t_g = t_pad[idx_1d].view(D, vox, self.max_steps, B, C)
-                    ones_p = torch.ones((D, vox, 1, B, C), device=dev, dtype=dtype)
-                    t_before = torch.cat([ones_p, torch.cumprod(t_g[:, :, :-1], dim=2)], dim=2)
-                emit_vox = wall_hw + ((1.0 - scene.solid) * vol_src[:, 0] * beta_cell).view(B, C, vox).permute(2, 0, 1)
-                return _FastIsotropic3dSweep.apply(
-                    emit_vox, t_before, idx_1d, rev_1d, (B, D, C, Z, H, W, self.max_steps, max_deg)
-                )
-
-        if iso:
-            emit_iso = (wall_hw + ((1.0 - scene.solid) * vol_src[:, 0] * beta_cell).view(B, C, vox).permute(2, 0, 1))
-            # Spread OOB pad across 4096 rows to eliminate single-address atomicAdd contention during backward
-            emit_iso_pad = torch.cat([emit_iso, torch.zeros((4096, B, C), device=dev, dtype=dtype)], dim=0)
-
-        key = (str(dev), self.dir_chunk)
+        key = (str(t_pad.device), self.dir_chunk)
         can_cache = D * vox * self.max_steps <= 60_000_000
         cached_chunks = self._chunk_idx_cache.get(key) if can_cache else None
-        if not can_cache or cached_chunks is None:
-            zs = torch.arange(Z, device=dev, dtype=torch.float32).view(1, Z, 1, 1, 1) + 0.5
-            ys = torch.arange(H, device=dev, dtype=torch.float32).view(1, 1, H, 1, 1) + 0.5
-            xs = torch.arange(W, device=dev, dtype=torch.float32).view(1, 1, 1, W, 1) + 0.5
-            steps = (torch.arange(1, self.max_steps + 1, device=dev, dtype=torch.float32) * self.step_size).view(
-                1, 1, 1, 1, self.max_steps
-            )
         if can_cache and cached_chunks is None:
             cached_chunks = []
             with torch.no_grad():
@@ -333,6 +332,31 @@ class RadiativeTransport3D(nn.Module):
                     idx_aniso = torch.where(in_b, k_off + raw_lin, dc * vox + spr_off).reshape(-1)
                     cached_chunks.append((idx_c, idx_pad, idx_aniso))
             self._chunk_idx_cache[key] = cached_chunks
+
+        # Memory-lean fast chunked path when grad is active and tables fit cache
+        if torch.is_grad_enabled() and (wall_rad.requires_grad or vol_src.requires_grad) and cached_chunks is not None:
+            if iso:
+                emit_vox = wall_hw + ((1.0 - scene.solid) * vol_src[:, 0] * beta_cell).view(B, C, vox).permute(2, 0, 1)
+                return _FastIsotropic3dSweep.apply(
+                    emit_vox, t_pad, cached_chunks, (B, D, C, Z, H, W, self.max_steps, self.dir_chunk)
+                )
+            e_vol = ((1.0 - scene.solid).unsqueeze(1) * vol_src * beta_cell.unsqueeze(1)).view(B, D, C, vox).permute(1, 3, 0, 2).contiguous()
+            return _FastAnisotropic3dSweep.apply(
+                wall_hw.contiguous(), e_vol, t_pad, cached_chunks, (B, D, C, Z, H, W, self.max_steps, self.dir_chunk)
+            )
+
+        if iso:
+            emit_iso = (wall_hw + ((1.0 - scene.solid) * vol_src[:, 0] * beta_cell).view(B, C, vox).permute(2, 0, 1))
+            # Spread OOB pad across 4096 rows to eliminate single-address atomicAdd contention during backward
+            emit_iso_pad = torch.cat([emit_iso, torch.zeros((4096, B, C), device=dev, dtype=dtype)], dim=0)
+
+        if not can_cache:
+            zs = torch.arange(Z, device=dev, dtype=torch.float32).view(1, Z, 1, 1, 1) + 0.5
+            ys = torch.arange(H, device=dev, dtype=torch.float32).view(1, 1, H, 1, 1) + 0.5
+            xs = torch.arange(W, device=dev, dtype=torch.float32).view(1, 1, 1, W, 1) + 0.5
+            steps = (torch.arange(1, self.max_steps + 1, device=dev, dtype=torch.float32) * self.step_size).view(
+                1, 1, 1, 1, self.max_steps
+            )
 
         out_chunks: list[torch.Tensor] = []
         ones_pref = torch.ones((1, Z, H, W, 1, B, C), device=dev, dtype=dtype)
@@ -583,5 +607,85 @@ def generate_scene_3d(
         sigma_a=sigma_a.to(dev),
         sigma_s=sigma_s.to(dev),
         vol_emission=vol_emission.to(dev),
+        phase_g=phase_g,
+    )
+
+
+def generate_dense_scene_3d(
+    seed: int,
+    depth: int = 32,
+    height: int = 32,
+    width: int = 32,
+    channels: int = 3,
+    device: str | torch.device = "cpu",
+) -> SceneFields3D:
+    """Deterministic optically thick, high-albedo closed participating-media 3D room."""
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    solid = torch.zeros((1, 1, depth, height, width), dtype=torch.float32)
+    solid[:, :, :2, :, :] = 1.0
+    solid[:, :, -2:, :, :] = 1.0
+    solid[:, :, :, :2, :] = 1.0
+    solid[:, :, :, -2:, :] = 1.0
+    solid[:, :, :, :, :2] = 1.0
+    solid[:, :, :, :, -2:] = 1.0
+
+    albedo = torch.full((1, channels, depth, height, width), 0.93, dtype=torch.float32) + 0.05 * torch.rand(
+        (1, channels, 1, 1, 1), generator=gen
+    )
+    wall_emission = torch.zeros((1, channels, depth, height, width), dtype=torch.float32)
+    vol_emission = torch.zeros_like(wall_emission)
+
+    n_obs = int(torch.randint(2, 5, (1,), generator=gen).item())
+    for _ in range(n_obs):
+        oz = int(torch.randint(4, max(6, depth // 3), (1,), generator=gen).item())
+        oy = int(torch.randint(4, max(6, height // 3), (1,), generator=gen).item())
+        ox = int(torch.randint(4, max(6, width // 3), (1,), generator=gen).item())
+        pz = int(torch.randint(3, max(4, depth - oz - 3), (1,), generator=gen).item())
+        py = int(torch.randint(3, max(4, height - oy - 3), (1,), generator=gen).item())
+        px = int(torch.randint(3, max(4, width - ox - 3), (1,), generator=gen).item())
+        solid[0, 0, pz : pz + oz, py : py + oy, px : px + ox] = 1.0
+        albedo[0, :, pz : pz + oz, py : py + oy, px : px + ox] = 0.88 + 0.09 * torch.rand((channels, 1, 1, 1), generator=gen)
+
+    zz, yy, xx = torch.meshgrid(
+        torch.arange(depth, dtype=torch.float32),
+        torch.arange(height, dtype=torch.float32),
+        torch.arange(width, dtype=torch.float32),
+        indexing="ij",
+    )
+    res_scale = 32.0 / float(min(depth, height, width))
+    base_dens = float(0.16 + 0.14 * torch.rand((1,), generator=gen).item()) * res_scale
+    base_om = float(0.965 + 0.025 * torch.rand((1,), generator=gen).item())
+    sigma_s = torch.full((1, channels, depth, height, width), base_dens * base_om, dtype=torch.float32)
+    sigma_a = torch.full((1, channels, depth, height, width), base_dens * (1.0 - base_om), dtype=torch.float32)
+
+    for _ in range(2):
+        cz = float(torch.rand((1,), generator=gen).item() * (depth - 8) + 4)
+        cy = float(torch.rand((1,), generator=gen).item() * (height - 8) + 4)
+        cx = float(torch.rand((1,), generator=gen).item() * (width - 8) + 4)
+        rad = float(torch.rand((1,), generator=gen).item() * (min(depth, height, width) * 0.25) + 5.0)
+        blob = torch.exp(-(((zz - cz) ** 2 + (yy - cy) ** 2 + (xx - cx) ** 2) / (rad * rad))).view(1, 1, depth, height, width)
+        dens = float(0.32 + 0.42 * torch.rand((1,), generator=gen).item()) * res_scale
+        om = float(0.96 + 0.03 * torch.rand((1,), generator=gen).item())
+        tint = 0.85 + 0.15 * torch.rand((1, channels, 1, 1, 1), generator=gen)
+        sigma_s += dens * blob * tint * om
+        sigma_a += dens * blob * tint * (1.0 - om)
+
+    for _ in range(2):
+        lr = 3
+        pz = int(torch.randint(4, max(5, depth - 4 - lr), (1,), generator=gen).item())
+        py = int(torch.randint(4, max(5, height - 4 - lr), (1,), generator=gen).item())
+        px = int(torch.randint(4, max(5, width - 4 - lr), (1,), generator=gen).item())
+        solid[0, 0, pz : pz + lr, py : py + lr, px : px + lr] = 0.0
+        vol_emission[0, :, pz : pz + lr, py : py + lr, px : px + lr] = 2.0 + 3.0 * torch.rand((channels, 1, 1, 1), generator=gen)
+
+    phase_g = float(0.10 + 0.45 * torch.rand((1,), generator=gen).item())
+    dev = torch.device(device)
+    return SceneFields3D(
+        solid=solid.to(dev),
+        albedo=(albedo * solid).to(dev),
+        wall_emission=(wall_emission * solid).to(dev),
+        sigma_a=(sigma_a * (1.0 - solid)).to(dev),
+        sigma_s=(sigma_s * (1.0 - solid)).to(dev),
+        vol_emission=(vol_emission * (1.0 - solid)).to(dev),
         phase_g=phase_g,
     )

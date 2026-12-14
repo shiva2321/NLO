@@ -311,7 +311,7 @@ fn test_cuda_3d_ufno_and_solvers_parity_and_furnace() {
 
     let r_fg = kw3.solve_fgmres_ext(&eng, &k3d, &cu_sc_f, Some((&cu_wts, &cu_uc_f, &mut cu_ws_f)), None, 40, Some(1e-5), None).unwrap();
     let r_gm = kw3.solve_fgmres_ext(&eng, &k3d, &cu_sc_f, None, None, 40, Some(1e-5), None).unwrap();
-    let r_bi = kw3.solve_bicgstab_ext(&eng, &k3d, &cu_sc_f, 40, Some(1e-5), None).unwrap();
+    let r_bi = kw3.solve_bicgstab_ext(&eng, &k3d, &cu_sc_f, None, 40, Some(1e-5), None).unwrap();
     let r_si = kw3.solve_source_iter(&eng, &k3d, &cu_sc_f, 60, Some(1e-5)).unwrap();
     let mid_idx = 8 * 16 * 16 + 8 * 16 + 8;
     for (name, res) in [("3D-CU-FGMRES", &r_fg), ("3D-CU-GMRES", &r_gm), ("3D-CU-BiCG", &r_bi), ("3D-CU-SI", &r_si)] {

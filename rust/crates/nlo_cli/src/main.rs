@@ -141,6 +141,15 @@ fn write_image(path: &Path, hdr: &[f32], w: usize, h: usize, exposure: f32) -> s
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--mc") {
+        let res: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(512);
+        let steps: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(16);
+        let spp: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(4);
+        let out_png = args.get(5).map(|s| s.as_str());
+        println!("=== Neural Light Optimizer Native Rust Continuous 3D MC + Online NRC CLI ===");
+        render_3d::run_cli_mc(res, steps, spp, out_png, write_png_rgb24);
+        return;
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--3d") {
         let grid: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(32);
         let dirs: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(26);

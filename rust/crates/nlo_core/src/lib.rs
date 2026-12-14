@@ -2,7 +2,9 @@
 
 pub mod complex;
 pub mod fft2d;
+pub mod inverse_3d;
 pub mod inverse_cpu;
+pub mod mc_3d;
 pub mod nlom;
 pub mod nlom3;
 pub mod scene;

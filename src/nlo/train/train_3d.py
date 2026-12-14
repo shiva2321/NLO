@@ -23,7 +23,10 @@ from nlo.physics.transport_3d import (
     RadiativeTransport3D,
     SceneFields3D,
     TRAIN_SEEDS_3D,
+    TRAIN_SEEDS_DENSE_3D,
     VAL_SEEDS_3D,
+    VAL_SEEDS_DENSE_3D,
+    generate_dense_scene_3d,
     generate_scene_3d,
     zero_emission_scene_3d,
 )
@@ -52,6 +55,7 @@ class UFNO3dTrainConfig:
     val_tol: float = 1e-3
     seed: int = 42
     device: str = "cuda"
+    dense_media: bool = False
 
 
 def _fresh_3d_item(
@@ -60,15 +64,20 @@ def _fresh_3d_item(
     eng: RadiativeTransport3D,
     device: torch.device,
     phase_g: float,
+    dense_media: bool = False,
 ):
-    sc = generate_scene_3d(
-        rng.choice(train_seeds),
-        eng.depth,
-        eng.height,
-        eng.width,
-        device=device,
-        high_albedo=(rng.random() < 0.85),
-    )
+    seed = rng.choice(train_seeds)
+    if dense_media:
+        sc = generate_dense_scene_3d(seed, eng.depth, eng.height, eng.width, device=device)
+    else:
+        sc = generate_scene_3d(
+            seed,
+            eng.depth,
+            eng.height,
+            eng.width,
+            device=device,
+            high_albedo=(rng.random() < 0.85),
+        )
     sc.phase_g = float(phase_g)
     with torch.no_grad():
         b = eng.primary_emission(sc)
@@ -84,6 +93,7 @@ def _eval_val_sweeps_3d(
     num_dirs: int,
     tol: float,
     tmp_path: Path,
+    max_sweeps: int = 40,
 ) -> tuple[float, float, float]:
     """Return (mean_fgmres_sw, mean_oneshot_sw, mean_res3) strictly on VAL_SEEDS_3D via reused CUDA solver."""
     model.eval()
@@ -91,8 +101,8 @@ def _eval_val_sweeps_3d(
     cu_val.load_nlom3(str(tmp_path))
     fg_sw, os_sw, r3_list = 0.0, 0.0, 0.0
     for args in val_np_scenes:
-        _, s1, _, _, _ = cu_val.solve("ufno_fgmres", *args, num_dirs, 40, tol)
-        _, s2, _, _, _ = cu_val.solve("oneshot_gmres", *args, num_dirs, 40, tol)
+        _, s1, _, _, _ = cu_val.solve("ufno_fgmres", *args, num_dirs, max_sweeps, tol)
+        _, s2, _, _, _ = cu_val.solve("oneshot_gmres", *args, num_dirs, max_sweeps, tol)
         _, _, rel3, _, _ = cu_val.solve("ufno_fgmres", *args, num_dirs, 3, None)
         fg_sw += s1
         os_sw += s2
@@ -128,10 +138,16 @@ def train_ufno3d_operator(
     total_updates = max(1, cfg.steps // max(1, cfg.accum_steps))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_updates, eta_min=cfg.min_lr)
 
-    train_seed_list = list(TRAIN_SEEDS_3D)
+    train_seed_list = list(TRAIN_SEEDS_DENSE_3D if cfg.dense_media else TRAIN_SEEDS_3D)
+    val_seeds_use = VAL_SEEDS_DENSE_3D if cfg.dense_media else VAL_SEEDS_3D
+    val_max_sw = 120 if cfg.dense_media else 40
     val_np_scenes = []
-    for s in list(VAL_SEEDS_3D):
-        sc = generate_scene_3d(s, cfg.depth, cfg.height, cfg.width, device="cpu")
+    for s in list(val_seeds_use):
+        sc = (
+            generate_dense_scene_3d(s, cfg.depth, cfg.height, cfg.width, device="cpu")
+            if cfg.dense_media
+            else generate_scene_3d(s, cfg.depth, cfg.height, cfg.width, device="cpu")
+        )
         val_np_scenes.append(
             (
                 sc.solid[0, 0].numpy(),
@@ -150,7 +166,7 @@ def train_ufno3d_operator(
 
     pool = []
     for _ in range(cfg.pool_size):
-        sc0, v0 = _fresh_3d_item(rng, train_seed_list, eng, dev, 0.0)
+        sc0, v0 = _fresh_3d_item(rng, train_seed_list, eng, dev, 0.0, dense_media=cfg.dense_media)
         pool.append(
             (
                 sc0.solid.cpu(),
@@ -165,7 +181,7 @@ def train_ufno3d_operator(
         )
 
     init_fg, init_os, init_r3 = _eval_val_sweeps_3d(
-        cu_val, ema_model, val_np_scenes, cfg.num_dirs, cfg.val_tol, val_tmp
+        cu_val, ema_model, val_np_scenes, cfg.num_dirs, cfg.val_tol, val_tmp, max_sweeps=val_max_sw
     )
     print(f"[train3d] init val@{cfg.val_tol:.0e}: fg={init_fg:.2f} os={init_os:.2f} r3={init_r3:.4f}", flush=True)
     best_score = (init_fg + 0.5 * init_os, init_r3)
@@ -204,7 +220,7 @@ def train_ufno3d_operator(
             )
             v0_flat = v_c.to(dev).view(1, N)
         else:
-            sc, v0 = _fresh_3d_item(rng, train_seed_list, eng, dev, batch_g)
+            sc, v0 = _fresh_3d_item(rng, train_seed_list, eng, dev, batch_g, dense_media=cfg.dense_media)
             v0_flat = v0.view(1, N)
 
         zero_sc = zero_emission_scene_3d(sc)
@@ -299,7 +315,7 @@ def train_ufno3d_operator(
                     res_unit,
                 )
             else:
-                scf, v0f = _fresh_3d_item(rng, train_seed_list, eng, dev, 0.0)
+                scf, v0f = _fresh_3d_item(rng, train_seed_list, eng, dev, 0.0, dense_media=cfg.dense_media)
                 pool[slot] = (
                     scf.solid.cpu(),
                     scf.albedo.cpu(),
@@ -320,6 +336,7 @@ def train_ufno3d_operator(
             with torch.no_grad():
                 for pe, pm in zip(ema_model.parameters(), model.parameters()):
                     pe.mul_(cfg.ema_decay).add_(pm, alpha=1.0 - cfg.ema_decay)
+            torch.cuda.empty_cache()
 
         if step % 20 == 0 and step % cfg.eval_every != 0:
             torch.cuda.empty_cache()
@@ -328,7 +345,7 @@ def train_ufno3d_operator(
         if step % cfg.eval_every == 0 or step == cfg.steps:
             torch.cuda.empty_cache()
             val_fg, val_os, val_r3 = _eval_val_sweeps_3d(
-                cu_val, ema_model, val_np_scenes, cfg.num_dirs, cfg.val_tol, val_tmp
+                cu_val, ema_model, val_np_scenes, cfg.num_dirs, cfg.val_tol, val_tmp, max_sweeps=val_max_sw
             )
             score = (val_fg + 0.5 * val_os, val_r3)
             if score < best_score:
@@ -372,6 +389,21 @@ def train_ufno3d_operator(
         "nlom3_path": str(nlom3_path),
         "history": history,
     }
-    (out_p / "train_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    meta_mod = Path(__file__).resolve().parents[3] / ".integrity" / "results_meta.py"
+    if meta_mod.exists():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("results_meta", meta_mod)
+        rm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rm)
+        repo_root = Path(__file__).resolve().parents[3]
+        meta = rm.build_meta(
+            exp_id="train_3d_dense" if cfg.dense_media else "train_3d",
+            seeds=[int(s) for s in val_seeds_use],
+            config=asdict(cfg),
+            repo_root=repo_root,
+        )
+        rm.write_results(out_p / "train_summary.json", summary, meta)
+    else:
+        (out_p / "train_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     torch.cuda.empty_cache()
     return summary
