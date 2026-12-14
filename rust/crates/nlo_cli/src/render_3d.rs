@@ -1,5 +1,6 @@
 //! 3D Global Illumination multi-slice + volumetric camera PNG renderer for `nlo_cli --3d`.
 
+use nlo_core::bvh_mesh::{generate_game_scene, GameMeshScene, GameSceneFamily};
 use nlo_core::mc_3d::{render_mc_3d_cpu, McCamera3D, McScene3D};
 use nlo_core::nlom3::Ufno3dWeights;
 use nlo_core::transport_3d::{CpuTransport3D, SceneFields3D};
@@ -8,6 +9,7 @@ use nlo_cuda::cuda_3d::{
     Cuda3dKernels, CudaKrylov3dWorkspace, CudaScene3dCache, CudaUfno3dCache, CudaUfno3dWeights,
     CudaUfno3dWorkspace,
 };
+use nlo_cuda::cuda_game_gi::{CudaBvhScene, CudaGameGiKernels, CudaGameGiWorkspace, GameGiConfig};
 use nlo_cuda::cuda_mc::{CudaMcNrcKernels, CudaMcScene, CudaNrcWorkspace};
 use nlo_cuda::CudaEngine;
 use std::path::Path;
@@ -395,5 +397,76 @@ pub fn run_cli_mc(
     } else {
         let cpu_res = render_mc_3d_cpu(&sc, &cam, res.min(128), res.min(128), spp.max(4), 8, 42);
         println!("[CPU MC fallback {}x{}] {spp}spp in {:.2} ms", cpu_res.width, cpu_res.height, cpu_res.elapsed_ms);
+    }
+}
+
+pub fn run_cli_game(
+    scene_or_obj: &str,
+    width: usize,
+    height: usize,
+    gi_mode: usize,
+    out_png: Option<&str>,
+    write_png_fn: fn(&Path, usize, usize, &[u8]) -> std::io::Result<()>,
+) {
+    let sc = if let Some(fam) = GameSceneFamily::from_name(scene_or_obj) {
+        generate_game_scene(9500, fam)
+    } else {
+        GameMeshScene::from_obj_file(Path::new(scene_or_obj)).expect("Invalid scene preset or .obj path")
+    };
+    let cam_fin = McCamera3D {
+        pos: [sc.default_cam_pos[0] + 0.14, sc.default_cam_pos[1], sc.default_cam_pos[2] + 0.08],
+        look_at: sc.default_cam_look,
+        up: [0.0, 1.0, 0.0],
+        fov_deg: sc.default_fov_deg,
+    };
+
+    let cu = CudaEngine::new(0).expect("CUDA GPU required for nlo_cli --game");
+    let k_gi = CudaGameGiKernels::new(&cu).unwrap();
+    let k_mc = CudaMcNrcKernels::new(&cu).unwrap();
+    let (cu_sc, _) = CudaBvhScene::from_scene(&cu, &sc).unwrap();
+    let mut ws = CudaGameGiWorkspace::new(&cu, 2048, width.max(64), height.max(64), 42).unwrap();
+
+    let cfg = GameGiConfig { gi_mode: gi_mode.min(1), train_steps: 3, profile_stages: false, ..GameGiConfig::default() };
+    let mut gi_res = None;
+    for f in 0..16 {
+        let fr = (f as f32) / 15.0;
+        let cf = McCamera3D {
+            pos: [sc.default_cam_pos[0] + 0.14 * fr, sc.default_cam_pos[1], sc.default_cam_pos[2] + 0.08 * fr],
+            ..cam_fin
+        };
+        gi_res = Some(ws.render_frame(&cu, &k_gi, &k_mc, &cu_sc, &cf, width, height, &cfg, 5000 + f as u64).unwrap());
+    }
+    let last_gi = gi_res.unwrap();
+    let (mc1_hdr, mc1_ms) = ws.render_pure_mc(&cu, &k_gi, &cu_sc, &cam_fin, width, height, 1, 10, 777).unwrap();
+    let (ref_hdr, ref_ms) = ws.render_pure_mc(&cu, &k_gi, &cu_sc, &cam_fin, width, height, 128, 10, 9999).unwrap();
+
+    let mse_of = |a: &[f32], b: &[f32]| -> f64 {
+        a.iter().zip(b.iter()).map(|(&x, &y)| ((x as f64) - (y as f64)).powi(2)).sum::<f64>() / (a.len().max(1) as f64)
+    };
+    let gi_mse = mse_of(&last_gi.hdr, &ref_hdr);
+    let mc_mse = mse_of(&mc1_hdr, &ref_hdr);
+    let tag = if cfg.gi_mode == 0 { "ZeroInd" } else { "Hyb1B" };
+    println!(
+        "[CUDA GameGI {scene_or_obj} {} tris / {} emits | {width}x{height} {tag}] MSE={gi_mse:.5} ({:.2} ms/f, {:.1} FPS) vs PureMC 1spp MSE={mc_mse:.5} ({mc1_ms:.2} ms) | Ref128={ref_ms:.0}ms",
+        sc.tris.len(), cu_sc.num_emissives, last_gi.total_ms, 1000.0 / last_gi.total_ms.max(0.1)
+    );
+
+    if let Some(path) = out_png {
+        let full_w = width * 3;
+        let mut rgb = vec![0u8; full_w * height * 3];
+        for (pi, phdr) in [&mc1_hdr, &last_gi.hdr, &ref_hdr].iter().enumerate() {
+            for y in 0..height {
+                for x in 0..width {
+                    let sidx = (y * width + x) * 3;
+                    let didx = (y * full_w + pi * width + x) * 3;
+                    let col = tonemap_aces(phdr[sidx], phdr[sidx + 1], phdr[sidx + 2], 1.0);
+                    rgb[didx] = col[0];
+                    rgb[didx + 1] = col[1];
+                    rgb[didx + 2] = col[2];
+                }
+            }
+        }
+        write_png_fn(Path::new(path), full_w, height, &rgb).expect("GameGI PNG write failed");
+        println!("Wrote 3-panel PureMC_1spp / GameGI_{tag} / Ref128 comparison PNG to {path}");
     }
 }

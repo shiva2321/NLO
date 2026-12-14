@@ -13,6 +13,7 @@ import torch
 from PIL import Image, ImageTk
 
 from nlo.inverse.lighting_opt import _compose_scene_with_lamps, optimize_lamp_powers
+from nlo.game_gi import GAME_FAMILIES, aces_tonemap
 from nlo.mc import McCameraConfig, McSceneArrays, hdr_to_srgb_uint8, preset_mc_scene
 from nlo.model.fast_v3 import FastLightOptimizerV3, solve_v3_iterative
 from nlo.model.ufno_fgmres import SpectralLightPreconditioner, solve_fgmres, solve_gmres
@@ -34,6 +35,7 @@ STUDIO_MODES = (
     "2D GI Studio",
     "3D Volumetric + InvOpt",
     "3D Continuous MC + Online NRC",
+    "Game-Scale BVH GI (HD + SVGF + ReSTIR)",
 )
 MC_PRESET_NAMES = ("Cornell Continuous + Fog", "Cornell Specular + Indirect Cove")
 
@@ -266,6 +268,13 @@ class InteractiveLightApp:
         self.mc_hdr: np.ndarray | None = None
         self.mc_scene_key: tuple[str, float] | None = None
 
+        # Game-Scale BVH + Hash-NRC + ReSTIR + SVGF state (lazy init)
+        self.game_gi = None
+        self.game_hdr: np.ndarray | None = None
+        self.game_scene_key: str | None = None
+        self.game_light_scale: float = 1.0
+        self.game_cam_base: tuple[np.ndarray, np.ndarray, float] | None = None
+
         default_solver = "U-FNO + FGMRES (90K)" if self.ufno_model is not None else "NLO V3 (65K)"
 
         self.root = tk.Tk()
@@ -385,6 +394,23 @@ class InteractiveLightApp:
         ttk.Scale(mc_srow, from_=0, to=16, variable=self.mc_steps_var, orient="horizontal").pack(side=tk.LEFT, fill="x", expand=True, padx=4)
         ttk.Label(mc_srow, text="LightPwr").pack(side=tk.LEFT)
         ttk.Scale(mc_srow, from_=0.3, to=2.2, variable=self.mc_light_var, orient="horizontal").pack(side=tk.LEFT, fill="x", expand=True, padx=4)
+
+        ttk.Separator(ctrl, orient="horizontal").pack(fill="x", pady=4)
+        ttk.Label(ctrl, text="Game-Scale BVH GI (HD)", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        g_row = ttk.Frame(ctrl)
+        g_row.pack(fill="x", pady=2)
+        self.game_family_var = tk.StringVar(value=GAME_FAMILIES[0])
+        g_cb = ttk.Combobox(g_row, textvariable=self.game_family_var, values=list(GAME_FAMILIES), state="readonly")
+        g_cb.pack(side=tk.LEFT, fill="x", expand=True, padx=(0, 4))
+        ttk.Button(g_row, text="Reset GI", command=self._reset_game_gi).pack(side=tk.LEFT)
+        self.game_hyb_var = tk.BooleanVar(value=False)
+        self.game_restir_var = tk.BooleanVar(value=True)
+        self.game_svgf_var = tk.BooleanVar(value=True)
+        g_togs = ttk.Frame(ctrl)
+        g_togs.pack(fill="x")
+        ttk.Checkbutton(g_togs, text="1-Bounce Hyb", variable=self.game_hyb_var).pack(side=tk.LEFT)
+        ttk.Checkbutton(g_togs, text="ReSTIR", variable=self.game_restir_var).pack(side=tk.LEFT, padx=4)
+        ttk.Checkbutton(g_togs, text="SVGF", variable=self.game_svgf_var).pack(side=tk.LEFT)
 
         self.hud_var = tk.StringVar(value="Initializing...")
         ttk.Label(ctrl, textvariable=self.hud_var, font=("Consolas", 9), justify="left").pack(anchor="w", pady=(4, 0))
@@ -581,6 +607,11 @@ class InteractiveLightApp:
         if self.mc_nrc is not None:
             self.mc_nrc.reset(101, -4.0)
         self.mc_scene_key = None
+
+    def _reset_game_gi(self) -> None:
+        if self.game_gi is not None:
+            self.game_gi.reset_all(101, -4.0)
+        self.game_scene_key = None
 
     def _on_studio_mode_change(self) -> None:
         self.inverse_note = ""
@@ -811,6 +842,62 @@ class InteractiveLightApp:
                 f"Scene  : {pname} (pwr={lscale:.2f}x)\n"
                 f"Orbit  : yaw={float(self.yaw_var.get()):+.1f} pitch={float(self.pitch_var.get()):+.1f}\n"
                 f"Kernel : {k_ms:.2f} ms | Frame: {dt_ms:.1f} ms ({fps:.1f} FPS)"
+            )
+            return np.asarray(img, dtype=np.uint8), hud
+
+        if smode == "Game-Scale BVH GI (HD + SVGF + ReSTIR)":
+            fam = self.game_family_var.get()
+            lscale = float(self.mc_light_var.get())
+            if self.game_gi is None and nlo_rs is not None and self.device.type == "cuda":
+                self.game_gi = nlo_rs.RustGameGiEngine(2048, 1280, 720, 42)
+            if self.game_gi is None:
+                return np.zeros((self.canvas_size, self.canvas_size, 3), dtype=np.uint8), "CUDA GameGI unavailable"
+            if self.game_scene_key != fam:
+                self.game_gi.set_preset(fam, seed=9500)
+                self.game_gi.reset_all(101, -4.0)
+                bpos, blook, bfov = self.game_gi.default_camera()
+                self.game_cam_base = (np.asarray(bpos, dtype=np.float32), np.asarray(blook, dtype=np.float32), float(bfov))
+                self.game_scene_key = fam
+                self.game_light_scale = -1.0
+            if abs(self.game_light_scale - lscale) > 1e-4:
+                self.game_gi.update_lighting(light_scale=lscale, sun_scale=lscale)
+                self.game_light_scale = lscale
+
+            bpos, blook, bfov = self.game_cam_base
+            rel = bpos - blook
+            dist = float(np.linalg.norm(rel))
+            base_yaw = math.atan2(float(rel[0]), float(rel[2]))
+            base_pitch = math.asin(max(-0.95, min(0.95, float(rel[1]) / max(dist, 1e-4))))
+            yaw = base_yaw + math.radians(float(self.yaw_var.get()))
+            pitch = max(-1.2, min(1.2, base_pitch + math.radians(float(self.pitch_var.get()))))
+            cam_pos = [
+                float(blook[0]) + dist * math.cos(pitch) * math.sin(yaw),
+                float(blook[1]) + dist * math.sin(pitch),
+                float(blook[2]) + dist * math.cos(pitch) * math.cos(yaw),
+            ]
+            self.frame_idx += 1
+            gw, gh = 640, 360
+            gi_mode = 1 if self.game_hyb_var.get() else 0
+            osteps = min(6, int(self.mc_steps_var.get()))
+            nrc_on = self.mc_nrc_on_var.get()
+            hdr, gstats = self.game_gi.render_frame(
+                cam_pos, blook.tolist(), fov_deg=bfov, width=gw, height=gh,
+                gi_mode=gi_mode, use_restir=bool(self.game_restir_var.get()),
+                use_svgf=bool(self.game_svgf_var.get()), use_nrc=nrc_on,
+                train_steps=(osteps if nrc_on else 0), train_rays=2048,
+                lr=0.018, ema_decay=0.90, profile_stages=False, seed=7000 + self.frame_idx,
+            )
+            self.game_hdr = hdr
+            rgb_g = aces_tonemap(hdr, exposure=exp)
+            img = Image.fromarray(rgb_g, mode="RGB").resize((self.canvas_size, self.canvas_size), Image.Resampling.BILINEAR)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            fps = 1000.0 / max(dt_ms, 0.1)
+            gtag = "Hyb1B" if gi_mode == 1 else "ZeroInd"
+            hud = (
+                f"Mode   : BVH2+ReSTIR+HashNRC+SVGF ({gtag})\n"
+                f"Scene  : {fam} ({self.game_gi.tri_count()} tris, pwr={lscale:.2f}x) @ {gw}x{gh}\n"
+                f"Flags  : NRC={'ON' if nrc_on else 'OFF'} ReSTIR={'ON' if self.game_restir_var.get() else 'OFF'} SVGF={'ON' if self.game_svgf_var.get() else 'OFF'}\n"
+                f"GPU    : {gstats['total_ms']:.2f} ms | Frame: {dt_ms:.1f} ms ({fps:.1f} FPS)"
             )
             return np.asarray(img, dtype=np.uint8), hud
 

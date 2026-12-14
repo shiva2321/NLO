@@ -99,5 +99,18 @@ def test_interactive_studio_headless_rust_and_pytorch():
             app.mc_nrc_on_var.set(False)
             img_mc, hud_mc = app.step_once_image()
             assert img_mc.shape == (512, 512, 3) and "Pure MC" in hud_mc
+
+            # Mode 4: Game-Scale BVH GI (HD + SVGF + ReSTIR)
+            app.studio_mode_var.set("Game-Scale BVH GI (HD + SVGF + ReSTIR)")
+            app._on_studio_mode_change()
+            app.game_family_var.set("Colonnade")
+            app.game_hyb_var.set(False)
+            app.mc_nrc_on_var.set(True)
+            img_g0, hud_g0 = app.step_once_image()
+            assert img_g0.shape == (512, 512, 3) and "ZeroInd" in hud_g0 and "Colonnade" in hud_g0
+            assert app.game_hdr is not None and app.game_hdr.shape == (360, 640, 3) and np.all(np.isfinite(app.game_hdr))
+            app.game_hyb_var.set(True)
+            img_g1, hud_g1 = app.step_once_image()
+            assert img_g1.shape == (512, 512, 3) and "Hyb1B" in hud_g1
     finally:
         app.root.destroy()

@@ -40,12 +40,12 @@ pub struct CudaMcNrcKernels {
     fn_nrc_eval_splat_soa: CudaFunction,
     fn_nrc_backup: CudaFunction,
     fn_nrc_encode: CudaFunction,
-    fn_nrc_lin_fwd: CudaFunction,
-    fn_nrc_loss_bwd: CudaFunction,
-    fn_nrc_lin_bwd_act: CudaFunction,
-    fn_nrc_lin_bwd_w: CudaFunction,
+    pub fn_nrc_lin_fwd: CudaFunction,
+    pub fn_nrc_loss_bwd: CudaFunction,
+    pub fn_nrc_lin_bwd_act: CudaFunction,
+    pub fn_nrc_lin_bwd_w: CudaFunction,
     fn_nrc_grid_bwd: CudaFunction,
-    fn_nrc_adamw_ema: CudaFunction,
+    pub fn_nrc_adamw_ema: CudaFunction,
 }
 
 impl CudaMcNrcKernels {

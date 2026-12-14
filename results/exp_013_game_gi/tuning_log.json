@@ -1,0 +1,123 @@
+{
+  "candidates": [
+    {
+      "name": "cfg_lr010_s2",
+      "train_steps": 2,
+      "train_rays": 1536,
+      "lr": 0.01,
+      "ema_decay": 0.9,
+      "val_zero_mse": 0.03939144140241167,
+      "val_hyb1b_mse": 0.03322893198288909,
+      "val_zero_ms": 6.4312,
+      "val_hyb1b_ms": 7.8163904761904766,
+      "combined_score": 0.03631018669265038
+    },
+    {
+      "name": "cfg_lr015_s2",
+      "train_steps": 2,
+      "train_rays": 2048,
+      "lr": 0.015,
+      "ema_decay": 0.9,
+      "val_zero_mse": 0.03952900391741445,
+      "val_hyb1b_mse": 0.0333289884576487,
+      "val_zero_ms": 6.569233333333334,
+      "val_hyb1b_ms": 8.107857142857142,
+      "combined_score": 0.03642899618753158
+    },
+    {
+      "name": "cfg_lr015_s3",
+      "train_steps": 3,
+      "train_rays": 2048,
+      "lr": 0.015,
+      "ema_decay": 0.9,
+      "val_zero_mse": 0.03773960824679282,
+      "val_hyb1b_mse": 0.033402697650156084,
+      "val_zero_ms": 8.138566666666666,
+      "val_hyb1b_ms": 9.514128571428571,
+      "combined_score": 0.035571152948474453
+    },
+    {
+      "name": "cfg_lr020_s2",
+      "train_steps": 2,
+      "train_rays": 2048,
+      "lr": 0.02,
+      "ema_decay": 0.88,
+      "val_zero_mse": 0.0392170241029501,
+      "val_hyb1b_mse": 0.03338305832014437,
+      "val_zero_ms": 5.964995238095239,
+      "val_hyb1b_ms": 8.509747619047618,
+      "combined_score": 0.036300041211547236
+    },
+    {
+      "name": "cfg_lr012_s3",
+      "train_steps": 3,
+      "train_rays": 1536,
+      "lr": 0.012,
+      "ema_decay": 0.92,
+      "val_zero_mse": 0.03880320926255541,
+      "val_hyb1b_mse": 0.033318321341260754,
+      "val_zero_ms": 7.66415238095238,
+      "val_hyb1b_ms": 10.1322,
+      "combined_score": 0.03606076530190808
+    },
+    {
+      "name": "cfg_lr018_s3",
+      "train_steps": 3,
+      "train_rays": 2048,
+      "lr": 0.018,
+      "ema_decay": 0.9,
+      "val_zero_mse": 0.03729134280920849,
+      "val_hyb1b_mse": 0.033414657222242954,
+      "val_zero_ms": 10.984214285714286,
+      "val_hyb1b_ms": 13.298847619047617,
+      "combined_score": 0.03535300001572572
+    }
+  ],
+  "selected": {
+    "name": "cfg_lr018_s3",
+    "train_steps": 3,
+    "train_rays": 2048,
+    "lr": 0.018,
+    "ema_decay": 0.9,
+    "val_zero_mse": 0.03729134280920849,
+    "val_hyb1b_mse": 0.033414657222242954,
+    "val_zero_ms": 10.984214285714286,
+    "val_hyb1b_ms": 13.298847619047617,
+    "combined_score": 0.03535300001572572
+  },
+  "_meta": {
+    "exp_id": "exp_013_game_gi",
+    "git_commit": "23e942a08b476129b2976d806a3538336a3c9447",
+    "git_dirty": true,
+    "seeds": [
+      9000,
+      9001,
+      9002,
+      9003,
+      9004,
+      9005,
+      9006,
+      9007,
+      9008,
+      9009,
+      9010,
+      9011,
+      9012,
+      9013,
+      9014,
+      9015,
+      9016,
+      9017,
+      9018,
+      9019,
+      9020
+    ],
+    "config": {
+      "resolution": "640x360",
+      "candidates_tried": 6
+    },
+    "command": "python scripts/tune_exp013_game.py",
+    "timestamp_utc": "2026-12-14T15:19:55+00:00",
+    "python": "3.12.10"
+  }
+}

@@ -1,5 +1,6 @@
 //! Python PyO3 + NumPy bridge (`import nlo_rs`) to zero-allocation Rust CPU & CUDA solvers.
 
+use nlo_core::bvh_mesh::{generate_game_scene, GameMeshScene, GameSceneFamily};
 use nlo_core::inverse_3d::optimize_lamp_powers_3d_cpu;
 use nlo_core::mc_3d::{McBox, McCamera3D, McMaterial, McMedium, McRectLight, McScene3D, McSphere, render_mc_3d_cpu};
 use nlo_core::nlom::UfnoWeights;
@@ -20,6 +21,7 @@ use nlo_cuda::cuda_3d::{
     Cuda3dKernels, CudaKrylov3dWorkspace, CudaScene3dCache, CudaUfno3dCache, CudaUfno3dWeights,
     CudaUfno3dWorkspace,
 };
+use nlo_cuda::cuda_game_gi::{CudaBvhScene, CudaGameGiKernels, CudaGameGiWorkspace, GameGiConfig};
 use nlo_cuda::cuda_mc::{CudaMcNrcKernels, CudaMcScene, CudaNrcWorkspace, TOTAL_NRC_PARAMS};
 use nlo_cuda::{
     optimize_lamp_powers_cuda, CudaEngine, CudaKrylovWorkspace, CudaSceneCache, CudaUfnoCache, CudaUfnoWeights,
@@ -31,7 +33,9 @@ use numpy::{
 };
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use std::collections::HashMap;
+use std::path::Path;
 
 fn make_scene(
     solid: PyReadonlyArray2<'_, f32>,
@@ -1157,6 +1161,292 @@ impl RustMcNrcSolver3D {
     }
 }
 
+#[pyclass(unsendable)]
+pub struct RustGameGiEngine {
+    eng: CudaEngine,
+    k_gi: CudaGameGiKernels,
+    k_mc: CudaMcNrcKernels,
+    ws: CudaGameGiWorkspace,
+    base_scene: Option<GameMeshScene>,
+    cur_scene: Option<GameMeshScene>,
+    cu_scene: Option<CudaBvhScene>,
+}
+
+impl RustGameGiEngine {
+    fn upload_scene(&mut self, sc: GameMeshScene) -> PyResult<()> {
+        let (cu_sc, _packed) = CudaBvhScene::from_scene(&self.eng, &sc)
+            .map_err(|e| PyRuntimeError::new_err(format!("BVH CUDA upload failed: {e:?}")))?;
+        self.base_scene = Some(sc.clone());
+        self.cur_scene = Some(sc);
+        self.cu_scene = Some(cu_sc);
+        self.ws.reset_history();
+        Ok(())
+    }
+}
+
+#[pymethods]
+impl RustGameGiEngine {
+    #[new]
+    #[pyo3(signature = (max_train_rays=2048, max_width=1280, max_height=720, seed=42))]
+    pub fn new(max_train_rays: usize, max_width: usize, max_height: usize, seed: u64) -> PyResult<Self> {
+        let eng = CudaEngine::new(0).map_err(|e| PyRuntimeError::new_err(format!("CUDA init failed: {e:?}")))?;
+        let k_gi = CudaGameGiKernels::new(&eng)
+            .map_err(|e| PyRuntimeError::new_err(format!("GameGI kernel load failed: {e:?}")))?;
+        let k_mc = CudaMcNrcKernels::new(&eng)
+            .map_err(|e| PyRuntimeError::new_err(format!("NRC kernel load failed: {e:?}")))?;
+        let ws = CudaGameGiWorkspace::new(&eng, max_train_rays, max_width, max_height, seed)
+            .map_err(|e| PyRuntimeError::new_err(format!("GameGI workspace failed: {e:?}")))?;
+        Ok(Self { eng, k_gi, k_mc, ws, base_scene: None, cur_scene: None, cu_scene: None })
+    }
+
+    #[pyo3(signature = (family="ArchVilla", seed=9500, light_scale=1.0, sun_scale=1.0, fog_density=-1.0))]
+    pub fn set_preset(
+        &mut self,
+        family: &str,
+        seed: u64,
+        light_scale: f32,
+        sun_scale: f32,
+        fog_density: f32,
+    ) -> PyResult<(usize, i32)> {
+        let fam = GameSceneFamily::from_name(family)
+            .ok_or_else(|| PyRuntimeError::new_err(format!("Unknown game scene family: {family}")))?;
+        let mut sc = generate_game_scene(seed, fam);
+        if (light_scale - 1.0).abs() > 1e-6 {
+            for m in &mut sc.materials {
+                for c in &mut m.emission {
+                    *c *= light_scale;
+                }
+            }
+        }
+        if (sun_scale - 1.0).abs() > 1e-6 {
+            for c in &mut sc.env.sun_rad {
+                *c *= sun_scale;
+            }
+        }
+        if fog_density >= 0.0 {
+            sc.env.fog_sigma_t = fog_density;
+        }
+        self.upload_scene(sc)?;
+        Ok((self.tri_count(), self.emissive_count()))
+    }
+
+    pub fn load_obj(&mut self, path: &str) -> PyResult<(usize, i32)> {
+        let sc = GameMeshScene::from_obj_file(Path::new(path))
+            .map_err(PyRuntimeError::new_err)?;
+        self.upload_scene(sc)?;
+        Ok((self.tri_count(), self.emissive_count()))
+    }
+
+    #[pyo3(signature = (obj_text, mtl_text=None))]
+    pub fn load_obj_str(&mut self, obj_text: &str, mtl_text: Option<&str>) -> PyResult<(usize, i32)> {
+        let sc = GameMeshScene::from_obj_str(obj_text, mtl_text);
+        self.upload_scene(sc)?;
+        Ok((self.tri_count(), self.emissive_count()))
+    }
+
+    #[pyo3(signature = (light_scale=1.0, sun_scale=1.0, fog_density=-1.0, color_tint=[1.0, 1.0, 1.0]))]
+    pub fn update_lighting(
+        &mut self,
+        light_scale: f32,
+        sun_scale: f32,
+        fog_density: f32,
+        color_tint: [f32; 3],
+    ) -> PyResult<()> {
+        let base = self.base_scene.as_ref().ok_or_else(|| PyRuntimeError::new_err("Call set_preset or load_obj first"))?;
+        let cu = self.cu_scene.as_mut().ok_or_else(|| PyRuntimeError::new_err("No CUDA scene"))?;
+        let mut sc = base.clone();
+        for m in &mut sc.materials {
+            if m.emission[0] + m.emission[1] + m.emission[2] > 1e-5 {
+                m.emission = [
+                    m.emission[0] * light_scale * color_tint[0],
+                    m.emission[1] * light_scale * color_tint[1],
+                    m.emission[2] * light_scale * color_tint[2],
+                ];
+            }
+        }
+        sc.env.sun_rad = [
+            sc.env.sun_rad[0] * sun_scale * color_tint[0],
+            sc.env.sun_rad[1] * sun_scale * color_tint[1],
+            sc.env.sun_rad[2] * sun_scale * color_tint[2],
+        ];
+        if fog_density >= 0.0 {
+            sc.env.fog_sigma_t = fog_density;
+        }
+        let packed = sc.build_bvh();
+        cu.update_materials_and_env(&self.eng, &packed, &sc.env)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        self.cur_scene = Some(sc);
+        Ok(())
+    }
+
+    #[pyo3(signature = (dx, dy, dz, light_scale=1.0, sun_scale=1.0))]
+    pub fn shift_lights(&mut self, dx: f32, dy: f32, dz: f32, light_scale: f32, sun_scale: f32) -> PyResult<()> {
+        let base = self.base_scene.as_ref().ok_or_else(|| PyRuntimeError::new_err("Call set_preset or load_obj first"))?;
+        let mut sc = base.clone();
+        let mats = &sc.materials;
+        for t in &mut sc.tris {
+            let m = &mats[(t.mat_id as usize).min(mats.len() - 1)];
+            if m.emission[0] + m.emission[1] + m.emission[2] > 1e-5 {
+                for v in &mut t.v {
+                    v[0] += dx;
+                    v[1] += dy;
+                    v[2] += dz;
+                }
+            }
+        }
+        for m in &mut sc.materials {
+            if m.emission[0] + m.emission[1] + m.emission[2] > 1e-5 {
+                m.emission = [m.emission[0] * light_scale, m.emission[1] * light_scale, m.emission[2] * light_scale];
+            }
+        }
+        sc.env.sun_rad = [sc.env.sun_rad[0] * sun_scale, sc.env.sun_rad[1] * sun_scale, sc.env.sun_rad[2] * sun_scale];
+        let (cu_sc, _packed) = CudaBvhScene::from_scene(&self.eng, &sc)
+            .map_err(|e| PyRuntimeError::new_err(format!("BVH rebuild failed: {e:?}")))?;
+        self.cur_scene = Some(sc);
+        self.cu_scene = Some(cu_sc);
+        Ok(())
+    }
+
+    pub fn default_camera(&self) -> PyResult<([f32; 3], [f32; 3], f32)> {
+        let sc = self.cur_scene.as_ref().ok_or_else(|| PyRuntimeError::new_err("No scene loaded"))?;
+        Ok((sc.default_cam_pos, sc.default_cam_look, sc.default_fov_deg))
+    }
+
+    pub fn tri_count(&self) -> usize {
+        self.cur_scene.as_ref().map(|s| s.tris.len()).unwrap_or(0)
+    }
+
+    pub fn emissive_count(&self) -> i32 {
+        self.cu_scene.as_ref().map(|s| s.num_emissives).unwrap_or(0)
+    }
+
+    pub fn reset_history(&mut self) {
+        self.ws.reset_history();
+    }
+
+    #[pyo3(signature = (seed=42, out_bias=-4.0))]
+    pub fn reset_all(&mut self, seed: u64, out_bias: f32) -> PyResult<()> {
+        self.ws.reset_all(&self.eng, seed, out_bias).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (cam_pos, look_at, up=[0.0, 1.0, 0.0], fov_deg=66.0, aspect=16.0/9.0, n_steps=4, num_rays=2048, lr=0.015, ema_decay=0.90, seed=1, blind_zero=false, max_hash_levels=5))]
+    pub fn step_online(
+        &mut self,
+        cam_pos: [f32; 3],
+        look_at: [f32; 3],
+        up: [f32; 3],
+        fov_deg: f32,
+        aspect: f32,
+        n_steps: usize,
+        num_rays: usize,
+        lr: f32,
+        ema_decay: f32,
+        seed: u64,
+        blind_zero: bool,
+        max_hash_levels: usize,
+    ) -> PyResult<f64> {
+        let cu = self.cu_scene.as_ref().ok_or_else(|| PyRuntimeError::new_err("Call set_preset or load_obj first"))?;
+        let cam = McCamera3D { pos: cam_pos, look_at, up, fov_deg };
+        self.ws
+            .step_online_train(&self.eng, &self.k_gi, &self.k_mc, cu, &cam, aspect, n_steps, num_rays, lr, ema_decay, seed, blind_zero, max_hash_levels)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        cam_pos, look_at, up=[0.0, 1.0, 0.0], fov_deg=66.0, width=1280, height=720,
+        gi_mode=0, use_restir=true, restir_mode=1, use_svgf=true, use_nrc=true,
+        train_steps=2, train_rays=2048, lr=0.015, ema_decay=0.90, max_hash_levels=5,
+        blind_zero=false, jitter_aa=true, profile_stages=true, seed=1
+    ))]
+    pub fn render_frame<'py>(
+        &mut self,
+        py: Python<'py>,
+        cam_pos: [f32; 3],
+        look_at: [f32; 3],
+        up: [f32; 3],
+        fov_deg: f32,
+        width: usize,
+        height: usize,
+        gi_mode: usize,
+        use_restir: bool,
+        restir_mode: usize,
+        use_svgf: bool,
+        use_nrc: bool,
+        train_steps: usize,
+        train_rays: usize,
+        lr: f32,
+        ema_decay: f32,
+        max_hash_levels: usize,
+        blind_zero: bool,
+        jitter_aa: bool,
+        profile_stages: bool,
+        seed: u64,
+    ) -> PyResult<(Bound<'py, PyArray3<f32>>, Bound<'py, PyDict>)> {
+        let cu = self.cu_scene.as_ref().ok_or_else(|| PyRuntimeError::new_err("Call set_preset or load_obj first"))?;
+        let cam = McCamera3D { pos: cam_pos, look_at, up, fov_deg };
+        let cfg = GameGiConfig {
+            gi_mode,
+            use_restir,
+            restir_mode,
+            use_svgf,
+            use_nrc,
+            train_steps,
+            train_rays,
+            lr,
+            ema_decay,
+            max_hash_levels,
+            blind_zero,
+            jitter_aa,
+            profile_stages,
+        };
+        let res = self.ws
+            .render_frame(&self.eng, &self.k_gi, &self.k_mc, cu, &cam, width, height, &cfg, seed)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        let arr = res
+            .hdr
+            .into_pyarray(py)
+            .reshape([height, width, 3])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape hdr failed: {e}")))?;
+        let d = PyDict::new(py);
+        d.set_item("gbuf_ms", res.gbuf_ms)?;
+        d.set_item("restir_ms", res.restir_ms)?;
+        d.set_item("nrc_train_ms", res.nrc_train_ms)?;
+        d.set_item("nrc_eval_ms", res.nrc_eval_ms)?;
+        d.set_item("svgf_ms", res.svgf_ms)?;
+        d.set_item("total_ms", res.total_ms)?;
+        Ok((arr, d))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (cam_pos, look_at, up=[0.0, 1.0, 0.0], fov_deg=66.0, width=640, height=360, spp=16, max_bounces=10, seed=1))]
+    pub fn render_pure_mc<'py>(
+        &mut self,
+        py: Python<'py>,
+        cam_pos: [f32; 3],
+        look_at: [f32; 3],
+        up: [f32; 3],
+        fov_deg: f32,
+        width: usize,
+        height: usize,
+        spp: usize,
+        max_bounces: usize,
+        seed: u64,
+    ) -> PyResult<(Bound<'py, PyArray3<f32>>, f64)> {
+        let cu = self.cu_scene.as_ref().ok_or_else(|| PyRuntimeError::new_err("Call set_preset or load_obj first"))?;
+        let cam = McCamera3D { pos: cam_pos, look_at, up, fov_deg };
+        let (hdr, ms) = self.ws
+            .render_pure_mc(&self.eng, &self.k_gi, cu, &cam, width, height, spp, max_bounces, seed)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        let arr = hdr
+            .into_pyarray(py)
+            .reshape([height, width, 3])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape pure_mc hdr failed: {e}")))?;
+        Ok((arr, ms))
+    }
+}
+
 #[pymodule]
 fn nlo_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = optimize_lamp_powers_3d_cpu;
@@ -1165,5 +1455,6 @@ fn nlo_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustCpuSolver3D>()?;
     m.add_class::<RustCudaSolver3D>()?;
     m.add_class::<RustMcNrcSolver3D>()?;
+    m.add_class::<RustGameGiEngine>()?;
     Ok(())
 }

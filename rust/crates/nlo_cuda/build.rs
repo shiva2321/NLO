@@ -58,6 +58,9 @@ fn main() {
         "mc_pt_3d",
         "nrc_3d",
         "inverse_3d",
+        "bvh_trace",
+        "hash_nrc",
+        "svgf",
     ] {
         let cu_path = PathBuf::from("kernels").join(format!("{name}.cu"));
         println!("cargo:rerun-if-changed={}", cu_path.display());
