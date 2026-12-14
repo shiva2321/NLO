@@ -71,5 +71,11 @@ def test_interactive_studio_headless_rust_and_pytorch():
         rel_pt, sw_pt, tag_pt = app._solve_frame()
         assert tag_pt in ("CUDA", "PyTorch")
         assert torch.isfinite(app.rad).all() and sw_pt == 4 and rel_pt >= 0.0
+
+        app.backend_var.set("Rust+CUDA (Fast)")
+        app.res_var.set("64x64 (D=16)")
+        app._on_res_change()
+        app._run_inverse_opt()
+        assert "InvOpt" in app.inverse_note and torch.isfinite(app.rad).all()
     finally:
         app.root.destroy()

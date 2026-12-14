@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageTk
 
-from nlo.inverse.lighting_opt import optimize_lamp_powers
+from nlo.inverse.lighting_opt import _compose_scene_with_lamps, optimize_lamp_powers
 from nlo.model.fast_v3 import FastLightOptimizerV3, solve_v3_iterative
 from nlo.model.ufno_fgmres import SpectralLightPreconditioner, solve_fgmres, solve_gmres
 from nlo.physics.cuda_transport import CudaRadiativeTransport2D
@@ -104,6 +104,7 @@ class InteractiveLightApp:
         self.solver_var = tk.StringVar(value=default_solver)
         modes = [
             "U-FNO + FGMRES (90K)",
+            "One-Shot U-FNO + BiCGSTAB",
             "GMRES",
             "BiCGSTAB",
             "Anderson (m=5)",
@@ -119,7 +120,7 @@ class InteractiveLightApp:
         self.aa_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(ctrl, text="Spoke-Free Temporal AA (CUDA)", variable=self.aa_var, command=self._reset_accum).pack(anchor="w")
         self.warm_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(ctrl, text="Temporal Warm-Start (V3)", variable=self.warm_var).pack(anchor="w")
+        ttk.Checkbutton(ctrl, text="Temporal Warm-Start (CUDA/V3)", variable=self.warm_var).pack(anchor="w")
 
         ttk.Label(ctrl, text="Sweeps per Frame (2..16)").pack(anchor="w", pady=(4, 0))
         self.sweeps_var = tk.IntVar(value=4)
@@ -248,6 +249,30 @@ class InteractiveLightApp:
         target_mask[:, :, 2:-2, 2:-2] = 1.0 - base_sc.solid[:, :, 2:-2, 2:-2]
 
         init_p = torch.full((2, 3), 2.0, device=self.device)
+        if self.rust_cuda is not None and self.backend_var.get().startswith("Rust"):
+            masks_np = np.ascontiguousarray(lamp_masks[:, 0].detach().cpu().numpy(), dtype=np.float32)
+            init_np = np.ascontiguousarray(init_p.detach().cpu().numpy(), dtype=np.float32)
+            tgt_phi_np = np.ascontiguousarray(target_fluence[0].detach().cpu().numpy(), dtype=np.float32)
+            tgt_msk_np = np.ascontiguousarray(target_mask[0, 0].detach().cpu().numpy(), dtype=np.float32)
+            powers_np, rad_np, loss_arr, elapsed_ms = self.rust_cuda.optimize_lamps(
+                *self._scene_numpy_from(base_sc),
+                self.D,
+                masks_np,
+                init_np,
+                tgt_phi_np,
+                tgt_msk_np,
+                28,
+                0.28,
+                12,
+                True,
+            )
+            powers_t = torch.from_numpy(powers_np).to(self.device)
+            self.scene = _compose_scene_with_lamps(base_sc, lamp_masks, powers_t)
+            self.rad = torch.from_numpy(rad_np).unsqueeze(0).to(self.device)
+            self._reset_accum()
+            self.inverse_note = f"InvOpt[Rust]: {elapsed_ms:.0f} ms | loss {loss_arr[0]:.2f}->{loss_arr[-1]:.3f}"
+            return
+
         res = optimize_lamp_powers(
             engine=self.engine,
             base_scene=base_sc,
@@ -293,8 +318,7 @@ class InteractiveLightApp:
             self.scene.sigma_a[:, :, gy - r : gy + r + 1, gx - r : gx + r + 1] = 0.0
         self._reset_accum()
 
-    def _scene_numpy(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
-        sc = self.scene
+    def _scene_numpy_from(self, sc: SceneFields) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
         return (
             np.ascontiguousarray(sc.solid[0, 0].detach().cpu().numpy(), dtype=np.float32),
             np.ascontiguousarray(sc.albedo[0].detach().cpu().numpy(), dtype=np.float32),
@@ -305,6 +329,9 @@ class InteractiveLightApp:
             float(sc.phase_g),
         )
 
+    def _scene_numpy(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+        return self._scene_numpy_from(self.scene)
+
     def _solve_frame(self) -> tuple[float, int, str]:
         self.scene.phase_g = float(self.g_var.get())
         mode = self.solver_var.get()
@@ -313,18 +340,22 @@ class InteractiveLightApp:
         self.frame_idx += 1
 
         rust_map = {
-            "U-FNO + FGMRES (90K)": ("ufno_fgmres", sweeps, None),
-            "GMRES": ("gmres", sweeps, None),
-            "BiCGSTAB": ("bicgstab", sweeps, None),
-            "Anderson (m=5)": ("anderson", sweeps, None),
-            "Source Iteration": ("source_iter", sweeps, None),
-            "Reference (60 sw)": ("gmres", 60, 1e-6),
+            "U-FNO + FGMRES (90K)": ("ufno_fgmres", sweeps, None, True),
+            "One-Shot U-FNO + BiCGSTAB": ("oneshot_bicgstab", sweeps, None, True),
+            "GMRES": ("gmres", sweeps, None, True),
+            "BiCGSTAB": ("bicgstab", sweeps, None, True),
+            "Anderson (m=5)": ("anderson", sweeps, None, False),
+            "Source Iteration": ("source_iter", sweeps, None, False),
+            "Reference (60 sw)": ("gmres", 60, 1e-6, False),
         }
 
         if self.rust_cuda is not None and self.backend_var.get().startswith("Rust") and mode in rust_map:
-            r_method, r_sw, r_tol = rust_map[mode]
+            r_method, r_sw, r_tol, allow_warm = rust_map[mode]
+            init_np = None
+            if allow_warm and self.warm_var.get() and self.rad.shape == (1, self.D, 3, self.H, self.W) and float(self.rad.abs().max().item()) > 0.0:
+                init_np = np.ascontiguousarray(self.rad[0].detach().cpu().numpy(), dtype=np.float32)
             rad_np, used_sw, rel_res, _k_ms, _hist = self.rust_cuda.solve(
-                r_method, *self._scene_numpy(), self.D, r_sw, r_tol, float(phase)
+                r_method, *self._scene_numpy(), self.D, r_sw, r_tol, float(phase), init_np
             )
             self.rad = torch.from_numpy(rad_np).unsqueeze(0).to(self.device)
             return float(rel_res), int(used_sw), "Rust+CUDA"

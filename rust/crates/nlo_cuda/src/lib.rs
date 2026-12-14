@@ -1,10 +1,13 @@
 //! System & kernel-level Rust CUDA driver backend using cudarc + precompiled PTX kernels.
 
+pub mod cuda_3d;
+
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut, DriverError,
     LaunchConfig, PushKernelArg,
 };
 use cudarc::nvrtc::Ptx;
+use nlo_core::inverse_cpu::ProjectedLbfgs;
 use nlo_core::nlom::{UfnoWeights, NUM_HARMONICS};
 use nlo_core::scene::SceneFields;
 use nlo_core::solvers_cpu::SolveResult;
@@ -74,8 +77,11 @@ pub struct CudaEngine {
     fn_k_iso: CudaFunction,
     fn_k_aniso: CudaFunction,
     fn_ray_unified: CudaFunction,
-    _fn_ray_bwd: CudaFunction,
-    _fn_adj_k_prop: CudaFunction,
+    fn_ray_bwd: CudaFunction,
+    fn_adj_k_prop: CudaFunction,
+    fn_compose_lamps: CudaFunction,
+    fn_fluence_loss_seed: CudaFunction,
+    fn_accum_lamp_grad: CudaFunction,
 
     fn_norm_sq: CudaFunction,
     fn_dot_pair: CudaFunction,
@@ -114,8 +120,11 @@ impl CudaEngine {
             fn_k_iso: mod_ray.load_function("compute_k_sources_iso_kernel")?,
             fn_k_aniso: mod_ray.load_function("compute_k_sources_aniso_kernel")?,
             fn_ray_unified: mod_ray.load_function("ray_sweep_unified_kernel")?,
-            _fn_ray_bwd: mod_ray.load_function("ray_sweep_bwd_kernel")?,
-            _fn_adj_k_prop: mod_ray.load_function("adjoint_k_prop_kernel")?,
+            fn_ray_bwd: mod_ray.load_function("ray_sweep_bwd_kernel")?,
+            fn_adj_k_prop: mod_ray.load_function("adjoint_k_prop_kernel")?,
+            fn_compose_lamps: mod_ray.load_function("compose_lamps_kernel")?,
+            fn_fluence_loss_seed: mod_ray.load_function("fluence_loss_seed_kernel")?,
+            fn_accum_lamp_grad: mod_ray.load_function("accum_lamp_grad_kernel")?,
 
             fn_norm_sq: mod_kry.load_function("norm_sq_kernel")?,
             fn_dot_pair: mod_kry.load_function("dot_pair_kernel")?,
@@ -1032,23 +1041,67 @@ impl CudaKrylovWorkspace {
         &mut self,
         eng: &CudaEngine,
         sc: &CudaSceneCache,
-        mut precond: Option<(&CudaUfnoWeights, &CudaUfnoCache, &mut CudaUfnoWorkspace)>,
+        precond: Option<(&CudaUfnoWeights, &CudaUfnoCache, &mut CudaUfnoWorkspace)>,
         max_sweeps: usize,
         tol: Option<f32>,
         blind: bool,
     ) -> Result<SolveResult, DriverError> {
+        self.solve_fgmres_ext(eng, sc, precond, max_sweeps, tol, blind, None, false, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_fgmres_ext(
+        &mut self,
+        eng: &CudaEngine,
+        sc: &CudaSceneCache,
+        mut precond: Option<(&CudaUfnoWeights, &CudaUfnoCache, &mut CudaUfnoWorkspace)>,
+        max_sweeps: usize,
+        tol: Option<f32>,
+        blind: bool,
+        init_rad: Option<&[f32]>,
+        one_shot_precond: bool,
+        precond_steps: Option<usize>,
+        q_norm_override: Option<f64>,
+    ) -> Result<SolveResult, DriverError> {
         let n = self.n;
-        let ni = n as i32;
-        let restart = self.restart;
+        let _ni = n as i32;
+        let _restart = self.restart;
         let blocks = div_ceil((n + 3) / 4, 256).min(1024);
 
         eng.sync()?;
         let t0 = Instant::now();
 
+        let mut sweeps = 0usize;
+        let q_norm: f64;
+        if let Some(x0) = init_rad {
+            if let Some(qn) = q_norm_override {
+                q_norm = qn;
+            } else if tol.is_some() {
+                eng.stream.memset_zeros(&mut self.tk_dev)?;
+                self.tmp.sweep_step(eng, sc, self.tk_dev.slice(..), self.b_dev.slice_mut(..), 1.0, 0)?;
+                sweeps += 1;
+                q_norm = self.tmp.norm_f64(eng, self.b_dev.slice(..))? + 1e-8;
+            } else {
+                q_norm = 0.0; // resolved cleanly after first r_0 sweep below
+            }
+            eng.stream.memcpy_htod(x0, &mut self.x_dev)?;
+            self.tmp.sweep_step(eng, sc, self.x_dev.slice(..), self.r_dev.slice_mut(..), 1.0, 2)?;
+            sweeps += 1;
+            let qn_final = if q_norm > 0.0 {
+                q_norm
+            } else {
+                self.tmp.norm_f64(eng, self.r_dev.slice(..))? + 1e-8
+            };
+            return self.finish_fgmres_loop(eng, sc, precond, max_sweeps, tol, blind, precond_steps, sweeps, qn_final, t0, blocks);
+        }
+
         eng.stream.memset_zeros(&mut self.x_dev)?;
         self.tmp.sweep_step(eng, sc, self.x_dev.slice(..), self.b_dev.slice_mut(..), 1.0, 0)?;
-        let mut sweeps = 1usize;
-        let q_norm = self.tmp.norm_f64(eng, self.b_dev.slice(..))? + 1e-8;
+        sweeps += 1;
+        q_norm = match q_norm_override {
+            Some(v) => v,
+            None => self.tmp.norm_f64(eng, self.b_dev.slice(..))? + 1e-8,
+        };
 
         if max_sweeps <= 1 {
             eng.sync()?;
@@ -1059,7 +1112,39 @@ impl CudaKrylovWorkspace {
             return Ok(SolveResult { radiance: rad, sweeps, rel_residual: final_rel, elapsed_ms: ms, history_rel_res: vec![final_rel] });
         }
 
-        eng.stream.memcpy_dtod(&self.b_dev, &mut self.r_dev)?;
+        if one_shot_precond && !blind {
+            if let Some((wts, cache, ref mut ufno_ws)) = precond {
+                ufno_ws.forward_view(eng, sc, cache, wts, self.b_dev.slice(..), self.x_dev.slice_mut(..), true)?;
+                self.tmp.sweep_step(eng, sc, self.x_dev.slice(..), self.r_dev.slice_mut(..), 1.0, 2)?;
+                sweeps += 1;
+                precond = None;
+            } else {
+                eng.stream.memcpy_dtod(&self.b_dev, &mut self.r_dev)?;
+            }
+        } else {
+            eng.stream.memcpy_dtod(&self.b_dev, &mut self.r_dev)?;
+        }
+        self.finish_fgmres_loop(eng, sc, precond, max_sweeps, tol, blind, precond_steps, sweeps, q_norm, t0, blocks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_fgmres_loop(
+        &mut self,
+        eng: &CudaEngine,
+        sc: &CudaSceneCache,
+        mut precond: Option<(&CudaUfnoWeights, &CudaUfnoCache, &mut CudaUfnoWorkspace)>,
+        max_sweeps: usize,
+        tol: Option<f32>,
+        blind: bool,
+        precond_steps: Option<usize>,
+        mut sweeps: usize,
+        q_norm: f64,
+        t0: Instant,
+        blocks: u32,
+    ) -> Result<SolveResult, DriverError> {
+        let n = self.n;
+        let ni = n as i32;
+        let restart = self.restart;
         let mut history = Vec::new();
 
         while sweeps < max_sweeps {
@@ -1092,13 +1177,17 @@ impl CudaKrylovWorkspace {
                 if sweeps >= max_sweeps {
                     break;
                 }
-                if let Some((wts, cache, ref mut ufno_ws)) = precond {
-                    if blind {
-                        eng.stream.memset_zeros(&mut self.tk_dev)?;
-                        ufno_ws.forward_view(eng, sc, cache, wts, self.tk_dev.slice(..), self.z_flat.slice_mut(j * n..(j + 1) * n), false)?;
-                        eng.stream.memcpy_dtod(&self.v_flat.slice(j * n..(j + 1) * n), &mut self.z_flat.slice_mut(j * n..(j + 1) * n))?;
+                if j < precond_steps.unwrap_or(usize::MAX) {
+                    if let Some((wts, cache, ref mut ufno_ws)) = precond {
+                        if blind {
+                            eng.stream.memset_zeros(&mut self.tk_dev)?;
+                            ufno_ws.forward_view(eng, sc, cache, wts, self.tk_dev.slice(..), self.z_flat.slice_mut(j * n..(j + 1) * n), false)?;
+                            eng.stream.memcpy_dtod(&self.v_flat.slice(j * n..(j + 1) * n), &mut self.z_flat.slice_mut(j * n..(j + 1) * n))?;
+                        } else {
+                            ufno_ws.forward_view(eng, sc, cache, wts, self.v_flat.slice(j * n..(j + 1) * n), self.z_flat.slice_mut(j * n..(j + 1) * n), true)?;
+                        }
                     } else {
-                        ufno_ws.forward_view(eng, sc, cache, wts, self.v_flat.slice(j * n..(j + 1) * n), self.z_flat.slice_mut(j * n..(j + 1) * n), true)?;
+                        eng.stream.memcpy_dtod(&self.v_flat.slice(j * n..(j + 1) * n), &mut self.z_flat.slice_mut(j * n..(j + 1) * n))?;
                     }
                 } else {
                     eng.stream.memcpy_dtod(&self.v_flat.slice(j * n..(j + 1) * n), &mut self.z_flat.slice_mut(j * n..(j + 1) * n))?;
@@ -1244,20 +1333,8 @@ impl CudaKrylovWorkspace {
             if clamp_flag == 1 {
                 break;
             }
-            self.tmp.sweep_step(eng, sc, self.x_dev.slice(..), self.w_dev.slice_mut(..), 0.0, 1)?;
+            self.tmp.sweep_step(eng, sc, self.x_dev.slice(..), self.r_dev.slice_mut(..), 1.0, 2)?;
             sweeps += 1;
-            let (one_f, neg_one_f) = (1.0f32, -1.0f32);
-            eng.stream.memcpy_dtod(&self.b_dev, &mut self.r_dev)?;
-            unsafe {
-                eng.stream
-                    .launch_builder(&eng.fn_axpby)
-                    .arg(&mut self.r_dev)
-                    .arg(&neg_one_f)
-                    .arg(&self.w_dev)
-                    .arg(&one_f)
-                    .arg(&ni)
-                    .launch(LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
-            }
         }
 
         eng.sync()?;
@@ -1330,39 +1407,86 @@ impl CudaKrylovWorkspace {
         max_sweeps: usize,
         tol: Option<f32>,
     ) -> Result<SolveResult, DriverError> {
+        self.solve_bicgstab_ext(eng, sc, None, max_sweeps, tol, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_bicgstab_ext(
+        &mut self,
+        eng: &CudaEngine,
+        sc: &CudaSceneCache,
+        one_shot_precond: Option<(&CudaUfnoWeights, &CudaUfnoCache, &mut CudaUfnoWorkspace)>,
+        max_sweeps: usize,
+        tol: Option<f32>,
+        init_rad: Option<&[f32]>,
+        q_norm_override: Option<f64>,
+    ) -> Result<SolveResult, DriverError> {
         let n = self.n;
         let ni = n as i32;
         let blocks = div_ceil((n + 3) / 4, 256).min(1024);
 
         eng.sync()?;
         let t0 = Instant::now();
-        eng.stream.memset_zeros(&mut self.x_dev)?;
-        self.tmp.sweep_step(eng, sc, self.x_dev.slice(..), self.b_dev.slice_mut(..), 1.0, 0)?;
-        let mut sweeps = 1usize;
-        let qn = self.tmp.norm_f64(eng, self.b_dev.slice(..))? + 1e-8;
-        eng.stream.memcpy_dtod(&self.b_dev, &mut self.x_dev)?;
-        if sweeps >= max_sweeps {
-            eng.sync()?;
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let final_rel = self.compute_rel_residual(eng, sc, qn)?;
-            let rad_host = eng.stream.clone_dtoh(&self.x_dev)?;
-            return Ok(SolveResult { radiance: rad_host, sweeps, rel_residual: final_rel, elapsed_ms: ms, history_rel_res: vec![1.0] });
-        }
+        let mut sweeps = 0usize;
+        let qn: f64;
 
-        self.tmp.sweep_step(eng, sc, self.x_dev.slice(..), self.w_dev.slice_mut(..), 0.0, 1)?;
-        sweeps += 1;
-        eng.stream.memcpy_dtod(&self.b_dev, &mut self.r_dev)?;
-        let (one, neg_one) = (1.0f32, -1.0f32);
-        unsafe {
-            eng.stream
-                .launch_builder(&eng.fn_axpby)
-                .arg(&mut self.r_dev)
-                .arg(&neg_one)
-                .arg(&self.w_dev)
-                .arg(&one)
-                .arg(&ni)
-                .launch(LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+        if let Some(x0) = init_rad {
+            let qn_pre = if let Some(qv) = q_norm_override {
+                Some(qv)
+            } else if tol.is_some() {
+                eng.stream.memset_zeros(&mut self.tk_dev)?;
+                self.tmp.sweep_step(eng, sc, self.tk_dev.slice(..), self.b_dev.slice_mut(..), 1.0, 0)?;
+                sweeps += 1;
+                Some(self.tmp.norm_f64(eng, self.b_dev.slice(..))? + 1e-8)
+            } else {
+                None
+            };
+            eng.stream.memcpy_htod(x0, &mut self.x_dev)?;
+            self.tmp.sweep_step(eng, sc, self.x_dev.slice(..), self.r_dev.slice_mut(..), 1.0, 2)?;
+            sweeps += 1;
+            qn = match qn_pre {
+                Some(v) => v,
+                None => self.tmp.norm_f64(eng, self.r_dev.slice(..))? + 1e-8,
+            };
+        } else {
+            eng.stream.memset_zeros(&mut self.x_dev)?;
+            self.tmp.sweep_step(eng, sc, self.x_dev.slice(..), self.b_dev.slice_mut(..), 1.0, 0)?;
+            sweeps += 1;
+            qn = match q_norm_override {
+                Some(v) => v,
+                None => self.tmp.norm_f64(eng, self.b_dev.slice(..))? + 1e-8,
+            };
+            if max_sweeps <= 1 {
+                eng.stream.memcpy_dtod(&self.b_dev, &mut self.x_dev)?;
+                eng.sync()?;
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let final_rel = self.compute_rel_residual(eng, sc, qn)?;
+                let rad_host = eng.stream.clone_dtoh(&self.x_dev)?;
+                return Ok(SolveResult { radiance: rad_host, sweeps, rel_residual: final_rel, elapsed_ms: ms, history_rel_res: vec![1.0] });
+            }
+            if let Some((wts, cache, ufno_ws)) = one_shot_precond {
+                ufno_ws.forward_view(eng, sc, cache, wts, self.b_dev.slice(..), self.x_dev.slice_mut(..), true)?;
+                self.tmp.sweep_step(eng, sc, self.x_dev.slice(..), self.r_dev.slice_mut(..), 1.0, 2)?;
+                sweeps += 1;
+            } else {
+                eng.stream.memcpy_dtod(&self.b_dev, &mut self.x_dev)?;
+                self.tmp.sweep_step(eng, sc, self.x_dev.slice(..), self.w_dev.slice_mut(..), 0.0, 1)?;
+                sweeps += 1;
+                eng.stream.memcpy_dtod(&self.b_dev, &mut self.r_dev)?;
+                let (one, neg_one) = (1.0f32, -1.0f32);
+                unsafe {
+                    eng.stream
+                        .launch_builder(&eng.fn_axpby)
+                        .arg(&mut self.r_dev)
+                        .arg(&neg_one)
+                        .arg(&self.w_dev)
+                        .arg(&one)
+                        .arg(&ni)
+                        .launch(LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+                }
+            }
         }
+        let (one, _neg_one) = (1.0f32, -1.0f32);
         eng.stream.memcpy_dtod(&self.r_dev, &mut self.rhat_dev)?;
         let mut rel = (self.tmp.norm_f64(eng, self.r_dev.slice(..))? / qn) as f32;
         let mut hist = vec![rel];
@@ -1669,4 +1793,270 @@ impl CudaKrylovWorkspace {
         let rad_host = eng.stream.clone_dtoh(&self.x_dev)?;
         Ok(SolveResult { radiance: rad_host, sweeps, rel_residual: final_rel, elapsed_ms: ms, history_rel_res: history_res })
     }
+}
+
+pub struct CudaInverseResult {
+    pub powers: Vec<f32>,
+    pub radiance: Vec<f32>,
+    pub loss_history: Vec<f32>,
+    pub elapsed_ms: f64,
+}
+
+pub struct CudaInverseWorkspace {
+    num_lamps: usize,
+    base_wall: CudaSlice<f32>,
+    base_vol: CudaSlice<f32>,
+    lamp_masks: CudaSlice<f32>,
+    powers_dev: CudaSlice<f32>,
+    target_phi: CudaSlice<f32>,
+    target_mask: CudaSlice<f32>,
+    denom: f32,
+
+    g_rad_cur: CudaSlice<f32>,
+    g_rad_next: CudaSlice<f32>,
+    g_wall: CudaSlice<f32>,
+    g_vol: CudaSlice<f32>,
+    grad_emit: CudaSlice<f32>,
+    loss_dev: CudaSlice<f64>,
+    grad_p_dev: CudaSlice<f64>,
+}
+
+impl CudaInverseWorkspace {
+    pub fn new(
+        eng: &CudaEngine,
+        sc: &CudaSceneCache,
+        lamp_masks: &[f32],
+        num_lamps: usize,
+        target_phi: &[f32],
+        target_mask: &[f32],
+    ) -> Result<Self, DriverError> {
+        let hw = sc.height * sc.width;
+        let chw = sc.channels * hw;
+        let n = sc.num_dirs * chw;
+        let mask_sum = target_mask.iter().sum::<f32>().max(1.0);
+        let denom = mask_sum * (sc.channels as f32);
+        let s = &eng.stream;
+        Ok(Self {
+            num_lamps,
+            base_wall: clone_dtod(s, &sc.wall_emit)?,
+            base_vol: clone_dtod(s, &sc.vol_emit)?,
+            lamp_masks: s.clone_htod(lamp_masks)?,
+            powers_dev: s.alloc_zeros::<f32>(num_lamps * sc.channels)?,
+            target_phi: s.clone_htod(target_phi)?,
+            target_mask: s.clone_htod(target_mask)?,
+            denom,
+            g_rad_cur: s.alloc_zeros::<f32>(n)?,
+            g_rad_next: s.alloc_zeros::<f32>(n)?,
+            g_wall: s.alloc_zeros::<f32>(chw)?,
+            g_vol: s.alloc_zeros::<f32>(sc.d_src * chw)?,
+            grad_emit: s.alloc_zeros::<f32>(chw)?,
+            loss_dev: s.alloc_zeros::<f64>(1)?,
+            grad_p_dev: s.alloc_zeros::<f64>(num_lamps * sc.channels)?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_loss_and_grad(
+        &mut self,
+        eng: &CudaEngine,
+        sc: &mut CudaSceneCache,
+        kw: &mut CudaKrylovWorkspace,
+        mut precond: Option<(&CudaUfnoWeights, &CudaUfnoCache, &mut CudaUfnoWorkspace)>,
+        powers: &[f32],
+        neumann_steps: usize,
+        solve_tol: f32,
+        warm_rad: Option<&[f32]>,
+    ) -> Result<(f32, Vec<f32>, Vec<f32>), DriverError> {
+        let hw = sc.height * sc.width;
+        let (h, w, c, d, ds, m_l) = (
+            sc.height as i32,
+            sc.width as i32,
+            sc.channels as i32,
+            sc.num_dirs as i32,
+            sc.d_src as i32,
+            self.num_lamps as i32,
+        );
+        let hwi = hw as i32;
+
+        eng.stream.memcpy_htod(powers, &mut self.powers_dev)?;
+        unsafe {
+            eng.stream
+                .launch_builder(&eng.fn_compose_lamps)
+                .arg(&self.base_wall)
+                .arg(&self.base_vol)
+                .arg(&sc.solid)
+                .arg(&self.lamp_masks)
+                .arg(&self.powers_dev)
+                .arg(&mut sc.wall_emit)
+                .arg(&mut sc.vol_emit)
+                .arg(&m_l)
+                .arg(&c)
+                .arg(&hwi)
+                .launch(LaunchConfig { grid_dim: (div_ceil(hw, 256), c as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+        }
+
+        let fwd = match precond.take() {
+            Some(p) => kw.solve_fgmres_ext(eng, sc, Some(p), 60, Some(solve_tol), false, warm_rad, false, None, None)?,
+            None => kw.solve_fgmres_ext(eng, sc, None, 60, Some(solve_tol), false, warm_rad, false, None, None)?,
+        };
+
+        eng.stream.memset_zeros(&mut self.loss_dev)?;
+        unsafe {
+            eng.stream
+                .launch_builder(&eng.fn_fluence_loss_seed)
+                .arg(&kw.x_dev)
+                .arg(&self.target_phi)
+                .arg(&self.target_mask)
+                .arg(&mut self.g_rad_cur)
+                .arg(&mut self.loss_dev)
+                .arg(&d)
+                .arg(&c)
+                .arg(&hwi)
+                .arg(&self.denom)
+                .launch(LaunchConfig { grid_dim: (div_ceil(hw, 256), c as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+        }
+
+        eng.stream.memset_zeros(&mut self.grad_emit)?;
+        let phase_ptr = &sc.phase_mat;
+        let max_si = sc.max_steps as i32;
+        for _ in 0..neumann_steps {
+            eng.stream.memset_zeros(&mut self.g_wall)?;
+            eng.stream.memset_zeros(&mut self.g_vol)?;
+            unsafe {
+                eng.stream
+                    .launch_builder(&eng.fn_ray_bwd)
+                    .arg(&self.g_rad_cur)
+                    .arg(&sc.solid)
+                    .arg(&sc.trans_cell)
+                    .arg(&sc.beta_cell)
+                    .arg(&sc.dirs)
+                    .arg(&mut self.g_wall)
+                    .arg(&mut self.g_vol)
+                    .arg(&d)
+                    .arg(&ds)
+                    .arg(&c)
+                    .arg(&h)
+                    .arg(&w)
+                    .arg(&sc.step_size)
+                    .arg(&max_si)
+                    .launch(LaunchConfig { grid_dim: (div_ceil(sc.width, 16), div_ceil(sc.height, 16), d as u32), block_dim: (16, 16, 1), shared_mem_bytes: 0 })?;
+
+                eng.stream
+                    .launch_builder(&eng.fn_adj_k_prop)
+                    .arg(&sc.solid)
+                    .arg(&sc.albedo)
+                    .arg(&sc.sig_s_open)
+                    .arg(&sc.exposed_dhw)
+                    .arg(&sc.hn_inv_hw)
+                    .arg(phase_ptr)
+                    .arg(&self.g_wall)
+                    .arg(&self.g_vol)
+                    .arg(&mut self.grad_emit)
+                    .arg(&mut self.g_rad_next)
+                    .arg(&d)
+                    .arg(&ds)
+                    .arg(&c)
+                    .arg(&h)
+                    .arg(&w)
+                    .launch(LaunchConfig { grid_dim: (div_ceil(sc.width, 16), div_ceil(sc.height, 16), (d * c) as u32), block_dim: (16, 16, 1), shared_mem_bytes: 0 })?;
+            }
+            std::mem::swap(&mut self.g_rad_cur, &mut self.g_rad_next);
+        }
+
+        eng.stream.memset_zeros(&mut self.grad_p_dev)?;
+        unsafe {
+            eng.stream
+                .launch_builder(&eng.fn_accum_lamp_grad)
+                .arg(&self.grad_emit)
+                .arg(&self.lamp_masks)
+                .arg(&mut self.grad_p_dev)
+                .arg(&m_l)
+                .arg(&c)
+                .arg(&hwi)
+                .launch(LaunchConfig { grid_dim: (div_ceil(hw, 256).min(256), (m_l * c) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+        }
+
+        let loss_host = eng.stream.clone_dtoh(&self.loss_dev)?;
+        let gp_host = eng.stream.clone_dtoh(&self.grad_p_dev)?;
+        let grad_f32: Vec<f32> = gp_host.into_iter().map(|v| v as f32).collect();
+        Ok(((loss_host[0] as f32) / self.denom, grad_f32, fwd.radiance))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_lamp_powers_cuda(
+    eng: &CudaEngine,
+    base_scene: &SceneFields,
+    num_dirs: usize,
+    lamp_masks: &[f32],
+    num_lamps: usize,
+    init_powers: &[f32],
+    target_fluence: &[f32],
+    target_mask: &[f32],
+    steps: usize,
+    lr: f32,
+    neumann_steps: usize,
+    mut precond: Option<(&CudaUfnoWeights, &mut CudaUfnoWorkspace)>,
+) -> Result<CudaInverseResult, DriverError> {
+    let t0 = Instant::now();
+    let mut sc = CudaSceneCache::upload(eng, base_scene, num_dirs, 1.0, 0.0)?;
+    let mut kw = CudaKrylovWorkspace::new(eng, num_dirs, base_scene.channels, base_scene.height, base_scene.width, 30)?;
+    let ucache = match precond {
+        Some((cw, _)) => Some(CudaUfnoCache::prepare(eng, &sc, cw)?),
+        None => None,
+    };
+    let mut inv_ws = CudaInverseWorkspace::new(eng, &sc, lamp_masks, num_lamps, target_fluence, target_mask)?;
+
+    let mut powers: Vec<f32> = init_powers.iter().map(|&p| p.max(0.0)).collect();
+    let mut loss_hist = Vec::with_capacity(steps);
+    let mut opt = ProjectedLbfgs::new(8, lr);
+    let mut prev_rad: Option<Vec<f32>> = None;
+
+    for step in 0..steps {
+        let solve_tol = if step < 6 { 1e-4 } else { 1e-5 };
+        let p_arg = match (&mut precond, &ucache) {
+            (Some((cw, uws)), Some(uc)) => Some((*cw, uc, &mut **uws)),
+            _ => None,
+        };
+        let (loss, grad_p, rad) = inv_ws.eval_loss_and_grad(
+            eng, &mut sc, &mut kw, p_arg, &powers, neumann_steps, solve_tol, prev_rad.as_deref(),
+        )?;
+        loss_hist.push(loss);
+        prev_rad = Some(rad);
+        opt.step(&mut powers, grad_p);
+    }
+
+    let hw = sc.height * sc.width;
+    let hwi = hw as i32;
+    let c_i = sc.channels as i32;
+    let m_i = num_lamps as i32;
+    eng.stream.memcpy_htod(&powers, &mut inv_ws.powers_dev)?;
+    unsafe {
+        eng.stream
+            .launch_builder(&eng.fn_compose_lamps)
+            .arg(&inv_ws.base_wall)
+            .arg(&inv_ws.base_vol)
+            .arg(&sc.solid)
+            .arg(&inv_ws.lamp_masks)
+            .arg(&inv_ws.powers_dev)
+            .arg(&mut sc.wall_emit)
+            .arg(&mut sc.vol_emit)
+            .arg(&m_i)
+            .arg(&c_i)
+            .arg(&hwi)
+            .launch(LaunchConfig { grid_dim: (div_ceil(hw, 256), sc.channels as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+    }
+    let p_final = match (&mut precond, &ucache) {
+        (Some((cw, uws)), Some(uc)) => Some((*cw, uc, &mut **uws)),
+        _ => None,
+    };
+    let final_sol = kw.solve_fgmres_ext(eng, &sc, p_final, 60, Some(1e-5), false, prev_rad.as_deref(), false, None, None)?;
+    eng.sync()?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(CudaInverseResult {
+        powers,
+        radiance: final_sol.radiance,
+        loss_history: loss_hist,
+        elapsed_ms,
+    })
 }

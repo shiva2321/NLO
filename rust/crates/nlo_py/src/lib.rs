@@ -1,19 +1,30 @@
 //! Python PyO3 + NumPy bridge (`import nlo_rs`) to zero-allocation Rust CPU & CUDA solvers.
 
 use nlo_core::nlom::UfnoWeights;
+use nlo_core::nlom3::Ufno3dWeights;
 use nlo_core::scene::SceneFields;
 use nlo_core::solvers_cpu::{
     solve_anderson as cpu_anderson, solve_bicgstab as cpu_bicgstab, solve_fgmres_cpu,
     solve_source_iteration as cpu_si, SolveResult,
 };
+use nlo_core::transport_3d::{solve_source_iter_3d_cpu, CpuTransport3D, SceneFields3D};
 use nlo_core::transport_cpu::CpuTransport;
+use nlo_core::ufno_3d_cpu::{
+    solve_bicgstab_3d_cpu, solve_fgmres_3d_cpu, solve_gmres_3d_cpu, solve_oneshot_gmres_3d_cpu,
+    ufno3d_forward_cpu, CpuUfno3dCache, CpuUfno3dWorkspace,
+};
 use nlo_core::ufno_cpu::{ufno_forward_cpu, CpuUfnoCache, CpuUfnoWorkspace};
+use nlo_cuda::cuda_3d::{
+    Cuda3dKernels, CudaKrylov3dWorkspace, CudaScene3dCache, CudaUfno3dCache, CudaUfno3dWeights,
+    CudaUfno3dWorkspace,
+};
 use nlo_cuda::{
-    CudaEngine, CudaKrylovWorkspace, CudaSceneCache, CudaUfnoCache, CudaUfnoWeights, CudaUfnoWorkspace,
+    optimize_lamp_powers_cuda, CudaEngine, CudaKrylovWorkspace, CudaSceneCache, CudaUfnoCache, CudaUfnoWeights,
+    CudaUfnoWorkspace,
 };
 use numpy::{
-    IntoPyArray, PyArray1, PyArray4, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4,
-    PyUntypedArrayMethods,
+    IntoPyArray, PyArray1, PyArray2, PyArray4, PyArray5, PyArrayMethods, PyReadonlyArray2,
+    PyReadonlyArray3, PyReadonlyArray4, PyReadonlyArray5, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -182,7 +193,7 @@ impl RustCudaSolver {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (method, solid, albedo, wall_emission, sigma_a, sigma_s, vol_emission, phase_g, num_dirs, max_sweeps, tol=None, theta_offset=0.0))]
+    #[pyo3(signature = (method, solid, albedo, wall_emission, sigma_a, sigma_s, vol_emission, phase_g, num_dirs, max_sweeps, tol=None, theta_offset=0.0, init_rad=None))]
     pub fn solve<'py>(
         &mut self,
         py: Python<'py>,
@@ -198,9 +209,14 @@ impl RustCudaSolver {
         max_sweeps: usize,
         tol: Option<f32>,
         theta_offset: f32,
+        init_rad: Option<PyReadonlyArray4<'py, f32>>,
     ) -> PyResult<(Bound<'py, PyArray4<f32>>, usize, f32, f64, Bound<'py, PyArray1<f32>>)> {
         let sc = make_scene(solid, albedo, wall_emission, sigma_a, sigma_s, vol_emission, phase_g)?;
         let (h, w, c) = (sc.height, sc.width, sc.channels);
+        let init_slice = match &init_rad {
+            Some(arr) => Some(arr.as_slice().map_err(|_| PyRuntimeError::new_err("init_rad must be C-contiguous f32"))?),
+            None => None,
+        };
         let cu_sc = CudaSceneCache::upload(&self.eng, &sc, num_dirs, 1.0, theta_offset)
             .map_err(|e| PyRuntimeError::new_err(format!("CUDA scene upload failed: {e:?}")))?;
 
@@ -215,9 +231,9 @@ impl RustCudaSolver {
         let res = match method {
             "source_iter" => kw.solve_source_iter(&self.eng, &cu_sc, max_sweeps, tol),
             "anderson" => kw.solve_anderson(&self.eng, &cu_sc, 5, max_sweeps, tol),
-            "bicgstab" => kw.solve_bicgstab(&self.eng, &cu_sc, max_sweeps, tol),
-            "gmres" => kw.solve_fgmres(&self.eng, &cu_sc, None, max_sweeps, tol, false),
-            "ufno_fgmres" | "blind_zero" => {
+            "bicgstab" => kw.solve_bicgstab_ext(&self.eng, &cu_sc, None, max_sweeps, tol, init_slice, None),
+            "gmres" => kw.solve_fgmres_ext(&self.eng, &cu_sc, None, max_sweeps, tol, false, init_slice, false, None, None),
+            "ufno_fgmres" | "blind_zero" | "oneshot_gmres" | "oneshot_bicgstab" | "fgmres_k1" | "fgmres_k2" => {
                 let cw = self.cu_wts.as_ref().ok_or_else(|| PyRuntimeError::new_err("No .nlom weights loaded"))?;
                 let u_cache = CudaUfnoCache::prepare(&self.eng, &cu_sc, cw)
                     .map_err(|e| PyRuntimeError::new_err(format!("CUDA ufno cache failed: {e:?}")))?;
@@ -228,13 +244,84 @@ impl RustCudaSolver {
                     self.ufno_ws_cache.insert(ukey, uws);
                 }
                 let uws = self.ufno_ws_cache.get_mut(&ukey).unwrap();
-                kw.solve_fgmres(&self.eng, &cu_sc, Some((cw, &u_cache, uws)), max_sweeps, tol, method == "blind_zero")
+                match method {
+                    "oneshot_bicgstab" => kw.solve_bicgstab_ext(&self.eng, &cu_sc, Some((cw, &u_cache, uws)), max_sweeps, tol, init_slice, None),
+                    "oneshot_gmres" => kw.solve_fgmres_ext(&self.eng, &cu_sc, Some((cw, &u_cache, uws)), max_sweeps, tol, false, init_slice, true, None, None),
+                    "fgmres_k1" => kw.solve_fgmres_ext(&self.eng, &cu_sc, Some((cw, &u_cache, uws)), max_sweeps, tol, false, init_slice, false, Some(1), None),
+                    "fgmres_k2" => kw.solve_fgmres_ext(&self.eng, &cu_sc, Some((cw, &u_cache, uws)), max_sweeps, tol, false, init_slice, false, Some(2), None),
+                    _ => kw.solve_fgmres_ext(&self.eng, &cu_sc, Some((cw, &u_cache, uws)), max_sweeps, tol, method == "blind_zero", init_slice, false, None, None),
+                }
             }
             other => return Err(PyRuntimeError::new_err(format!("Unknown solver method: {other}"))),
         }
         .map_err(|e| PyRuntimeError::new_err(format!("CUDA solve error: {e:?}")))?;
 
         pack_result(py, res, num_dirs, c, h, w)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (solid, albedo, wall_emission, sigma_a, sigma_s, vol_emission, phase_g, num_dirs, lamp_masks, init_powers, target_fluence, target_mask, steps=28, lr=0.28, neumann_steps=12, use_precond=true))]
+    pub fn optimize_lamps<'py>(
+        &mut self,
+        py: Python<'py>,
+        solid: PyReadonlyArray2<'py, f32>,
+        albedo: PyReadonlyArray3<'py, f32>,
+        wall_emission: PyReadonlyArray3<'py, f32>,
+        sigma_a: PyReadonlyArray3<'py, f32>,
+        sigma_s: PyReadonlyArray3<'py, f32>,
+        vol_emission: PyReadonlyArray3<'py, f32>,
+        phase_g: f32,
+        num_dirs: usize,
+        lamp_masks: PyReadonlyArray3<'py, f32>,
+        init_powers: PyReadonlyArray2<'py, f32>,
+        target_fluence: PyReadonlyArray3<'py, f32>,
+        target_mask: PyReadonlyArray2<'py, f32>,
+        steps: usize,
+        lr: f32,
+        neumann_steps: usize,
+        use_precond: bool,
+    ) -> PyResult<(Bound<'py, PyArray2<f32>>, Bound<'py, PyArray4<f32>>, Bound<'py, PyArray1<f32>>, f64)> {
+        let sc = make_scene(solid, albedo, wall_emission, sigma_a, sigma_s, vol_emission, phase_g)?;
+        let (h, w, c) = (sc.height, sc.width, sc.channels);
+        let num_lamps = lamp_masks.shape()[0];
+        let masks_sl = lamp_masks.as_slice().map_err(|_| PyRuntimeError::new_err("lamp_masks must be C-contiguous"))?;
+        let init_sl = init_powers.as_slice().map_err(|_| PyRuntimeError::new_err("init_powers must be C-contiguous"))?;
+        let tgt_phi = target_fluence.as_slice().map_err(|_| PyRuntimeError::new_err("target_fluence must be C-contiguous"))?;
+        let tgt_msk = target_mask.as_slice().map_err(|_| PyRuntimeError::new_err("target_mask must be C-contiguous"))?;
+
+        let precond = if use_precond {
+            if let Some(ref cw) = self.cu_wts {
+                let ukey = (c, h, w);
+                if !self.ufno_ws_cache.contains_key(&ukey) {
+                    let uws = CudaUfnoWorkspace::new(&self.eng, h, w, c, cw)
+                        .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+                    self.ufno_ws_cache.insert(ukey, uws);
+                }
+                Some((cw, self.ufno_ws_cache.get_mut(&ukey).unwrap()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let res = optimize_lamp_powers_cuda(
+            &self.eng, &sc, num_dirs, masks_sl, num_lamps, init_sl, tgt_phi, tgt_msk, steps, lr, neumann_steps, precond,
+        )
+        .map_err(|e| PyRuntimeError::new_err(format!("CUDA inverse error: {e:?}")))?;
+
+        let p_arr = res
+            .powers
+            .into_pyarray(py)
+            .reshape([num_lamps, c])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape powers failed: {e}")))?;
+        let rad_arr = res
+            .radiance
+            .into_pyarray(py)
+            .reshape([num_dirs, c, h, w])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape rad failed: {e}")))?;
+        let loss_arr = res.loss_history.into_pyarray(py);
+        Ok((p_arr, rad_arr, loss_arr, res.elapsed_ms))
     }
 
     #[pyo3(signature = (height, width, num_dirs, iters=100, phase_g=0.0))]
@@ -306,9 +393,352 @@ impl RustCudaSolver {
     }
 }
 
+fn make_scene_3d(
+    solid: PyReadonlyArray3<'_, f32>,
+    albedo: PyReadonlyArray4<'_, f32>,
+    wall_emission: PyReadonlyArray4<'_, f32>,
+    sigma_a: PyReadonlyArray4<'_, f32>,
+    sigma_s: PyReadonlyArray4<'_, f32>,
+    vol_emission: PyReadonlyArray4<'_, f32>,
+    phase_g: f32,
+) -> PyResult<SceneFields3D> {
+    let sh = solid.shape();
+    let (dz, h, w) = (sh[0], sh[1], sh[2]);
+    let ash = albedo.shape();
+    let c = ash[0];
+    let err = |msg: &str| PyRuntimeError::new_err(msg.to_string());
+    Ok(SceneFields3D {
+        depth: dz,
+        height: h,
+        width: w,
+        channels: c,
+        solid: solid.as_slice().map_err(|_| err("solid 3d must be C-contiguous f32"))?.to_vec(),
+        albedo: albedo.as_slice().map_err(|_| err("albedo 3d must be C-contiguous f32"))?.to_vec(),
+        wall_emission: wall_emission.as_slice().map_err(|_| err("wall_emission 3d must be C-contiguous f32"))?.to_vec(),
+        sigma_a: sigma_a.as_slice().map_err(|_| err("sigma_a 3d must be C-contiguous f32"))?.to_vec(),
+        sigma_s: sigma_s.as_slice().map_err(|_| err("sigma_s 3d must be C-contiguous f32"))?.to_vec(),
+        vol_emission: vol_emission.as_slice().map_err(|_| err("vol_emission 3d must be C-contiguous f32"))?.to_vec(),
+        phase_g,
+    })
+}
+
+fn pack_result_3d<'py>(
+    py: Python<'py>,
+    res: SolveResult,
+    d: usize,
+    c: usize,
+    dz: usize,
+    h: usize,
+    w: usize,
+) -> PyResult<(Bound<'py, PyArray5<f32>>, usize, f32, f64, Bound<'py, PyArray1<f32>>)> {
+    let rad_arr = res
+        .radiance
+        .into_pyarray(py)
+        .reshape([d, c, dz, h, w])
+        .map_err(|e| PyRuntimeError::new_err(format!("3D reshape failed: {e}")))?;
+    let hist_arr = res.history_rel_res.into_pyarray(py);
+    Ok((rad_arr, res.sweeps, res.rel_residual, res.elapsed_ms, hist_arr))
+}
+
+#[pyclass]
+pub struct RustCpuSolver3D {
+    weights: Option<Ufno3dWeights>,
+}
+
+#[pymethods]
+impl RustCpuSolver3D {
+    #[new]
+    #[pyo3(signature = (nlom3_path=None))]
+    pub fn new(nlom3_path: Option<&str>) -> PyResult<Self> {
+        let weights = match nlom3_path {
+            Some(p) => Some(Ufno3dWeights::from_file(p).map_err(PyRuntimeError::new_err)?),
+            None => None,
+        };
+        Ok(Self { weights })
+    }
+
+    pub fn num_params(&self) -> usize {
+        self.weights.as_ref().map_or(0, |w| w.num_params())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (method, solid, albedo, wall_emission, sigma_a, sigma_s, vol_emission, phase_g, num_dirs, max_sweeps, tol=None, theta_offset=0.0))]
+    pub fn solve<'py>(
+        &self,
+        py: Python<'py>,
+        method: &str,
+        solid: PyReadonlyArray3<'py, f32>,
+        albedo: PyReadonlyArray4<'py, f32>,
+        wall_emission: PyReadonlyArray4<'py, f32>,
+        sigma_a: PyReadonlyArray4<'py, f32>,
+        sigma_s: PyReadonlyArray4<'py, f32>,
+        vol_emission: PyReadonlyArray4<'py, f32>,
+        phase_g: f32,
+        num_dirs: usize,
+        max_sweeps: usize,
+        tol: Option<f32>,
+        theta_offset: f32,
+    ) -> PyResult<(Bound<'py, PyArray5<f32>>, usize, f32, f64, Bound<'py, PyArray1<f32>>)> {
+        let sc = make_scene_3d(solid, albedo, wall_emission, sigma_a, sigma_s, vol_emission, phase_g)?;
+        let (dz, h, w, c) = (sc.depth, sc.height, sc.width, sc.channels);
+        let mut eng = CpuTransport3D::new(dz, h, w, num_dirs, 1.0);
+        if theta_offset.abs() > 0.0 {
+            eng.set_angle_offset(theta_offset);
+        }
+        let res = match method {
+            "source_iter" | "si" => solve_source_iter_3d_cpu(&eng, &sc, max_sweeps, tol),
+            "bicgstab" => solve_bicgstab_3d_cpu(&eng, &sc, max_sweeps, tol),
+            "gmres" => solve_gmres_3d_cpu(&eng, &sc, max_sweeps, tol, 24),
+            "ufno_fgmres" | "fgmres" => {
+                let wts = self.weights.as_ref().ok_or_else(|| PyRuntimeError::new_err("No .nlom3 loaded"))?;
+                solve_fgmres_3d_cpu(&eng, &sc, Some(wts), max_sweeps, tol, 24)
+            }
+            "oneshot_gmres" => {
+                let wts = self.weights.as_ref().ok_or_else(|| PyRuntimeError::new_err("No .nlom3 loaded"))?;
+                solve_oneshot_gmres_3d_cpu(&eng, &sc, Some(wts), max_sweeps, tol, 24)
+            }
+            other => return Err(PyRuntimeError::new_err(format!("Unknown 3D CPU solver method: {other}"))),
+        };
+        pack_result_3d(py, res, num_dirs, c, dz, h, w)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (v, solid, albedo, wall_emission, sigma_a, sigma_s, vol_emission, phase_g, theta_offset=0.0))]
+    pub fn ufno_forward<'py>(
+        &self,
+        py: Python<'py>,
+        v: PyReadonlyArray5<'py, f32>,
+        solid: PyReadonlyArray3<'py, f32>,
+        albedo: PyReadonlyArray4<'py, f32>,
+        wall_emission: PyReadonlyArray4<'py, f32>,
+        sigma_a: PyReadonlyArray4<'py, f32>,
+        sigma_s: PyReadonlyArray4<'py, f32>,
+        vol_emission: PyReadonlyArray4<'py, f32>,
+        phase_g: f32,
+        theta_offset: f32,
+    ) -> PyResult<Bound<'py, PyArray5<f32>>> {
+        let wts = self.weights.as_ref().ok_or_else(|| PyRuntimeError::new_err("No .nlom3 loaded"))?;
+        let sc = make_scene_3d(solid, albedo, wall_emission, sigma_a, sigma_s, vol_emission, phase_g)?;
+        let sh = v.shape();
+        let (d, c, dz, h, w) = (sh[0], sh[1], sh[2], sh[3], sh[4]);
+        let mut eng = CpuTransport3D::new(dz, h, w, d, 1.0);
+        if theta_offset.abs() > 0.0 {
+            eng.set_angle_offset(theta_offset);
+        }
+        let cache = CpuUfno3dCache::prepare(&eng, &sc, wts);
+        let mut ws = CpuUfno3dWorkspace::new(dz, h, w, d, wts);
+        let v_slice = v.as_slice().map_err(|_| PyRuntimeError::new_err("v must be C-contiguous"))?;
+        let mut out = vec![0.0f32; v_slice.len()];
+        ufno3d_forward_cpu(wts, v_slice, &cache, &mut ws, &mut out);
+        out.into_pyarray(py)
+            .reshape([d, c, dz, h, w])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape 3d failed: {e}")))
+    }
+}
+
+#[pyclass]
+pub struct RustCudaSolver3D {
+    eng: CudaEngine,
+    k3d: Cuda3dKernels,
+    cu_wts: Option<CudaUfno3dWeights>,
+    kry_cache: HashMap<(usize, usize, usize, usize, usize), CudaKrylov3dWorkspace>,
+    ufno_ws_cache: HashMap<(usize, usize, usize, usize), CudaUfno3dWorkspace>,
+    ucache_map: HashMap<(usize, usize, usize, usize), CudaUfno3dCache>,
+}
+
+#[pymethods]
+impl RustCudaSolver3D {
+    #[new]
+    #[pyo3(signature = (nlom3_path=None, device_ordinal=0))]
+    pub fn new(nlom3_path: Option<&str>, device_ordinal: usize) -> PyResult<Self> {
+        let eng = CudaEngine::new(device_ordinal).map_err(|e| PyRuntimeError::new_err(format!("CUDA init failed: {e:?}")))?;
+        let k3d = Cuda3dKernels::new(&eng).map_err(|e| PyRuntimeError::new_err(format!("3D CUBIN load failed: {e:?}")))?;
+        let cu_wts = match nlom3_path {
+            Some(p) => {
+                let wts = Ufno3dWeights::from_file(p).map_err(PyRuntimeError::new_err)?;
+                Some(CudaUfno3dWeights::upload(&eng, &wts).map_err(|e| PyRuntimeError::new_err(format!("3D upload failed: {e:?}")))?)
+            }
+            None => None,
+        };
+        Ok(Self {
+            eng,
+            k3d,
+            cu_wts,
+            kry_cache: HashMap::new(),
+            ufno_ws_cache: HashMap::new(),
+            ucache_map: HashMap::new(),
+        })
+    }
+
+    pub fn load_nlom3(&mut self, nlom3_path: &str) -> PyResult<()> {
+        let wts = Ufno3dWeights::from_file(nlom3_path).map_err(PyRuntimeError::new_err)?;
+        self.cu_wts = Some(
+            CudaUfno3dWeights::upload(&self.eng, &wts)
+                .map_err(|e| PyRuntimeError::new_err(format!("3D upload failed: {e:?}")))?,
+        );
+        self.ucache_map.clear();
+        self.ufno_ws_cache.clear();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (method, solid, albedo, wall_emission, sigma_a, sigma_s, vol_emission, phase_g, num_dirs, max_sweeps, tol=None, theta_offset=0.0, init_rad=None))]
+    pub fn solve<'py>(
+        &mut self,
+        py: Python<'py>,
+        method: &str,
+        solid: PyReadonlyArray3<'py, f32>,
+        albedo: PyReadonlyArray4<'py, f32>,
+        wall_emission: PyReadonlyArray4<'py, f32>,
+        sigma_a: PyReadonlyArray4<'py, f32>,
+        sigma_s: PyReadonlyArray4<'py, f32>,
+        vol_emission: PyReadonlyArray4<'py, f32>,
+        phase_g: f32,
+        num_dirs: usize,
+        max_sweeps: usize,
+        tol: Option<f32>,
+        theta_offset: f32,
+        init_rad: Option<PyReadonlyArray5<'py, f32>>,
+    ) -> PyResult<(Bound<'py, PyArray5<f32>>, usize, f32, f64, Bound<'py, PyArray1<f32>>)> {
+        let sc = make_scene_3d(solid, albedo, wall_emission, sigma_a, sigma_s, vol_emission, phase_g)?;
+        let (dz, h, w, c) = (sc.depth, sc.height, sc.width, sc.channels);
+        let init_sl = match &init_rad {
+            Some(arr) => Some(arr.as_slice().map_err(|_| PyRuntimeError::new_err("init_rad must be C-contiguous"))?),
+            None => None,
+        };
+        let cu_sc = CudaScene3dCache::upload(&self.eng, &self.k3d, &sc, num_dirs, 1.0, theta_offset)
+            .map_err(|e| PyRuntimeError::new_err(format!("CUDA 3D upload failed: {e:?}")))?;
+
+        let kkey = (num_dirs, c, dz, h, w);
+        if !self.kry_cache.contains_key(&kkey) {
+            let kw = CudaKrylov3dWorkspace::new(&self.eng, num_dirs, c, dz, h, w, 24)
+                .map_err(|e| PyRuntimeError::new_err(format!("CUDA 3D ws alloc failed: {e:?}")))?;
+            self.kry_cache.insert(kkey, kw);
+        }
+        let kw = self.kry_cache.get_mut(&kkey).unwrap();
+
+        let ucache_ref = &mut self.ucache_map;
+        let uws_ref = &mut self.ufno_ws_cache;
+        let mut run_fgmres = |precond_steps: Option<usize>, kw_ref: &mut CudaKrylov3dWorkspace| -> PyResult<SolveResult> {
+            let cw = self.cu_wts.as_ref().ok_or_else(|| PyRuntimeError::new_err("No .nlom3 weights loaded"))?;
+            let ukey = (c, dz, h, w);
+            if !ucache_ref.contains_key(&ukey) {
+                let uc = CudaUfno3dCache::new(&self.eng, dz, h, w, c, cw)
+                    .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+                ucache_ref.insert(ukey, uc);
+            }
+            let u_cache = ucache_ref.get_mut(&ukey).unwrap();
+            u_cache
+                .prepare_into(&self.eng, &self.k3d, &cu_sc, cw)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            if !uws_ref.contains_key(&ukey) {
+                let uws = CudaUfno3dWorkspace::new(&self.eng, dz, h, w, c, cw)
+                    .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+                uws_ref.insert(ukey, uws);
+            }
+            let uws = uws_ref.get_mut(&ukey).unwrap();
+            kw_ref
+                .solve_fgmres_ext(&self.eng, &self.k3d, &cu_sc, Some((cw, u_cache, uws)), precond_steps, max_sweeps, tol, init_sl)
+                .map_err(|e| PyRuntimeError::new_err(format!("CUDA 3D FGMRES failed: {e:?}")))
+        };
+
+        let res = match method {
+            "source_iter" | "si" => kw
+                .solve_source_iter(&self.eng, &self.k3d, &cu_sc, max_sweeps, tol)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?,
+            "bicgstab" => kw
+                .solve_bicgstab_ext(&self.eng, &self.k3d, &cu_sc, max_sweeps, tol, init_sl)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?,
+            "gmres" => kw
+                .solve_fgmres_ext(&self.eng, &self.k3d, &cu_sc, None, None, max_sweeps, tol, init_sl)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?,
+            "ufno_fgmres" | "fgmres" => run_fgmres(None, kw)?,
+            "oneshot_gmres" => run_fgmres(Some(1), kw)?,
+            "fgmres_k2" => run_fgmres(Some(2), kw)?,
+            other => return Err(PyRuntimeError::new_err(format!("Unknown 3D CUDA method: {other}"))),
+        };
+        pack_result_3d(py, res, num_dirs, c, dz, h, w)
+    }
+
+    #[pyo3(signature = (depth, height, width, num_dirs, iters=60, phase_g=0.0))]
+    pub fn profile_ops(&mut self, depth: usize, height: usize, width: usize, num_dirs: usize, iters: usize, phase_g: f32) -> PyResult<(f64, Option<f64>)> {
+        let mut sc = SceneFields3D::preset_cornell_3d(depth, height, width);
+        sc.phase_g = phase_g;
+        let cu_sc = CudaScene3dCache::upload(&self.eng, &self.k3d, &sc, num_dirs, 1.0, 0.0)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        let kkey = (num_dirs, sc.channels, depth, height, width);
+        if !self.kry_cache.contains_key(&kkey) {
+            let kw = CudaKrylov3dWorkspace::new(&self.eng, num_dirs, sc.channels, depth, height, width, 24)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            self.kry_cache.insert(kkey, kw);
+        }
+        let kw = self.kry_cache.get_mut(&kkey).unwrap();
+        if let Some(ref cw) = self.cu_wts {
+            let uc = CudaUfno3dCache::prepare(&self.eng, &self.k3d, &cu_sc, cw)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            let ukey = (sc.channels, depth, height, width);
+            if !self.ufno_ws_cache.contains_key(&ukey) {
+                let uws = CudaUfno3dWorkspace::new(&self.eng, depth, height, width, sc.channels, cw)
+                    .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+                self.ufno_ws_cache.insert(ukey, uws);
+            }
+            let uws = self.ufno_ws_cache.get_mut(&ukey).unwrap();
+            kw.profile_ops_3d(&self.eng, &self.k3d, &cu_sc, Some((cw, &uc, uws)), iters)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))
+        } else {
+            kw.profile_ops_3d(&self.eng, &self.k3d, &cu_sc, None, iters)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (v, solid, albedo, wall_emission, sigma_a, sigma_s, vol_emission, phase_g, theta_offset=0.0))]
+    pub fn ufno_forward<'py>(
+        &mut self,
+        py: Python<'py>,
+        v: PyReadonlyArray5<'py, f32>,
+        solid: PyReadonlyArray3<'py, f32>,
+        albedo: PyReadonlyArray4<'py, f32>,
+        wall_emission: PyReadonlyArray4<'py, f32>,
+        sigma_a: PyReadonlyArray4<'py, f32>,
+        sigma_s: PyReadonlyArray4<'py, f32>,
+        vol_emission: PyReadonlyArray4<'py, f32>,
+        phase_g: f32,
+        theta_offset: f32,
+    ) -> PyResult<Bound<'py, PyArray5<f32>>> {
+        let cw = self.cu_wts.as_ref().ok_or_else(|| PyRuntimeError::new_err("No .nlom3 weights loaded"))?;
+        let sc = make_scene_3d(solid, albedo, wall_emission, sigma_a, sigma_s, vol_emission, phase_g)?;
+        let sh = v.shape();
+        let (d, c, dz, h, w) = (sh[0], sh[1], sh[2], sh[3], sh[4]);
+        let cu_sc = CudaScene3dCache::upload(&self.eng, &self.k3d, &sc, d, 1.0, theta_offset)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        let u_cache = CudaUfno3dCache::prepare(&self.eng, &self.k3d, &cu_sc, cw)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        let ukey = (c, dz, h, w);
+        if !self.ufno_ws_cache.contains_key(&ukey) {
+            let uws = CudaUfno3dWorkspace::new(&self.eng, dz, h, w, c, cw)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            self.ufno_ws_cache.insert(ukey, uws);
+        }
+        let uws = self.ufno_ws_cache.get_mut(&ukey).unwrap();
+        let v_slice = v.as_slice().map_err(|_| PyRuntimeError::new_err("v must be C-contiguous"))?;
+        let v_dev = self.eng.stream.clone_htod(v_slice).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        let mut z_dev = self.eng.stream.alloc_zeros::<f32>(v_slice.len()).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        uws.forward_view(&self.eng, &self.k3d, &cu_sc, &u_cache, cw, v_dev.slice(..), z_dev.slice_mut(..), false)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        self.eng.sync().map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        let out = self.eng.stream.clone_dtoh(&z_dev).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        out.into_pyarray(py)
+            .reshape([d, c, dz, h, w])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape 3d failed: {e}")))
+    }
+}
+
 #[pymodule]
 fn nlo_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustCpuSolver>()?;
     m.add_class::<RustCudaSolver>()?;
+    m.add_class::<RustCpuSolver3D>()?;
+    m.add_class::<RustCudaSolver3D>()?;
     Ok(())
 }

@@ -1,8 +1,7 @@
-"""Render clean visual comparisons and 128x128 spoke-free studio showcase images."""
+"""Generate real full-resolution showcase gallery from native Rust+CUDA solves and GPU inverse lighting."""
 
 from __future__ import annotations
 
-import json
 import math
 from pathlib import Path
 
@@ -10,113 +9,144 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
-from nlo.inverse.lighting_opt import optimize_lamp_powers
-from nlo.model.ufno_fgmres import SpectralLightPreconditioner, solve_fgmres, solve_gmres
+import nlo_rs
+from nlo.inverse.lighting_opt import _compose_scene_with_lamps
 from nlo.physics.cuda_transport import CudaRadiativeTransport2D
 from nlo.physics.scene import generate_scene
-from nlo.physics.solvers import solve_source_iteration
-from nlo.physics.transport import SceneFields
-from nlo.viz.presets import build_preset_scene
+from nlo.viz.presets import PRESET_NAMES, build_preset_scene
 from nlo.viz.renderer import render_scene_rgb_uint8
 
 
-def _render_temporal_aa(
-    eng: CudaRadiativeTransport2D,
-    model: SpectralLightPreconditioner,
-    sc: SceneFields,
-    sweeps: int = 4,
-    frames: int = 6,
-) -> np.ndarray:
-    acc = np.zeros((eng.height, eng.width, 3), dtype=np.float32)
-    for k in range(frames):
-        phase = ((k * 0.6180339887) % 1.0) * (2.0 * math.pi / eng.num_dirs)
+def _snp(sc):
+    return (
+        np.ascontiguousarray(sc.solid[0, 0].detach().cpu().numpy(), dtype=np.float32),
+        np.ascontiguousarray(sc.albedo[0].detach().cpu().numpy(), dtype=np.float32),
+        np.ascontiguousarray(sc.wall_emission[0].detach().cpu().numpy(), dtype=np.float32),
+        np.ascontiguousarray(sc.sigma_a[0].detach().cpu().numpy(), dtype=np.float32),
+        np.ascontiguousarray(sc.sigma_s[0].detach().cpu().numpy(), dtype=np.float32),
+        np.ascontiguousarray(sc.vol_emission[0].detach().cpu().numpy(), dtype=np.float32),
+        float(sc.phase_g),
+    )
+
+
+def render_aa_rust(cu: nlo_rs.RustCudaSolver, sc, eng: CudaRadiativeTransport2D, method: str, max_sw: int, tol: float | None, n_aa: int = 8, exposure: float = 1.25):
+    dev = sc.solid.device
+    s_np = _snp(sc)
+    acc = None
+    last_sw, last_ms, last_rel = 0, 0.0, 0.0
+    for k in range(n_aa):
+        phase = ((k * 0.6180339887) % 1.0) * (2.0 * math.pi / eng.num_dirs) if n_aa > 1 else 0.0
         eng.set_angle_offset(phase)
-        rad = solve_fgmres(eng, model, sc, max_sweeps=sweeps, tol=None).radiance
-        acc += render_scene_rgb_uint8(eng, rad, sc).astype(np.float32)
+        rad_np, sw, rel, k_ms, _ = cu.solve(method, *s_np, eng.num_dirs, max_sw, tol, phase)
+        rad_t = torch.from_numpy(rad_np).unsqueeze(0).to(dev)
+        rgb = render_scene_rgb_uint8(eng, rad_t, sc, exposure=exposure).astype(np.float32)
+        acc = rgb if acc is None else (acc + rgb)
+        last_sw, last_ms, last_rel = sw, k_ms, rel
     eng.set_angle_offset(0.0)
-    return np.clip(acc / frames, 0, 255).round().astype(np.uint8)
+    return np.clip(acc / n_aa, 0, 255).astype(np.uint8), last_sw, last_ms, last_rel
 
 
 def main() -> None:
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    tlog = json.loads(Path("results/exp_006_ufno_fgmres/tuning_log.json").read_text(encoding="utf-8"))
-    best_name = tlog["best_config"]
-    ckpt = torch.load(f"results/exp_006_ufno_fgmres/checkpoints/{best_name}.pt", map_location=device, weights_only=True)
-    model = SpectralLightPreconditioner(
-        base_width=int(ckpt["config"]["base_width"]),
-        modes=int(ckpt["config"]["modes"]),
-    ).to(device).eval()
-    model.load_state_dict(ckpt["state_dict"])
+    dev = torch.device("cuda")
+    cu = nlo_rs.RustCudaSolver("results/exp_007_ufno_plus/ufno_plus.nlom", 0)
+    eng128 = CudaRadiativeTransport2D(128, 128, 32, step_size=1.0).to(dev)
+    eng64 = CudaRadiativeTransport2D(64, 64, 16, step_size=1.0).to(dev)
 
-    eng64 = CudaRadiativeTransport2D(64, 64, 16).to(device)
-    eng128 = CudaRadiativeTransport2D(128, 128, 32).to(device)
+    # Warmup
+    sc_w = build_preset_scene(PRESET_NAMES[0], 128, 128, dev)
+    _ = render_aa_rust(cu, sc_w, eng128, "ufno_fgmres", 20, 1e-3, n_aa=1)
+    _ = render_aa_rust(cu, sc_w, eng128, "gmres", 20, 1e-3, n_aa=1)
 
-    # 1. Clean 128x128 vs 64x64 test scene 2000 comparison (non-overlapping layout)
-    sc64 = generate_scene(2000, height=64, width=64, device=device)
-    sc128 = generate_scene(2000, height=128, width=128, device=device)
-    ref_128 = solve_gmres(eng128, sc128, max_sweeps=120, tol=1e-7)
-    si_128 = solve_source_iteration(eng128, sc128, max_sweeps=4, tol=None)
-    gm_128 = solve_gmres(eng128, sc128, max_sweeps=4, tol=None)
-    uf_128 = solve_fgmres(eng128, model, sc128, max_sweeps=4, tol=None)
-    uf_64 = solve_fgmres(eng64, model, sc64, max_sweeps=4, tol=None)
-
-    ref_phi = eng128.fluence(ref_128.radiance)
-    err = lambda r: float(((eng128.fluence(r.radiance) - ref_phi).norm() / (ref_phi.norm() + 1e-8)).item())
-
-    panels = [
-        (render_scene_rgb_uint8(eng64, uf_64.radiance, sc64), f"64x64 D=16 U-FNO+FGMRES (4 sw)\nres={uf_64.rel_residual:.3f}"),
-        (render_scene_rgb_uint8(eng128, si_128.radiance, sc128), f"128x128 D=32 Source Iter (4 sw)\nres={si_128.rel_residual:.3f} | L2={err(si_128):.3f}"),
-        (render_scene_rgb_uint8(eng128, gm_128.radiance, sc128), f"128x128 D=32 GMRES (4 sw)\nres={gm_128.rel_residual:.3f} | L2={err(gm_128):.3f}"),
-        (render_scene_rgb_uint8(eng128, uf_128.radiance, sc128), f"128x128 D=32 U-FNO+FGMRES (4 sw)\nres={uf_128.rel_residual:.3f} | L2={err(uf_128):.3f}"),
-        (render_scene_rgb_uint8(eng128, ref_128.radiance, sc128), f"128x128 D=32 Reference ({ref_128.sweeps} sw)\nres={ref_128.rel_residual:.1e}"),
-    ]
-
-    fig, axes = plt.subplots(1, 5, figsize=(21, 4.7), dpi=150)
-    for ax, (img, title) in zip(axes, panels):
-        ax.imshow(img)
-        ax.set_title(title, fontsize=9)
-        ax.axis("off")
-    plt.suptitle("Scene 2000 (Held-Out): Zero-Shot 128x128 D=32 vs 64x64 D=16 at 4 Sweeps", fontsize=12, y=0.98)
-    plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.90])
-    fig.savefig("results/exp_006_ufno_fgmres/visual_comparison_128.png")
-    plt.close(fig)
-
-    # 2. Studio showcase: 128x128 D=32 Spoke-Free Temporal AA + Presets + Differentiable Inverse GI
-    cornell = build_preset_scene("Cornell Box + Fog", 128, 128, device)
-    godrays = build_preset_scene("God-Rays Slit Chamber (g=0.65)", 128, 128, device)
-    labyrinth = build_preset_scene("High-Albedo Labyrinth", 128, 128, device)
-
-    # Inverse optimization on Dual-Lamp Inverse Arena (Warm Gold TL -> Cool Cyan BR)
-    inv_base = build_preset_scene("Dual-Lamp Inverse Arena", 128, 128, device)
-    inv_base.vol_emission.zero_()
-    lm = torch.zeros((2, 1, 128, 128), device=device)
-    lm[0, 0, 16:28, 16:28] = 1.0
-    lm[1, 0, 100:112, 100:112] = 1.0
-    t_phi = torch.zeros((1, 3, 128, 128), device=device)
-    t_mask = torch.zeros((1, 1, 128, 128), device=device)
-    t_phi[:, :, :64, :64] = torch.tensor([1.3, 0.55, 0.12], device=device).view(1, 3, 1, 1)
-    t_phi[:, :, 64:, 64:] = torch.tensor([0.12, 0.65, 1.3], device=device).view(1, 3, 1, 1)
-    t_mask[:, :, 4:-4, 4:-4] = 1.0 - inv_base.solid[:, :, 4:-4, 4:-4]
-    inv_res = optimize_lamp_powers(
-        eng128, inv_base, lm, torch.full((2, 3), 2.0, device=device), t_phi, t_mask, steps=28, lr=0.30, neumann_steps=14, preconditioner=model
+    fig, axes = plt.subplots(2, 3, figsize=(16, 10.5), dpi=140, facecolor="#111317")
+    fig.suptitle(
+        "Neural Light Optimizer — Real Rust+CUDA (sm_86 CUBIN) Live Engine & Inverse GI Gallery",
+        color="white",
+        fontsize=15,
+        fontweight="bold",
+        y=0.97,
     )
 
-    showcase = [
-        (_render_temporal_aa(eng128, model, cornell, sweeps=4, frames=6), "Cornell Box + Fog\n128x128 D=32 Spoke-Free AA (4 sw)"),
-        (_render_temporal_aa(eng128, model, godrays, sweeps=4, frames=6), "God-Rays Slit Chamber (g=0.65)\nForward-Scattering Beams (4 sw)"),
-        (_render_temporal_aa(eng128, model, labyrinth, sweeps=4, frames=6), "High-Albedo Labyrinth (rho=0.90)\nMulti-Bounce Around Baffles (4 sw)"),
-        (_render_temporal_aa(eng128, model, inv_res.scene, sweeps=4, frames=6), f"Inverse Lighting (Warm/Cool Target)\nLoss {inv_res.loss_history[0]:.1f}->{inv_res.loss_history[-1]:.2f} in {inv_res.elapsed_ms:.0f} ms"),
+    # Panels 1..3: Real 128x128 D=32 spoke-free presets rendered with native Rust+CUDA
+    show_presets = [
+        ("Cornell Box + Fog", 1.25),
+        ("God-Rays Slit Chamber (g=0.65)", 1.35),
+        ("High-Albedo Labyrinth", 1.25),
     ]
-    fig2, axes2 = plt.subplots(1, 4, figsize=(18, 4.7), dpi=150)
-    for ax, (img, title) in zip(axes2, showcase):
-        ax.imshow(img)
-        ax.set_title(title, fontsize=9)
+    for ax, (pname, expo) in zip(axes[0], show_presets):
+        sc = build_preset_scene(pname, 128, 128, dev)
+        img, sw, k_ms, rel = render_aa_rust(cu, sc, eng128, "ufno_fgmres", 40, 1e-3, n_aa=8, exposure=expo)
+        ax.imshow(img, interpolation="bilinear")
+        ax.set_title(
+            f"{pname}\n128x128 D=32 AA | {sw} sw | {k_ms:.1f} ms kern | rel={rel:.1e}",
+            color="#e6edf3",
+            fontsize=10.5,
+        )
         ax.axis("off")
-    plt.suptitle("RTX 3060 Studio Capabilities: Spoke-Free 128x128 D=32 + Anisotropic Fog + Differentiable Inverse GI", fontsize=12, y=0.98)
-    plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.90])
-    fig2.savefig("results/exp_006_ufno_fgmres/studio_showcase.png")
-    plt.close(fig2)
-    print("Saved visual_comparison_128.png and studio_showcase.png")
+
+    # Panel 4 & 5: Tight 4-Sweep Real-Time Budget comparison (GMRES vs U-FNO+FGMRES on held-out TEST_SEED=2004)
+    sc_t = generate_scene(seed=2004, height=64, width=64, channels=3, device=dev)
+    img_ref, _, _, _ = render_aa_rust(cu, sc_t, eng64, "gmres", 80, 1e-6, n_aa=4, exposure=1.2)
+    img_gm4, sw_g4, ms_g4, rel_g4 = render_aa_rust(cu, sc_t, eng64, "gmres", 4, None, n_aa=4, exposure=1.2)
+    img_uf4, sw_u4, ms_u4, rel_u4 = render_aa_rust(cu, sc_t, eng64, "ufno_fgmres", 4, None, n_aa=4, exposure=1.2)
+
+    axes[1, 0].imshow(img_gm4, interpolation="bilinear")
+    axes[1, 0].set_title(
+        f"Budget=4 Sweeps: Unprecond GMRES (test_2004)\n4 sw | {ms_g4:.2f} ms | rel_res={rel_g4:.2e} (underlit bounces)",
+        color="#ff9b8a",
+        fontsize=10.0,
+    )
+    axes[1, 0].axis("off")
+
+    axes[1, 1].imshow(img_uf4, interpolation="bilinear")
+    axes[1, 1].set_title(
+        f"Budget=4 Sweeps: U-FNO + FGMRES (test_2004)\n4 sw | {ms_u4:.2f} ms | rel_res={rel_u4:.2e} (full bounce GI)",
+        color="#7ee787",
+        fontsize=10.0,
+    )
+    axes[1, 1].axis("off")
+
+    # Panel 6: Real GPU Projected L-BFGS Inverse Lighting at 128x128 D=32
+    H, W = 128, 128
+    base_sc = build_preset_scene("Dual-Lamp Inverse Arena", H, W, dev)
+    base_sc.wall_emission.zero_()
+    base_sc.vol_emission.zero_()
+    lamp_masks = torch.zeros((2, 1, H, W), device=dev)
+    r = max(2, H // 16)
+    lamp_masks[0, 0, int(0.18 * H) - r : int(0.18 * H) + r, int(0.18 * W) - r : int(0.18 * W) + r] = 1.0
+    lamp_masks[1, 0, int(0.82 * H) - r : int(0.82 * H) + r, int(0.82 * W) - r : int(0.82 * W) + r] = 1.0
+    base_sc.solid *= 1.0 - lamp_masks.max(dim=0, keepdim=True).values
+
+    tgt_phi = torch.zeros((1, 3, H, W), device=dev)
+    tgt_msk = torch.zeros((1, 1, H, W), device=dev)
+    tgt_phi[:, :, : H // 2, : W // 2] = torch.tensor([1.4, 0.55, 0.10], device=dev).view(1, 3, 1, 1)
+    tgt_phi[:, :, H // 2 :, W // 2 :] = torch.tensor([0.10, 0.65, 1.4], device=dev).view(1, 3, 1, 1)
+    tgt_msk[:, :, 3:-3, 3:-3] = 1.0 - base_sc.solid[:, :, 3:-3, 3:-3]
+
+    masks_np = np.ascontiguousarray(lamp_masks[:, 0].cpu().numpy(), dtype=np.float32)
+    init_np = np.full((2, 3), 1.5, dtype=np.float32)
+    powers_np, _rad_opt, losses, inv_ms = cu.optimize_lamps(
+        *_snp(base_sc), 32, masks_np, init_np,
+        np.ascontiguousarray(tgt_phi[0].cpu().numpy(), dtype=np.float32),
+        np.ascontiguousarray(tgt_msk[0, 0].cpu().numpy(), dtype=np.float32),
+        24, 0.30, 12, True,
+    )
+    sc_opt = _compose_scene_with_lamps(base_sc, lamp_masks, torch.from_numpy(powers_np).to(dev))
+    img_inv, _, _, _ = render_aa_rust(cu, sc_opt, eng128, "ufno_fgmres", 30, 1e-4, n_aa=8, exposure=1.2)
+    axes[1, 2].imshow(img_inv, interpolation="bilinear")
+    p0_s = ",".join(f"{v:.1f}" for v in powers_np[0])
+    p1_s = ",".join(f"{v:.1f}" for v in powers_np[1])
+    axes[1, 2].set_title(
+        f"GPU Inverse Lighting (Rust L-BFGS 128x128)\n{inv_ms:.0f} ms (24 steps) | loss {losses[0]:.2f}->{losses[-1]:.3f}\nL1=[{p0_s}] L2=[{p1_s}]",
+        color="#79c0ff",
+        fontsize=10.0,
+    )
+    axes[1, 2].axis("off")
+
+    plt.tight_layout(rect=[0, 0, 1, 0.94])
+    out_path = Path("results/exp_008_rust_cuda/showcase_examples.png")
+    fig.savefig(out_path, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    print(f"Saved {out_path} (gm4 vs uf4 rel: {rel_g4:.2e} vs {rel_u4:.2e}, inv {inv_ms:.0f} ms)")
 
 
 if __name__ == "__main__":

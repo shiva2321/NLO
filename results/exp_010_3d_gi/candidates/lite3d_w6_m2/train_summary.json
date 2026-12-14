@@ -1,0 +1,69 @@
+{
+  "config": {
+    "depth": 32,
+    "height": 32,
+    "width": 32,
+    "num_dirs": 26,
+    "base_width": 6,
+    "modes": 2,
+    "steps": 200,
+    "accum_steps": 4,
+    "unroll_k": 4,
+    "lr": 0.002,
+    "min_lr": 0.0001,
+    "direct_res_weight": 0.5,
+    "op_reg_weight": 0.06,
+    "ema_decay": 0.9,
+    "pool_size": 32,
+    "tail_prob": 0.25,
+    "train_phase_g": true,
+    "eval_every": 50,
+    "val_tol": 0.001,
+    "seed": 41,
+    "device": "cuda"
+  },
+  "num_params": 35972,
+  "init_val_sweeps": 10.12,
+  "init_oneshot_sweeps": 10.16,
+  "best_val_sweeps": 7.84,
+  "best_oneshot_sweeps": 9.52,
+  "nlom3_path": "results\\exp_010_3d_gi\\candidates\\lite3d_w6_m2\\ufno3d.nlom3",
+  "history": [
+    {
+      "step": 50,
+      "loss": -10.75735650062561,
+      "rel_final": 0.008203660137951374,
+      "val_fgmres_sw": 9.16,
+      "val_oneshot_sw": 9.92,
+      "val_res3": 0.12780852422118186,
+      "elapsed_s": 50.135204799997155
+    },
+    {
+      "step": 100,
+      "loss": -11.648753414154053,
+      "rel_final": 0.023847712203860283,
+      "val_fgmres_sw": 8.36,
+      "val_oneshot_sw": 9.76,
+      "val_res3": 0.12248239383101463,
+      "elapsed_s": 100.5130868999986
+    },
+    {
+      "step": 150,
+      "loss": -12.389231967926026,
+      "rel_final": 0.006100924219936132,
+      "val_fgmres_sw": 8.16,
+      "val_oneshot_sw": 9.76,
+      "val_res3": 0.11763946637511254,
+      "elapsed_s": 146.1929100999987
+    },
+    {
+      "step": 200,
+      "loss": -12.135297727584838,
+      "rel_final": 0.01781618781387806,
+      "val_fgmres_sw": 7.84,
+      "val_oneshot_sw": 9.52,
+      "val_res3": 0.11524491935968399,
+      "elapsed_s": 194.86771900000167
+    }
+  ]
+}

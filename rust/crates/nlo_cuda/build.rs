@@ -49,7 +49,7 @@ fn main() {
     let cl_dir = find_vs_cl_dir();
     let arch = env::var("NLO_CUDA_ARCH").unwrap_or_else(|_| "sm_86".to_string());
 
-    for name in ["ray_sweep", "krylov", "ufno"] {
+    for name in ["ray_sweep", "krylov", "ufno", "ray_sweep_3d", "ufno_3d"] {
         let cu_path = PathBuf::from("kernels").join(format!("{name}.cu"));
         println!("cargo:rerun-if-changed={}", cu_path.display());
 

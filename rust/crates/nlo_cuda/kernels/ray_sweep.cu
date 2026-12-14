@@ -387,3 +387,102 @@ extern "C" __global__ void adjoint_k_prop_kernel(
     }
     g_rad_next[(d * C + c) * HW + p] = w_part + v_part;
 }
+
+extern "C" __global__ void compose_lamps_kernel(
+    const float* __restrict__ base_wall,  // (C, HW)
+    const float* __restrict__ base_vol,   // (C, HW)
+    const float* __restrict__ solid,      // (HW)
+    const float* __restrict__ lamp_masks, // (M, HW)
+    const float* __restrict__ powers,     // (M, C)
+    float* __restrict__ out_wall,         // (C, HW)
+    float* __restrict__ out_vol,          // (C, HW)
+    int M, int C, int HW
+) {
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    int c = blockIdx.y;
+    if (p >= HW || c >= C) return;
+
+    float e = 0.0f;
+    for (int m = 0; m < M; ++m) {
+        e = fmaf(lamp_masks[m * HW + p], fmaxf(powers[m * C + c], 0.0f), e);
+    }
+    float sol = solid[p];
+    int idx = c * HW + p;
+    out_wall[idx] = base_wall[idx] + e * sol;
+    out_vol[idx] = base_vol[idx] + e * (1.0f - sol);
+}
+
+extern "C" __global__ void fluence_loss_seed_kernel(
+    const float* __restrict__ rad,         // (D, C, HW)
+    const float* __restrict__ target_phi,  // (C, HW)
+    const float* __restrict__ target_mask, // (HW)
+    float* __restrict__ g_rad,             // (D, C, HW)
+    double* __restrict__ out_loss_sum,     // (1) zeroed
+    int D, int C, int HW, float denom
+) {
+    __shared__ double smem[32];
+    int tid = threadIdx.x;
+    int p = blockIdx.x * blockDim.x + tid;
+    int c = blockIdx.y;
+    float sq_val = 0.0f;
+    if (p < HW && c < C) {
+        float acc = 0.0f;
+        for (int d = 0; d < D; ++d) {
+            acc += rad[(d * C + c) * HW + p];
+        }
+        float phi = acc / (float)D;
+        float m = target_mask[p];
+        float diff = (phi - target_phi[c * HW + p]) * m;
+        sq_val = diff * diff;
+        float g = (2.0f / ((float)D * denom)) * diff * m;
+        for (int d = 0; d < D; ++d) {
+            g_rad[(d * C + c) * HW + p] = g;
+        }
+    }
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    for (int off = 16; off > 0; off >>= 1) {
+        sq_val += __shfl_down_sync(0xffffffff, sq_val, off);
+    }
+    if (lane == 0) smem[wid] = (double)sq_val;
+    __syncthreads();
+    double dsum = (tid < (blockDim.x >> 5)) ? smem[lane] : 0.0;
+    if (wid == 0) {
+        for (int off = 16; off > 0; off >>= 1) {
+            dsum += __shfl_down_sync(0xffffffff, dsum, off);
+        }
+        if (tid == 0 && dsum != 0.0) atomicAdd(out_loss_sum, dsum);
+    }
+}
+
+extern "C" __global__ void accum_lamp_grad_kernel(
+    const float* __restrict__ grad_emit,  // (C, HW)
+    const float* __restrict__ lamp_masks, // (M, HW)
+    double* __restrict__ grad_powers,     // (M * C) zeroed
+    int M, int C, int HW
+) {
+    __shared__ double smem[32];
+    int tid = threadIdx.x;
+    int mc = blockIdx.y;
+    if (mc >= M * C) return;
+    int m = mc / C;
+    int c = mc % C;
+    float val = 0.0f;
+    for (int p = blockIdx.x * blockDim.x + tid; p < HW; p += blockDim.x * gridDim.x) {
+        val = fmaf(grad_emit[c * HW + p], lamp_masks[m * HW + p], val);
+    }
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_down_sync(0xffffffff, val, off);
+    }
+    if (lane == 0) smem[wid] = (double)val;
+    __syncthreads();
+    double dsum = (tid < (blockDim.x >> 5)) ? smem[lane] : 0.0;
+    if (wid == 0) {
+        for (int off = 16; off > 0; off >>= 1) {
+            dsum += __shfl_down_sync(0xffffffff, dsum, off);
+        }
+        if (tid == 0 && dsum != 0.0) atomicAdd(&grad_powers[mc], dsum);
+    }
+}

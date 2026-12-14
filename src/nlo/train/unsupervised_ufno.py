@@ -38,6 +38,7 @@ class UFNOTrainConfig:
     val_eval_every: int = 200
     aniso_prob: float = 0.0
     max_phase_g: float = 0.70
+    direct_res_weight: float = 0.0
 
 
 def _stack_scenes(scenes: list[SceneFields], phase_g: float = 0.0) -> SceneFields:
@@ -195,6 +196,9 @@ def train_ufno_operator(
             rel_k = torch.sqrt((res_k * res_k).sum(dim=1) + 1e-12)
 
             step_loss = torch.log(rel_k + 1e-5).mean()
+            if k == 0 and cfg.direct_res_weight > 0.0:
+                dir_err = torch.sqrt(((b_unit - w_k) ** 2).sum(dim=1) + 1e-12)
+                step_loss = step_loss + cfg.direct_res_weight * torch.log(dir_err + 1e-5).mean()
             if cfg.op_reg_weight > 0.0:
                 op_err = torch.sqrt(((m_k - tk_z).view(cfg.batch_size, N) ** 2).sum(dim=1) + 1e-12)
                 step_loss = step_loss + cfg.op_reg_weight * op_err.mean()

@@ -1,0 +1,137 @@
+{
+  "val_baseline": {
+    "1e-2": {
+      "gmres_sweeps": 7.04,
+      "gmres_kern_ms": 34.11798,
+      "gmres_wall_ms": 36.31437200005166,
+      "bicgstab_sweeps": 7.6,
+      "bicgstab_kern_ms": 31.624879999999997,
+      "bicgstab_wall_ms": 32.49651200021617,
+      "min_base_kern_ms": 31.624879999999997
+    },
+    "1e-3": {
+      "gmres_sweeps": 10.16,
+      "gmres_kern_ms": 51.529979999999995,
+      "gmres_wall_ms": 54.14449200092349,
+      "bicgstab_sweeps": 11.04,
+      "bicgstab_kern_ms": 44.629608000000005,
+      "bicgstab_wall_ms": 45.5495040002279,
+      "min_base_kern_ms": 44.629608000000005
+    }
+  },
+  "candidates": [
+    {
+      "name": "lite3d_w6_m2",
+      "num_params": 35972,
+      "sweep_ms": 0.5453025,
+      "ufno_ms": 2.6346325,
+      "train_s": 202.37311020000197,
+      "init_val_sweeps": 10.12,
+      "best_val_sweeps": 7.84,
+      "modes": {
+        "ufno_fgmres": {
+          "val_sweeps_1e2": 5.56,
+          "val_kern_ms_1e2": 41.27746,
+          "val_wall_ms_1e2": 44.74992000032216,
+          "val_sweeps_1e3": 7.84,
+          "val_kern_ms_1e3": 59.702991999999995,
+          "val_wall_ms_1e3": 62.84238799940795,
+          "kern_ratio_vs_best_base_1e2": 1.3052210790997467,
+          "kern_ratio_vs_best_base_1e3": 1.3377440375456577,
+          "mean_kern_ratio": 1.3214825583227023
+        },
+        "oneshot_gmres": {
+          "val_sweeps_1e2": 6.52,
+          "val_kern_ms_1e2": 31.583212000000003,
+          "val_wall_ms_1e2": 34.28034800046589,
+          "val_sweeps_1e3": 9.52,
+          "val_kern_ms_1e3": 45.247364,
+          "val_wall_ms_1e3": 48.058244001003914,
+          "kern_ratio_vs_best_base_1e2": 0.9986824297831329,
+          "kern_ratio_vs_best_base_1e3": 1.0138418423930586,
+          "mean_kern_ratio": 1.006262136088096
+        }
+      }
+    },
+    {
+      "name": "std3d_w8_m3",
+      "num_params": 88918,
+      "sweep_ms": 0.461125,
+      "ufno_ms": 3.8697299999999997,
+      "train_s": 198.85625609999988,
+      "init_val_sweeps": 10.2,
+      "best_val_sweeps": 7.8,
+      "modes": {
+        "ufno_fgmres": {
+          "val_sweeps_1e2": 5.56,
+          "val_kern_ms_1e2": 40.418204,
+          "val_wall_ms_1e2": 43.03131199849304,
+          "val_sweeps_1e3": 7.8,
+          "val_kern_ms_1e3": 57.52718,
+          "val_wall_ms_1e3": 60.29985600034706,
+          "kern_ratio_vs_best_base_1e2": 1.2780508258055052,
+          "kern_ratio_vs_best_base_1e3": 1.2889913798929176,
+          "mean_kern_ratio": 1.2835211028492113
+        },
+        "oneshot_gmres": {
+          "val_sweeps_1e2": 6.48,
+          "val_kern_ms_1e2": 34.507916,
+          "val_wall_ms_1e2": 37.09640799963381,
+          "val_sweeps_1e3": 9.56,
+          "val_kern_ms_1e3": 49.517731999999995,
+          "val_wall_ms_1e3": 52.15337200148497,
+          "kern_ratio_vs_best_base_1e2": 1.0911635395928776,
+          "kern_ratio_vs_best_base_1e3": 1.109526482957233,
+          "mean_kern_ratio": 1.1003450112750555
+        }
+      }
+    },
+    {
+      "name": "wide3d_w12_m3",
+      "num_params": 145618,
+      "sweep_ms": 0.5379349999999999,
+      "ufno_ms": 5.78099,
+      "train_s": 208.12848650000524,
+      "init_val_sweeps": 10.16,
+      "best_val_sweeps": 7.76,
+      "modes": {
+        "ufno_fgmres": {
+          "val_sweeps_1e2": 5.52,
+          "val_kern_ms_1e2": 52.53771200000001,
+          "val_wall_ms_1e2": 55.11793199693784,
+          "val_sweeps_1e3": 7.76,
+          "val_kern_ms_1e3": 76.4393,
+          "val_wall_ms_1e3": 78.95009999920148,
+          "kern_ratio_vs_best_base_1e2": 1.66127782935461,
+          "kern_ratio_vs_best_base_1e3": 1.71274863090888,
+          "mean_kern_ratio": 1.687013230131745
+        },
+        "oneshot_gmres": {
+          "val_sweeps_1e2": 6.44,
+          "val_kern_ms_1e2": 34.81221600000001,
+          "val_wall_ms_1e2": 37.99262800079305,
+          "val_sweeps_1e3": 9.48,
+          "val_kern_ms_1e3": 53.829272,
+          "val_wall_ms_1e3": 56.68417200038675,
+          "kern_ratio_vs_best_base_1e2": 1.1007857104912337,
+          "kern_ratio_vs_best_base_1e3": 1.2061336501095863,
+          "mean_kern_ratio": 1.15345968030041
+        }
+      }
+    }
+  ],
+  "selected": {
+    "name": "lite3d_w6_m2",
+    "mode": "oneshot_gmres",
+    "nlom3_path": "results\\exp_010_3d_gi\\candidates\\lite3d_w6_m2\\ufno3d.nlom3",
+    "val_sweeps_1e2": 6.52,
+    "val_kern_ms_1e2": 31.583212000000003,
+    "val_wall_ms_1e2": 34.28034800046589,
+    "val_sweeps_1e3": 9.52,
+    "val_kern_ms_1e3": 45.247364,
+    "val_wall_ms_1e3": 48.058244001003914,
+    "kern_ratio_vs_best_base_1e2": 0.9986824297831329,
+    "kern_ratio_vs_best_base_1e3": 1.0138418423930586,
+    "mean_kern_ratio": 1.006262136088096
+  }
+}

@@ -214,28 +214,65 @@ pub fn solve_anderson(
     SolveResult { radiance: rad, sweeps, rel_residual: final_rel, elapsed_ms, history_rel_res: history_res }
 }
 
+pub trait TransportOp {
+    fn vec_len(&self) -> usize;
+    fn primary_emission(&self) -> Vec<f32>;
+    fn apply_t_zero(&self, x: &[f32], out: &mut [f32]);
+    fn rel_residual_full(&self, rad: &[f32], q_norm: f32) -> f32;
+}
+
+pub struct CpuTransportOp2D<'a> {
+    pub engine: &'a CpuTransport,
+    pub scene: &'a SceneFields,
+    pub zero_scene: SceneFields,
+}
+
+impl<'a> CpuTransportOp2D<'a> {
+    pub fn new(engine: &'a CpuTransport, scene: &'a SceneFields) -> Self {
+        Self { engine, scene, zero_scene: scene.zero_emission_clone() }
+    }
+}
+
+impl<'a> TransportOp for CpuTransportOp2D<'a> {
+    fn vec_len(&self) -> usize {
+        self.engine.num_dirs * self.scene.channels * self.scene.height * self.scene.width
+    }
+    fn primary_emission(&self) -> Vec<f32> {
+        self.engine.primary_emission(self.scene)
+    }
+    fn apply_t_zero(&self, x: &[f32], out: &mut [f32]) {
+        self.engine.step_source_iteration(x, &self.zero_scene, out);
+    }
+    fn rel_residual_full(&self, rad: &[f32], q_norm: f32) -> f32 {
+        compute_rel_residual(self.engine, rad, self.scene, Some(q_norm)).0
+    }
+}
+
 pub fn solve_bicgstab(
     engine: &CpuTransport,
     scene: &SceneFields,
     max_sweeps: usize,
     tol: Option<f32>,
 ) -> SolveResult {
-    let n = engine.num_dirs * scene.channels * scene.height * scene.width;
-    let zero_scene = scene.zero_emission_clone();
+    solve_bicgstab_op(&CpuTransportOp2D::new(engine, scene), max_sweeps, tol)
+}
+
+pub fn solve_bicgstab_op<O: TransportOp>(op: &O, max_sweeps: usize, tol: Option<f32>) -> SolveResult {
+    let n = op.vec_len();
     let t0 = Instant::now();
 
-    let b = engine.primary_emission(scene);
+    let b = op.primary_emission();
     let mut sweeps = 1usize;
     let qn = vec_norm(&b) + 1e-8;
     let mut x = b.clone();
     if sweeps >= max_sweeps {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let (final_rel, _) = compute_rel_residual(engine, &x, scene, Some(qn));
+        let final_rel = op.rel_residual_full(&x, qn);
         return SolveResult { radiance: x, sweeps, rel_residual: final_rel, elapsed_ms, history_rel_res: vec![1.0] };
     }
 
     let mut tk = vec![0.0f32; n];
-    engine.step_source_iteration(&x, &zero_scene, &mut tk);
+    op.apply_t_zero(&x, &mut tk);
     sweeps += 1;
     let mut r = vec![0.0f32; n];
     for i in 0..n {
@@ -274,7 +311,7 @@ pub fn solve_bicgstab(
                 p[i] = r[i] + beta * (p[i] - om * v[i]);
             }
         }
-        engine.step_source_iteration(&p, &zero_scene, &mut tk);
+        op.apply_t_zero(&p, &mut tk);
         sweeps += 1;
         for i in 0..n {
             v[i] = p[i] - tk[i];
@@ -302,7 +339,7 @@ pub fn solve_bicgstab(
             break;
         }
 
-        engine.step_source_iteration(&s, &zero_scene, &mut tk);
+        op.apply_t_zero(&s, &mut tk);
         sweeps += 1;
         for i in 0..n {
             t_vec[i] = s[i] - tk[i];
@@ -333,7 +370,7 @@ pub fn solve_bicgstab(
 
     for val in &mut x { *val = val.max(0.0); }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let (final_rel, _) = compute_rel_residual(engine, &x, scene, Some(qn));
+    let final_rel = op.rel_residual_full(&x, qn);
     SolveResult { radiance: x, sweeps, rel_residual: final_rel, elapsed_ms, history_rel_res: rel_hist }
 }
 
@@ -345,24 +382,47 @@ pub fn solve_fgmres_cpu(
     tol: Option<f32>,
     restart: usize,
 ) -> SolveResult {
-    let n = engine.num_dirs * scene.channels * scene.height * scene.width;
-    let zero_scene = scene.zero_emission_clone();
-    let t0 = Instant::now();
-
-    let cache_ws = weights.map(|w| {
+    let op = CpuTransportOp2D::new(engine, scene);
+    let mut cache_ws = weights.map(|w| {
         (
             w,
             CpuUfnoCache::prepare(engine, scene, w),
             CpuUfnoWorkspace::new(scene.height, scene.width, engine.num_dirs, w),
         )
     });
+    let mut precond_fn = |v_in: &[f32], out: &mut [f32]| {
+        if let Some((wts, ref c_ref, ref mut ws_ref)) = cache_ws {
+            ufno_forward_cpu(wts, v_in, c_ref, ws_ref, out);
+        }
+    };
+    let has_precond = weights.is_some();
+    solve_fgmres_op(
+        &op,
+        if has_precond { Some(&mut precond_fn as &mut dyn FnMut(&[f32], &mut [f32])) } else { None },
+        None,
+        max_sweeps,
+        tol,
+        restart,
+    )
+}
 
-    let b = engine.primary_emission(scene);
+pub fn solve_fgmres_op<O: TransportOp>(
+    op: &O,
+    mut precond: Option<&mut dyn FnMut(&[f32], &mut [f32])>,
+    precond_steps: Option<usize>,
+    max_sweeps: usize,
+    tol: Option<f32>,
+    restart: usize,
+) -> SolveResult {
+    let n = op.vec_len();
+    let t0 = Instant::now();
+
+    let b = op.primary_emission();
     let mut sweeps = 1usize;
     let qn = vec_norm(&b) + 1e-8;
     if max_sweeps <= 1 {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let (final_rel, _) = compute_rel_residual(engine, &b, scene, Some(qn));
+        let final_rel = op.rel_residual_full(&b, qn);
         return SolveResult { radiance: b, sweeps, rel_residual: final_rel, elapsed_ms, history_rel_res: vec![final_rel] };
     }
 
@@ -374,8 +434,9 @@ pub fn solve_fgmres_cpu(
     let mut tk = vec![0.0f32; n];
     let mut w_vec = vec![0.0f32; n];
     let mut precond_out = vec![0.0f32; n];
+    let mut precond_calls = 0usize;
+    let max_precond = precond_steps.unwrap_or(usize::MAX);
 
-    let mut cache_ws = cache_ws;
     while sweeps < max_sweeps {
         let beta = vec_norm(&r) as f64;
         if (beta as f32) / qn < tol.unwrap_or(0.0) {
@@ -399,16 +460,21 @@ pub fn solve_fgmres_cpu(
             if sweeps >= max_sweeps {
                 break;
             }
-            if let Some((wts, ref c_ref, ref mut ws_ref)) = cache_ws {
-                ufno_forward_cpu(wts, &v_basis[j], c_ref, ws_ref, &mut precond_out);
-                for i in 0..n {
-                    z_basis[j][i] = v_basis[j][i] + precond_out[i];
+            if precond_calls < max_precond {
+                if let Some(ref mut pf) = precond {
+                    pf(&v_basis[j], &mut precond_out);
+                    precond_calls += 1;
+                    for i in 0..n {
+                        z_basis[j][i] = v_basis[j][i] + precond_out[i];
+                    }
+                } else {
+                    z_basis[j].copy_from_slice(&v_basis[j]);
                 }
             } else {
                 z_basis[j].copy_from_slice(&v_basis[j]);
             }
 
-            engine.step_source_iteration(&z_basis[j], &zero_scene, &mut tk);
+            op.apply_t_zero(&z_basis[j], &mut tk);
             sweeps += 1;
             for i in 0..n {
                 w_vec[i] = z_basis[j][i] - tk[i];
@@ -496,7 +562,7 @@ pub fn solve_fgmres_cpu(
         if converged || sweeps >= max_sweeps {
             break;
         }
-        engine.step_source_iteration(&x, &zero_scene, &mut tk);
+        op.apply_t_zero(&x, &mut tk);
         sweeps += 1;
         for p in 0..n {
             r[p] = b[p] - (x[p] - tk[p]);
@@ -505,6 +571,6 @@ pub fn solve_fgmres_cpu(
 
     for val in &mut x { *val = val.max(0.0); }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let (final_rel, _) = compute_rel_residual(engine, &x, scene, Some(qn));
+    let final_rel = op.rel_residual_full(&x, qn);
     SolveResult { radiance: x, sweeps, rel_residual: final_rel, elapsed_ms, history_rel_res: history }
 }

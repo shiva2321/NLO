@@ -185,3 +185,132 @@ impl Fft2dScratch {
         }
     }
 }
+
+/// Reusable zero-allocation 3D RFFT/IRFFT plan matching PyTorch `rfftn(..., dim=(-3,-2,-1), norm="ortho")`.
+pub struct Fft3dPlan {
+    pub depth: usize,
+    pub height: usize,
+    pub width: usize,
+    pub w_half: usize,
+    norm_ortho: f32,
+    t_z: Option<(Vec<usize>, Vec<Complex32>)>,
+    t_y: Option<(Vec<usize>, Vec<Complex32>)>,
+    t_x: Option<(Vec<usize>, Vec<Complex32>)>,
+}
+
+pub struct Fft3dScratch {
+    vol: Vec<Complex32>,
+    line_in: Vec<Complex32>,
+    line_out: Vec<Complex32>,
+}
+
+impl Fft3dScratch {
+    pub fn new(depth: usize, height: usize, width: usize) -> Self {
+        let m = depth.max(height).max(width);
+        Self {
+            vol: vec![Complex32::ZERO; depth * height * width],
+            line_in: vec![Complex32::ZERO; m],
+            line_out: vec![Complex32::ZERO; m],
+        }
+    }
+}
+
+fn exec_1d(
+    len: usize,
+    tables: &Option<(Vec<usize>, Vec<Complex32>)>,
+    buf: &mut [Complex32],
+    tmp: &mut [Complex32],
+    inverse: bool,
+) {
+    if let Some((bitrev, tw)) = tables {
+        fft1d_radix2_inplace(&mut buf[..len], bitrev, tw, inverse);
+    } else {
+        fft1d_dft_out(&buf[..len], &mut tmp[..len], inverse);
+        buf[..len].copy_from_slice(&tmp[..len]);
+    }
+}
+
+impl Fft3dPlan {
+    pub fn new(depth: usize, height: usize, width: usize) -> Self {
+        Self {
+            depth,
+            height,
+            width,
+            w_half: width / 2 + 1,
+            norm_ortho: 1.0 / ((depth * height * width) as f32).sqrt(),
+            t_z: make_1d_tables(depth),
+            t_y: make_1d_tables(height),
+            t_x: make_1d_tables(width),
+        }
+    }
+
+    fn transform_axes(&self, s: &mut Fft3dScratch, inverse: bool) {
+        let (dz, h, w) = (self.depth, self.height, self.width);
+        let hw = h * w;
+        for row in s.vol.chunks_exact_mut(w) {
+            exec_1d(w, &self.t_x, row, &mut s.line_out, inverse);
+        }
+        for z in 0..dz {
+            for x in 0..w {
+                for y in 0..h {
+                    s.line_in[y] = s.vol[z * hw + y * w + x];
+                }
+                exec_1d(h, &self.t_y, &mut s.line_in, &mut s.line_out, inverse);
+                for y in 0..h {
+                    s.vol[z * hw + y * w + x] = s.line_in[y];
+                }
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                for z in 0..dz {
+                    s.line_in[z] = s.vol[z * hw + y * w + x];
+                }
+                exec_1d(dz, &self.t_z, &mut s.line_in, &mut s.line_out, inverse);
+                for z in 0..dz {
+                    s.vol[z * hw + y * w + x] = s.line_in[z];
+                }
+            }
+        }
+    }
+
+    pub fn rfft3_ortho(&self, input: &[f32], out_half: &mut [Complex32], s: &mut Fft3dScratch) {
+        let (dz, h, w, wh) = (self.depth, self.height, self.width, self.w_half);
+        let vox = dz * h * w;
+        for (dst, &src) in s.vol[..vox].iter_mut().zip(input.iter()) {
+            *dst = Complex32::new(src, 0.0);
+        }
+        self.transform_axes(s, false);
+        for zy in 0..(dz * h) {
+            let src_r = &s.vol[zy * w..zy * w + wh];
+            let dst_r = &mut out_half[zy * wh..(zy + 1) * wh];
+            for (d, &c) in dst_r.iter_mut().zip(src_r.iter()) {
+                *d = c.scale(self.norm_ortho);
+            }
+        }
+    }
+
+    pub fn irfft3_ortho(&self, in_half: &[Complex32], out: &mut [f32], s: &mut Fft3dScratch) {
+        let (dz, h, w, wh) = (self.depth, self.height, self.width, self.w_half);
+        let hw = h * w;
+        let h_wh = h * wh;
+        for z in 0..dz {
+            let cz = if z == 0 { 0 } else { dz - z };
+            for y in 0..h {
+                let cy = if y == 0 { 0 } else { h - y };
+                let src_r = &in_half[z * h_wh + y * wh..z * h_wh + (y + 1) * wh];
+                let dst_r = &mut s.vol[z * hw + y * w..z * hw + (y + 1) * w];
+                dst_r[..wh].copy_from_slice(src_r);
+                let conj_r = &in_half[cz * h_wh + cy * wh..cz * h_wh + (cy + 1) * wh];
+                for x in wh..w {
+                    dst_r[x] = conj_r[w - x].conj();
+                }
+            }
+        }
+        self.transform_axes(s, true);
+        let vox = dz * hw;
+        for (dst, &c) in out[..vox].iter_mut().zip(s.vol[..vox].iter()) {
+            *dst = c.re * self.norm_ortho;
+        }
+    }
+}

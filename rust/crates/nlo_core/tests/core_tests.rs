@@ -1,12 +1,18 @@
 use nlo_core::complex::Complex32;
-use nlo_core::fft2d::{Fft2dPlan, Fft2dScratch};
+use nlo_core::fft2d::{Fft2dPlan, Fft2dScratch, Fft3dPlan, Fft3dScratch};
 use nlo_core::inverse_cpu::{compute_implicit_fluence_grad_cpu, optimize_lamp_powers_cpu};
 use nlo_core::nlom::{UfnoWeights, NUM_HARMONICS};
+use nlo_core::nlom3::{Ufno3dWeights, NUM_SH_BASIS};
 use nlo_core::scene::SceneFields;
 use nlo_core::solvers_cpu::{
     solve_anderson, solve_bicgstab, solve_fgmres_cpu, solve_source_iteration, vec_norm,
 };
+use nlo_core::transport_3d::{solve_source_iter_3d_cpu, CpuTransport3D, SceneFields3D};
 use nlo_core::transport_cpu::CpuTransport;
+use nlo_core::ufno_3d_cpu::{
+    solve_bicgstab_3d_cpu, solve_fgmres_3d_cpu, solve_gmres_3d_cpu, ufno3d_forward_cpu,
+    CpuUfno3dCache, CpuUfno3dWorkspace,
+};
 use nlo_core::ufno_cpu::{ufno_forward_cpu, CpuUfnoCache, CpuUfnoWorkspace};
 
 fn deterministic_weights(bw: usize, modes: usize) -> UfnoWeights {
@@ -241,5 +247,208 @@ fn test_inverse_cpu_recovers_hidden_lamps() {
     assert!(res.loss_history.last().unwrap() < &(0.01 * res.loss_history[0]));
     for (&pred, &truth) in res.powers.iter().zip(true_p.iter()) {
         assert!((pred - truth).abs() / truth < 0.06, "pred={pred}, truth={truth}");
+    }
+}
+
+fn deterministic_3d_weights(bw: usize, modes: usize) -> Ufno3dWeights {
+    let w0 = bw;
+    let w1 = bw + 4;
+    let w2 = bw + 8;
+    let make_vec = |n: usize, seed: usize, scale: f32| -> Vec<f32> {
+        let mut s = (seed as u64).wrapping_add(0x9E3779B97F4A7C15);
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                let u = ((s & 0xFFFF) as f32) / 32768.0 - 1.0;
+                u * scale
+            })
+            .collect()
+    };
+    Ufno3dWeights {
+        base_width: bw,
+        modes,
+        w0,
+        w1,
+        w2,
+        opt_e0_w: make_vec(w0 * 4 * 27, 101, 0.08),
+        opt_e0_b: make_vec(w0, 102, 0.04),
+        opt_e1_w: make_vec(w1 * w0 * 27, 103, 0.06),
+        opt_e1_b: make_vec(w1, 104, 0.04),
+        opt_e2_w: make_vec(w2 * w1 * 27, 105, 0.05),
+        opt_e2_b: make_vec(w2, 106, 0.04),
+        opt_gdir_w: make_vec(w0, 107, 0.08),
+        opt_gdir_b: 0.0,
+        e0_w: make_vec(w0 * (NUM_SH_BASIS + 5) * 27, 108, 0.05),
+        e1_w: make_vec(w1 * w0 * 27, 109, 0.05),
+        e2_w: make_vec(w2 * w1 * 27, 110, 0.04),
+        fno_w: make_vec(4 * modes * modes * modes * w2 * w2 * 2, 111, 0.03),
+        w_e2_w: make_vec(w2 * w2, 112, 0.05),
+        d1_w: make_vec(w1 * (w2 + w1) * 27, 113, 0.04),
+        d0_w: make_vec(w0 * (w1 + w0) * 27, 114, 0.04),
+        harm_out_w: make_vec(NUM_SH_BASIS * w0, 115, 0.06),
+        sc0_w: make_vec(16 * (w2 + w0), 116, 0.05),
+        sc0_b: make_vec(16, 117, 0.04),
+        sc2_w: make_vec(16, 118, 0.05),
+        sc2_b: 0.0,
+    }
+}
+
+#[test]
+fn test_fft3d_rfft_irfft_roundtrip() {
+    for (dz, h, w) in [(8, 8, 8), (12, 16, 20)] {
+        let plan = Fft3dPlan::new(dz, h, w);
+        let mut scratch = Fft3dScratch::new(dz, h, w);
+        let vox = dz * h * w;
+        let inp: Vec<f32> = (0..vox)
+            .map(|i| ((i as f32) * 0.29).sin() + 0.4 * ((i as f32) * 0.13).cos())
+            .collect();
+        let mut half = vec![Complex32::ZERO; dz * h * plan.w_half];
+        let mut rec = vec![0.0f32; vox];
+        plan.rfft3_ortho(&inp, &mut half, &mut scratch);
+        plan.irfft3_ortho(&half, &mut rec, &mut scratch);
+        let max_err = inp.iter().zip(rec.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "3D FFT roundtrip failed for {dz}x{h}x{w}: max_err={max_err}");
+        let expected_dc = inp.iter().sum::<f32>() / (vox as f32).sqrt();
+        assert!((half[0].re - expected_dc).abs() < 1e-4);
+        assert!(half[0].im.abs() < 1e-4);
+    }
+}
+
+#[test]
+fn test_cpu_transport_3d_beer_lambert_furnace_and_opaque_cavity() {
+    // 1. 3D Beer-Lambert attenuation from emitting wall plane z=0..2
+    let (dz, h, w, d) = (16, 16, 16, 18);
+    let eng = CpuTransport3D::new(dz, h, w, d, 1.0);
+    let mut sc = SceneFields3D::blank_room(dz, h, w, 1);
+    sc.solid.fill(0.0);
+    for y in 0..h {
+        for x in 0..w {
+            sc.solid[0 * h * w + y * w + x] = 1.0;
+            sc.wall_emission[0 * h * w + y * w + x] = 1.0;
+        }
+    }
+    sc.albedo.fill(0.0);
+    sc.sigma_a.fill(0.25);
+
+    let vox = sc.vox();
+    let rad = vec![0.0f32; d * vox];
+    let mut out = vec![0.0f32; d * vox];
+    eng.step_source_iteration(&rad, &sc, &mut out);
+
+    // Direction di = 0 points strongly in +z (dz_dir > 0.9)
+    let [dx0, dy0, dz0] = eng.dirs[0];
+    assert!(dz0 > 0.85);
+    let (z0, y0, x0) = (10usize, 8usize, 8usize);
+    let mut m_free = 0usize;
+    let mut hit = false;
+    for m in 1..=eng.max_steps {
+        let dist = m as f32;
+        let sx = (x0 as f32 + 0.5 - dist * dx0).floor() as isize;
+        let sy = (y0 as f32 + 0.5 - dist * dy0).floor() as isize;
+        let sz = (z0 as f32 + 0.5 - dist * dz0).floor() as isize;
+        if sz == 0 {
+            hit = true;
+            break;
+        }
+        assert!(sx >= 0 && sx < w as isize && sy >= 0 && sy < h as isize && sz > 0);
+        m_free += 1;
+    }
+    assert!(hit);
+    let obs = out[(0 * vox) + z0 * h * w + y0 * w + x0];
+    let exp = (-0.25f32 * (m_free as f32)).exp();
+    assert!((obs - exp).abs() < 1e-4, "3D Beer-Lambert obs={obs}, exp={exp}");
+
+    // 2. 3D White Furnace I* = q_v / sigma_a = 2.0
+    let eng2 = CpuTransport3D::new(12, 12, 12, 18, 1.0);
+    let mut sc2 = SceneFields3D::blank_room(12, 12, 12, 1);
+    sc2.albedo.fill(1.0);
+    sc2.sigma_a.fill(0.5);
+    sc2.sigma_s.fill(0.4);
+    sc2.vol_emission.fill(1.0);
+
+    let r_si = solve_source_iter_3d_cpu(&eng2, &sc2, 120, Some(1e-6));
+    let r_bicg = solve_bicgstab_3d_cpu(&eng2, &sc2, 40, Some(1e-5));
+    let r_gmres = solve_gmres_3d_cpu(&eng2, &sc2, 40, Some(1e-5), 20);
+    for (name, r) in [("3D-SI", r_si), ("3D-BiCG", r_bicg), ("3D-GMRES", r_gmres)] {
+        assert!(r.rel_residual < 1e-4, "{name} rel={}", r.rel_residual);
+        let mid = r.radiance[6 * 12 * 12 + 6 * 12 + 6];
+        assert!((mid - 2.0).abs() < 1e-3, "{name} eq={mid}");
+    }
+
+    // 3. Closed opaque cavity zero leakage check
+    let mut sc_box = SceneFields3D::blank_room(12, 12, 12, 1);
+    sc_box.solid.fill(0.0);
+    sc_box.albedo.fill(0.0);
+    // Solid shell at z,y,x in 3..9
+    for z in 3..=8 {
+        for y in 3..=8 {
+            for x in 3..=8 {
+                if z == 3 || z == 8 || y == 3 || y == 8 || x == 3 || x == 8 {
+                    sc_box.solid[z * 144 + y * 12 + x] = 1.0;
+                }
+            }
+        }
+    }
+    // Bright lamp strictly inside cavity at (5..7)^3
+    for z in 5..7 {
+        for y in 5..7 {
+            for x in 5..7 {
+                sc_box.vol_emission[z * 144 + y * 12 + x] = 10.0;
+            }
+        }
+    }
+    let cavity_sol = solve_gmres_3d_cpu(&eng2, &sc_box, 16, Some(1e-5), 16);
+    for z in 0..12 {
+        for y in 0..12 {
+            for x in 0..12 {
+                if z < 3 || z > 8 || y < 3 || y > 8 || x < 3 || x > 8 {
+                    for di in 0..18 {
+                        let v = cavity_sol.radiance[di * 1728 + z * 144 + y * 12 + x];
+                        assert!(v.abs() < 1e-7, "Leak outside closed 3D cavity at ({z},{y},{x}): {v}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_ufno3d_cpu_symmetries_and_fgmres_monotonic() {
+    let wts = deterministic_3d_weights(8, 3);
+    let eng = CpuTransport3D::new(16, 16, 16, 18, 1.0);
+    let mut sc = SceneFields3D::preset_cornell_3d(16, 16, 16);
+    sc.phase_g = 0.55;
+    let cache = CpuUfno3dCache::prepare(&eng, &sc, &wts);
+    let mut ws = CpuUfno3dWorkspace::new(16, 16, 16, 18, &wts);
+
+    let n = 18 * 3 * 16 * 16 * 16;
+    let v_zero = vec![0.0f32; n];
+    let mut out_zero = vec![0.0f32; n];
+    ufno3d_forward_cpu(&wts, &v_zero, &cache, &mut ws, &mut out_zero);
+    assert!(vec_norm(&out_zero) < 1e-7);
+
+    let v: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.17).sin()).collect();
+    let mut out_base = vec![0.0f32; n];
+    ufno3d_forward_cpu(&wts, &v, &cache, &mut ws, &mut out_base);
+    let base_max = out_base.iter().map(|x| x.abs()).fold(0.0f32, f32::max) + 1e-8;
+
+    for alpha in [3.7f32, -2.4f32] {
+        let v_scaled: Vec<f32> = v.iter().map(|&x| x * alpha).collect();
+        let mut out_scaled = vec![0.0f32; n];
+        ufno3d_forward_cpu(&wts, &v_scaled, &cache, &mut ws, &mut out_scaled);
+        let max_err = out_scaled
+            .iter()
+            .zip(out_base.iter())
+            .map(|(&s, &b)| (s - alpha * b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err / (alpha.abs() * base_max) < 1e-4, "3D scale eq fail alpha={alpha}");
+    }
+
+    let fg = solve_fgmres_3d_cpu(&eng, &sc, Some(&wts), 30, Some(1e-4), 20);
+    assert!(fg.rel_residual < 1e-4, "3D FGMRES rel={}", fg.rel_residual);
+    for pair in fg.history_rel_res.windows(2) {
+        assert!(pair[1] <= pair[0] + 1e-5, "Non-monotonic 3D FGMRES: {:?}", fg.history_rel_res);
     }
 }
