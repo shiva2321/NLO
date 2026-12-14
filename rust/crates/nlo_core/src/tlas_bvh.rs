@@ -1077,6 +1077,8 @@ pub enum AaaSceneFamily {
     SkinnedArena = 2,
     CyberHallPBR = 3,
     ObjMuseum = 4,
+    CrytekSponza = 5,
+    BunnyTeapotGallery = 6,
 }
 
 impl AaaSceneFamily {
@@ -1089,6 +1091,10 @@ impl AaaSceneFamily {
             "skinnedarena" | "skinned_arena" | "skinned" | "arena" => Some(Self::SkinnedArena),
             "cyberhallpbr" | "cyber_hall_pbr" | "cyberhall" | "cyber" => Some(Self::CyberHallPBR),
             "objmuseum" | "obj_museum" | "museum" | "obj" => Some(Self::ObjMuseum),
+            "cryteksponza" | "crytek_sponza" | "sponza" => Some(Self::CrytekSponza),
+            "bunnyteapotgallery" | "bunny_teapot_gallery" | "bunnyteapot" | "bunny" | "teapot" => {
+                Some(Self::BunnyTeapotGallery)
+            }
             _ => None,
         }
     }
@@ -1100,6 +1106,8 @@ impl AaaSceneFamily {
             Self::SkinnedArena => "SkinnedArena",
             Self::CyberHallPBR => "CyberHallPBR",
             Self::ObjMuseum => "ObjMuseum",
+            Self::CrytekSponza => "CrytekSponza",
+            Self::BunnyTeapotGallery => "BunnyTeapotGallery",
         }
     }
 }
@@ -1214,17 +1222,32 @@ impl TlasScene {
             self.set_instance_transform(hid, affine_trs([px, 0.0, pz], yaw, 0.0, 0.0, [1.0; 3]));
         }
 
-        // 3. Rotating decorative / kinetic props
+        // 3. Rotating decorative / kinetic props (preserving per-axis scale!)
         for (k, &pid) in self.dynamic_prop_instances.clone().iter().enumerate() {
             let phase = k as f32 * 1.3;
-            let base_t = [
-                self.instances[pid].obj_to_world[3],
-                self.instances[pid].obj_to_world[7],
-                self.instances[pid].obj_to_world[11],
-            ];
-            let rot_y = time_s * (0.9 + 0.3 * k as f32) + phase;
-            let rot_x = 0.25 * (time_s * 1.5 + phase).sin();
-            self.set_instance_transform(pid, affine_trs(base_t, rot_y, rot_x, 0.0, [1.0; 3]));
+            let m = self.instances[pid].obj_to_world;
+            let base_t = [m[3], m[7], m[11]];
+            let sx = v3_len([m[0], m[4], m[8]]).max(1e-4);
+            let sy = v3_len([m[1], m[5], m[9]]).max(1e-4);
+            let sz = v3_len([m[2], m[6], m[10]]).max(1e-4);
+            let rot_y = time_s * (0.85 + 0.25 * k as f32) + phase;
+            let rot_x = if self.family == AaaSceneFamily::BunnyTeapotGallery {
+                0.0
+            } else {
+                0.25 * (time_s * 1.5 + phase).sin()
+            };
+            self.set_instance_transform(pid, affine_trs(base_t, rot_y, rot_x, 0.0, [sx, sy, sz]));
+        }
+
+        // 3b. Dynamic sweeping golden sun in CrytekSponza
+        if self.family == AaaSceneFamily::CrytekSponza {
+            let sun_az = 0.28 + 0.55 * (time_s * 0.45).sin();
+            let sun_el = 0.86 + 0.16 * (time_s * 0.35).cos();
+            self.env.sun_dir = v3_norm([
+                sun_az.sin() * sun_el.cos(),
+                sun_el.sin(),
+                sun_az.cos() * sun_el.cos(),
+            ]);
         }
 
         // 4. Sweeping / orbiting dynamic luminaires
@@ -1233,11 +1256,13 @@ impl TlasScene {
             let r = match self.family {
                 AaaSceneFamily::SkinnedArena => 2.8,
                 AaaSceneFamily::ObjMuseum => 2.1,
+                AaaSceneFamily::BunnyTeapotGallery => 1.35,
                 _ => 1.6,
             };
             let y_h = match self.family {
                 AaaSceneFamily::SkinnedArena => 4.2,
                 AaaSceneFamily::ObjMuseum => 3.55,
+                AaaSceneFamily::BunnyTeapotGallery => 3.48,
                 _ => 3.4,
             };
             let lx = r * (time_s * 1.15 + phase).cos();
@@ -1938,11 +1963,34 @@ fn build_skinned_hero_blas(mat_armor: u32, mat_gold: u32, mat_visor: u32) -> Bla
 // ---- Wavefront .OBJ/.MTL Ingestion with `vt` UVs & `vn` Normals ----
 
 impl TlasScene {
+    /// Load any external Wavefront `.obj` file (auto-loading any referenced `mtllib` `.mtl` next to it).
+    pub fn from_obj_file(path: &std::path::Path) -> Result<Self, String> {
+        let obj_text = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed reading OBJ {}: {e}", path.display()))?;
+        let mut mtl_buf = String::new();
+        if let Some(parent) = path.parent() {
+            for line in obj_text.lines() {
+                let s = line.trim();
+                if let Some(rest) = s.strip_prefix("mtllib") {
+                    for tok in rest.split_whitespace() {
+                        let mpath = parent.join(tok);
+                        if let Ok(txt) = std::fs::read_to_string(&mpath) {
+                            mtl_buf.push_str(&txt);
+                            mtl_buf.push('\n');
+                        }
+                    }
+                }
+            }
+        }
+        let mtl_opt = if mtl_buf.is_empty() { None } else { Some(mtl_buf.as_str()) };
+        Ok(Self::from_obj_str(&obj_text, mtl_opt))
+    }
+
     pub fn from_obj_str(obj_text: &str, mtl_text: Option<&str>) -> Self {
         let atlas = PbrTextureAtlas::default_atlas();
         let mut materials = vec![AaaMaterial::textured(
             TEX_TRAVERTINE_MARBLE,
-            [0.95, 0.93, 0.90],
+            [0.64, 0.61, 0.57],
             1.0,
             1.0,
             0.85,
@@ -1952,7 +2000,8 @@ impl TlasScene {
 
         if let Some(mtxt) = mtl_text {
             let mut cur_name: Option<String> = None;
-            let mut cur_mat = AaaMaterial::diffuse([0.75, 0.73, 0.70]);
+            let mut cur_mat = AaaMaterial::diffuse([0.60, 0.58, 0.55]);
+            let mut has_explicit_pr = false;
             let commit = |nm_opt: &mut Option<String>,
                           m: AaaMaterial,
                           mats: &mut Vec<AaaMaterial>,
@@ -1973,12 +2022,13 @@ impl TlasScene {
                     Some("newmtl") => {
                         commit(&mut cur_name, cur_mat, &mut materials, &mut mat_map);
                         cur_name = parts.next().map(|x| x.to_string());
-                        cur_mat = AaaMaterial::diffuse([0.76, 0.74, 0.70]);
+                        cur_mat = AaaMaterial::diffuse([0.62, 0.60, 0.57]);
+                        has_explicit_pr = false;
                     }
                     Some("Kd") => {
-                        let r: f32 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0.7);
-                        let g: f32 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0.7);
-                        let b: f32 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0.7);
+                        let r: f32 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0.6);
+                        let g: f32 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0.6);
+                        let b: f32 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0.6);
                         cur_mat.albedo = [r, g, b];
                     }
                     Some("Ke") => {
@@ -1997,6 +2047,14 @@ impl TlasScene {
                     Some("Pr") => {
                         let pr: f32 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0.5);
                         cur_mat.roughness = pr.clamp(0.03, 0.98);
+                        has_explicit_pr = true;
+                    }
+                    Some("Ns") => {
+                        if !has_explicit_pr {
+                            let ns: f32 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(32.0);
+                            // Standard Blinn-Phong exponent -> GGX roughness mapping
+                            cur_mat.roughness = (2.0 / (ns.max(1.0) + 2.0)).sqrt().clamp(0.03, 0.98);
+                        }
                     }
                     Some("Pm") => {
                         let pm: f32 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
@@ -2004,16 +2062,25 @@ impl TlasScene {
                     }
                     Some("map_Kd") => {
                         if let Some(tok) = parts.next() {
-                            let tid = match tok.to_ascii_lowercase().as_str() {
-                                "marble" | "travertine" => TEX_TRAVERTINE_MARBLE,
-                                "brick" | "terracotta" => TEX_TERRACOTTA_BRICK,
-                                "slate" | "stone" => TEX_COURTYARD_SLATE,
-                                "brass" | "gold" => TEX_BRUSHED_BRASS,
-                                "carbon" | "hex" => TEX_CARBON_HEX,
-                                "oak" | "wood" => TEX_OAK_PLANKS,
-                                "limestone" => TEX_CARVED_LIMESTONE,
-                                "obsidian" | "wet" => TEX_WET_OBSIDIAN_TILE,
-                                _ => NO_TEX_ID,
+                            let tl = tok.to_ascii_lowercase();
+                            let tid = if tl.contains("marble") || tl.contains("travertine") {
+                                TEX_TRAVERTINE_MARBLE
+                            } else if tl.contains("brick") || tl.contains("terracotta") {
+                                TEX_TERRACOTTA_BRICK
+                            } else if tl.contains("slate") || tl.contains("stone") || tl.contains("tile") {
+                                TEX_COURTYARD_SLATE
+                            } else if tl.contains("brass") || tl.contains("gold") || tl.contains("bronze") {
+                                TEX_BRUSHED_BRASS
+                            } else if tl.contains("carbon") || tl.contains("hex") || tl.contains("metal") {
+                                TEX_CARBON_HEX
+                            } else if tl.contains("oak") || tl.contains("wood") || tl.contains("plinth") {
+                                TEX_OAK_PLANKS
+                            } else if tl.contains("limestone") || tl.contains("concrete") || tl.contains("wall") {
+                                TEX_CARVED_LIMESTONE
+                            } else if tl.contains("obsidian") || tl.contains("wet") || tl.contains("puddle") {
+                                TEX_WET_OBSIDIAN_TILE
+                            } else {
+                                NO_TEX_ID
                             };
                             cur_mat.tex_id = tid;
                             cur_mat.normal_strength = if tid != NO_TEX_ID { 0.95 } else { 0.0 };
@@ -2028,7 +2095,7 @@ impl TlasScene {
         let mut verts: Vec<[f32; 3]> = Vec::new();
         let mut uvs: Vec<[f32; 2]> = Vec::new();
         let mut norms: Vec<[f32; 3]> = Vec::new();
-        let mut tris: Vec<AaaTri> = Vec::new();
+        let mut raw_faces: Vec<([usize; 3], [Option<usize>; 3], [Option<usize>; 3], u32)> = Vec::new();
         let mut cur_mat_id = 0u32;
 
         let parse_idx = |tok: &str, len: usize| -> Option<usize> {
@@ -2089,24 +2156,45 @@ impl TlasScene {
                             let (i0, t0, n0i) = poly[0];
                             let (i1, t1, n1i) = poly[k];
                             let (i2, t2, n2i) = poly[k + 1];
-                            let p0 = verts[i0];
-                            let p1 = verts[i1];
-                            let p2 = verts[i2];
-                            let nf = v3_norm(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
-                            let n0 = n0i.map(|i| norms[i]).unwrap_or(nf);
-                            let n1 = n1i.map(|i| norms[i]).unwrap_or(nf);
-                            let n2 = n2i.map(|i| norms[i]).unwrap_or(nf);
-                            let uv0 = t0.map(|i| uvs[i]).unwrap_or_else(|| box_uv(p0, nf));
-                            let uv1 = t1.map(|i| uvs[i]).unwrap_or_else(|| box_uv(p1, nf));
-                            let uv2 = t2.map(|i| uvs[i]).unwrap_or_else(|| box_uv(p2, nf));
-                            tris.push(AaaTri::from_verts_uv(
-                                p0, p1, p2, n0, n1, n2, uv0, uv1, uv2, cur_mat_id,
-                            ));
+                            raw_faces.push(([i0, i1, i2], [t0, t1, t2], [n0i, n1i, n2i], cur_mat_id));
                         }
                     }
                 }
                 _ => {}
             }
+        }
+
+        // Accumulate smooth area-weighted vertex normals for faces lacking explicit `vn`
+        let mut smooth_vn = vec![[0.0f32; 3]; verts.len()];
+        for &(vi, _, _, _) in &raw_faces {
+            let fn_raw = v3_cross(v3_sub(verts[vi[1]], verts[vi[0]]), v3_sub(verts[vi[2]], verts[vi[0]]));
+            for &vidx in &vi {
+                smooth_vn[vidx] = v3_add(smooth_vn[vidx], fn_raw);
+            }
+        }
+        for n in &mut smooth_vn {
+            let l2 = v3_dot(*n, *n);
+            *n = if l2 > 1e-18 { v3_norm(*n) } else { [0.0, 1.0, 0.0] };
+        }
+        let mut tris = Vec::with_capacity(raw_faces.len());
+        for (vi, ti, ni, mid) in raw_faces {
+            let p0 = verts[vi[0]];
+            let p1 = verts[vi[1]];
+            let p2 = verts[vi[2]];
+            let fn_raw = v3_cross(v3_sub(p1, p0), v3_sub(p2, p0));
+            if v3_dot(fn_raw, fn_raw) < 1e-18 {
+                continue;
+            }
+            let nf = v3_norm(fn_raw);
+            let n0 = ni[0].map(|i| norms[i]).unwrap_or_else(|| smooth_vn[vi[0]]);
+            let n1 = ni[1].map(|i| norms[i]).unwrap_or_else(|| smooth_vn[vi[1]]);
+            let n2 = ni[2].map(|i| norms[i]).unwrap_or_else(|| smooth_vn[vi[2]]);
+            let uv0 = ti[0].map(|i| uvs[i]).unwrap_or_else(|| box_uv(p0, nf));
+            let uv1 = ti[1].map(|i| uvs[i]).unwrap_or_else(|| box_uv(p1, nf));
+            let uv2 = ti[2].map(|i| uvs[i]).unwrap_or_else(|| box_uv(p2, nf));
+            tris.push(AaaTri::from_verts_uv(
+                p0, p1, p2, n0, n1, n2, uv0, uv1, uv2, mid,
+            ));
         }
 
         let blas = BlasMesh::build("obj_mesh", tris);
@@ -2118,6 +2206,11 @@ impl TlasScene {
             4.0
         };
         let inst = TlasInstance::new(0, affine_identity(), NO_MAT_OVERRIDE, 0);
+        let mut env = env_daylight();
+        env.sun_cos_half = 0.9985;
+        env.sun_rad = [260.0, 210.0, 145.0];
+        env.fog_sigma_t = 0.0045;
+        env.fog_sigma_s = [0.0036, 0.0033, 0.0030];
 
         Self {
             family: AaaSceneFamily::ObjMuseum,
@@ -2125,7 +2218,7 @@ impl TlasScene {
             instances: vec![inst],
             materials,
             atlas,
-            env: env_daylight(),
+            env,
             default_cam_pos: [center[0], center[1] + extent * 0.12, center[2] + extent * 0.85],
             default_cam_look: center,
             default_fov_deg: 54.0,
@@ -2136,7 +2229,7 @@ impl TlasScene {
         }
     }
 
-    // ---- 5 AAA Scene Generators ----
+    // ---- 7 AAA & Official Graphics Benchmark Scene Generators ----
 
     pub fn generate(family: AaaSceneFamily, seed: u64) -> Self {
         match family {
@@ -2145,6 +2238,12 @@ impl TlasScene {
             AaaSceneFamily::SkinnedArena => Self::build_skinned_arena(seed),
             AaaSceneFamily::CyberHallPBR => Self::build_cyber_hall_pbr(seed),
             AaaSceneFamily::ObjMuseum => Self::build_obj_museum(seed),
+            AaaSceneFamily::CrytekSponza => crate::benchmarks_obj::build_crytek_sponza(seed)
+                .expect("Crytek Sponza assets missing; run scripts/download_benchmarks.py"),
+            AaaSceneFamily::BunnyTeapotGallery => {
+                crate::benchmarks_obj::build_bunny_teapot_gallery(seed)
+                    .expect("Stanford Bunny / Utah Teapot assets missing; run scripts/download_benchmarks.py")
+            }
         }
     }
 
@@ -2152,23 +2251,27 @@ impl TlasScene {
     fn build_textured_villa(seed: u64) -> Self {
         let mut rng = SimpleRng::new(seed ^ 0x51A1_0001);
         let atlas = PbrTextureAtlas::default_atlas();
-        let sun_az = -0.55 + rng.range(-0.35, 0.35);
-        let sun_el = 0.52 + rng.range(-0.12, 0.18);
+        let sun_az = -0.58 + rng.range(-0.30, 0.30);
+        let sun_el = 0.72 + rng.range(-0.10, 0.14);
         let mut env = env_daylight();
         env.sun_dir = v3_norm([sun_az.sin() * sun_el.cos(), sun_el.sin(), sun_az.cos() * sun_el.cos()]);
-        env.sun_rad = [19.0, 16.5, 12.8];
-        env.fog_sigma_t = 0.008;
+        env.sun_rad = [240.0, 190.0, 130.0];
+        env.sun_cos_half = 0.9985;
+        env.sky_horizon = [0.34, 0.44, 0.62];
+        env.sky_zenith = [0.09, 0.22, 0.56];
+        env.fog_sigma_t = 0.0045;
+        env.fog_sigma_s = [0.0036, 0.0033, 0.0030];
 
         let materials = vec![
-            AaaMaterial::textured(TEX_TRAVERTINE_MARBLE, [1.0, 0.98, 0.94], 1.2, 0.85, 0.85, 0.22), // 0 floor
-            AaaMaterial::textured(TEX_TERRACOTTA_BRICK, [1.0, 0.94, 0.90], 1.0, 1.0, 1.15, 0.05),   // 1 brick walls
-            AaaMaterial::textured(TEX_OAK_PLANKS, [1.0, 0.96, 0.92], 1.4, 0.9, 0.95, 0.14),         // 2 wood beams/table
-            AaaMaterial::metallic_textured(TEX_BRUSHED_BRASS, [1.0, 0.92, 0.72], 1.5, 0.95, 0.95, 0.65), // 3 brass
-            AaaMaterial::textured(TEX_WET_OBSIDIAN_TILE, [1.0, 1.0, 1.0], 1.0, 0.8, 0.55, 0.58),    // 4 wet reflective gallery strip
+            AaaMaterial::textured(TEX_TRAVERTINE_MARBLE, [0.64, 0.60, 0.55], 1.2, 0.85, 0.85, 0.22), // 0 floor
+            AaaMaterial::textured(TEX_TERRACOTTA_BRICK, [0.62, 0.54, 0.48], 1.0, 1.0, 1.15, 0.05),   // 1 brick walls
+            AaaMaterial::textured(TEX_OAK_PLANKS, [0.58, 0.52, 0.46], 1.4, 0.88, 0.95, 0.14),         // 2 wood beams/table
+            AaaMaterial::metallic_textured(TEX_BRUSHED_BRASS, [0.92, 0.78, 0.52], 1.5, 0.78, 0.95, 0.68), // 3 brass
+            AaaMaterial::textured(TEX_WET_OBSIDIAN_TILE, [0.85, 0.85, 0.88], 1.0, 0.70, 0.55, 0.62),    // 4 wet reflective gallery strip
             AaaMaterial::glossy_metal([0.92, 0.94, 0.98], 0.04, 0.94),                              // 5 mirror chrome sphere
-            AaaMaterial::emissive([26.0, 20.5, 13.5]),                                              // 6 warm chandelier
-            AaaMaterial::textured(TEX_CARVED_LIMESTONE, [0.95, 0.92, 0.86], 1.0, 1.0, 0.95, 0.06),  // 7 arches/pillars
-            AaaMaterial::emissive([10.0, 18.0, 28.0]),                                              // 8 cool alcove sconce
+            AaaMaterial::emissive([12.0, 8.2, 4.5]),                                                // 6 compact warm chandelier
+            AaaMaterial::textured(TEX_CARVED_LIMESTONE, [0.62, 0.58, 0.52], 1.0, 1.0, 0.95, 0.06),  // 7 arches/pillars
+            AaaMaterial::emissive([6.0, 11.0, 18.0]),                                               // 8 cool alcove sconce
         ];
 
         let mut static_tris = Vec::new();
@@ -2211,7 +2314,7 @@ impl TlasScene {
         let blas_knot = BlasMesh::build("villa_knot", knot_tris);
 
         let mut lamp_tris = Vec::new();
-        push_box_uv(&mut lamp_tris, [-0.55, -0.06, -0.55], [0.55, 0.06, 0.55], 6, 1.0);
+        push_box_uv(&mut lamp_tris, [-0.28, -0.05, -0.28], [0.28, 0.05, 0.28], 6, 1.0);
         let blas_lamp = BlasMesh::build("villa_lamp", lamp_tris);
 
         let blases = vec![blas_room, blas_col, blas_sphere, blas_knot, blas_lamp];
@@ -2262,21 +2365,25 @@ impl TlasScene {
         let mut rng = SimpleRng::new(seed ^ 0x1000_0001);
         let atlas = PbrTextureAtlas::default_atlas();
         let mut env = env_daylight();
-        let az = -0.35 + rng.range(-0.30, 0.30);
-        let el = 0.46 + rng.range(-0.10, 0.16);
+        let az = -0.45 + rng.range(-0.25, 0.25);
+        let el = 0.62 + rng.range(-0.08, 0.12);
         env.sun_dir = v3_norm([az.sin() * el.cos(), el.sin(), az.cos() * el.cos()]);
-        env.sun_rad = [17.5, 14.8, 11.4];
-        env.fog_sigma_t = 0.011;
+        env.sun_rad = [260.0, 200.0, 135.0];
+        env.sun_cos_half = 0.9985;
+        env.sky_horizon = [0.34, 0.44, 0.62];
+        env.sky_zenith = [0.09, 0.22, 0.54];
+        env.fog_sigma_t = 0.0052;
+        env.fog_sigma_s = [0.0040, 0.0038, 0.0034];
 
         let materials = vec![
-            AaaMaterial::textured(TEX_COURTYARD_SLATE, [0.95, 0.95, 0.98], 0.9, 0.9, 0.95, 0.14),    // 0 plaza floor
-            AaaMaterial::textured(TEX_TRAVERTINE_MARBLE, [1.0, 0.97, 0.92], 1.1, 0.85, 0.9, 0.20),   // 1 columns
-            AaaMaterial::textured(TEX_CARVED_LIMESTONE, [0.96, 0.92, 0.86], 1.0, 1.0, 1.0, 0.08),    // 2 statues
-            AaaMaterial::metallic_textured(TEX_BRUSHED_BRASS, [1.0, 0.90, 0.65], 1.2, 0.85, 0.95, 0.6), // 3 brass domes/trim
-            AaaMaterial::textured(TEX_WET_OBSIDIAN_TILE, [1.0, 1.0, 1.0], 1.0, 0.75, 0.5, 0.62),     // 4 central reflective canal
-            AaaMaterial::emissive([22.0, 15.5, 8.2]),                                                // 5 warm lanterns
-            AaaMaterial::emissive([8.0, 18.0, 26.0]),                                                // 6 cyan accent lanterns
-            AaaMaterial::textured(TEX_TERRACOTTA_BRICK, [0.98, 0.94, 0.90], 1.0, 1.0, 1.1, 0.05),    // 7 arch walls
+            AaaMaterial::textured(TEX_COURTYARD_SLATE, [0.54, 0.53, 0.52], 0.9, 0.82, 0.95, 0.18),    // 0 plaza floor
+            AaaMaterial::textured(TEX_TRAVERTINE_MARBLE, [0.60, 0.57, 0.52], 1.1, 0.85, 0.9, 0.20),   // 1 columns
+            AaaMaterial::textured(TEX_CARVED_LIMESTONE, [0.60, 0.56, 0.50], 1.0, 1.0, 1.0, 0.08),    // 2 statues
+            AaaMaterial::metallic_textured(TEX_BRUSHED_BRASS, [0.92, 0.78, 0.50], 1.2, 0.78, 0.95, 0.68), // 3 brass domes/trim
+            AaaMaterial::textured(TEX_WET_OBSIDIAN_TILE, [0.85, 0.85, 0.88], 1.0, 0.68, 0.5, 0.68),     // 4 central reflective canal
+            AaaMaterial::emissive([12.0, 8.2, 4.0]),                                                 // 5 warm lanterns
+            AaaMaterial::emissive([4.5, 10.0, 15.0]),                                                // 6 cyan accent lanterns
+            AaaMaterial::textured(TEX_TERRACOTTA_BRICK, [0.58, 0.53, 0.48], 1.0, 1.0, 1.1, 0.05),    // 7 arch walls
         ];
 
         // BLAS 0: Ground courtyard + reflective canal + colonnade cornice roof beams (~240 tris)
@@ -2410,14 +2517,14 @@ impl TlasScene {
         env.fog_sigma_t = 0.014;
 
         let materials = vec![
-            AaaMaterial::textured(TEX_COURTYARD_SLATE, [0.95, 0.96, 1.0], 0.85, 0.85, 1.0, 0.16),      // 0 arena floor
-            AaaMaterial::textured(TEX_WET_OBSIDIAN_TILE, [1.0, 1.0, 1.0], 1.1, 0.72, 0.55, 0.62),      // 1 inner glossy stage
-            AaaMaterial::textured(TEX_CARBON_HEX, [0.95, 0.98, 1.05], 1.5, 0.85, 1.0, 0.45),           // 2 hero armor
-            AaaMaterial::metallic_textured(TEX_BRUSHED_BRASS, [1.0, 0.90, 0.64], 1.5, 0.80, 0.95, 0.7),// 3 hero brass trim
-            AaaMaterial::emissive([6.0, 28.0, 36.0]),                                                  // 4 hero cyan visor
-            AaaMaterial::emissive([34.0, 18.0, 8.0]),                                                  // 5 warm sweeping spotlight
-            AaaMaterial::emissive([12.0, 22.0, 36.0]),                                                 // 6 cool sweeping spotlight
-            AaaMaterial::textured(TEX_TERRACOTTA_BRICK, [0.92, 0.88, 0.86], 0.9, 1.0, 1.1, 0.06),      // 7 stadium walls
+            AaaMaterial::textured(TEX_COURTYARD_SLATE, [0.56, 0.57, 0.60], 0.85, 0.85, 1.0, 0.18),      // 0 arena floor
+            AaaMaterial::textured(TEX_WET_OBSIDIAN_TILE, [0.85, 0.86, 0.90], 1.1, 0.66, 0.55, 0.68),    // 1 inner glossy stage
+            AaaMaterial::textured(TEX_CARBON_HEX, [0.76, 0.79, 0.84], 1.5, 0.82, 1.0, 0.48),           // 2 hero armor
+            AaaMaterial::metallic_textured(TEX_BRUSHED_BRASS, [0.94, 0.80, 0.52], 1.5, 0.75, 0.95, 0.72),// 3 hero brass trim
+            AaaMaterial::emissive([6.0, 24.0, 32.0]),                                                  // 4 hero cyan visor
+            AaaMaterial::emissive([58.0, 40.0, 22.0]),                                                 // 5 crisp off-axis warm key spotlight
+            AaaMaterial::emissive([5.5, 11.0, 20.0]),                                                  // 6 subtle cool rim spotlight
+            AaaMaterial::textured(TEX_TERRACOTTA_BRICK, [0.56, 0.52, 0.49], 0.9, 1.0, 1.1, 0.06),      // 7 stadium walls
         ];
 
         let mut arena_tris = Vec::new();
@@ -2440,7 +2547,7 @@ impl TlasScene {
         let blas_ring = BlasMesh::build("arena_kinetic", ring_tris);
 
         let mut spot_tris = Vec::new();
-        push_box_uv(&mut spot_tris, [-0.55, -0.08, -0.55], [0.55, 0.08, 0.55], 5, 1.0);
+        push_box_uv(&mut spot_tris, [-0.30, -0.05, -0.30], [0.30, 0.05, 0.30], 5, 1.0);
         let blas_spot = BlasMesh::build("arena_spot", spot_tris);
 
         let blases = vec![blas_arena, blas_hero, blas_pillar, blas_ring, blas_spot];
@@ -2448,9 +2555,9 @@ impl TlasScene {
             TlasInstance::new(0, affine_identity(), NO_MAT_OVERRIDE, 0),
             // Hero skinned character at index 1
             TlasInstance::new(1, affine_trs([0.0, 0.06, 0.0], 0.2, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, 1),
-            // Two sweeping spotlights at indices 2, 3
-            TlasInstance::new(4, affine_trs([2.4, 4.2, 0.6], 0.0, 0.0, 0.0, [1.0; 3]), 5, 2),
-            TlasInstance::new(4, affine_trs([-2.4, 4.2, -0.6], 0.0, 0.0, 0.0, [1.0; 3]), 6, 3),
+            // Asymmetric high-contrast key + cool rim spotlights at indices 2, 3
+            TlasInstance::new(4, affine_trs([3.3, 3.6, 1.3], 0.0, 0.0, 0.0, [1.0; 3]), 5, 2),
+            TlasInstance::new(4, affine_trs([-3.2, 3.8, -1.5], 0.0, 0.0, 0.0, [1.0; 3]), 6, 3),
             // Kinetic brass props at indices 4, 5
             TlasInstance::new(3, affine_trs([-2.6, 1.45, -2.5], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, 4),
             TlasInstance::new(3, affine_trs([2.6, 1.45, -2.5], 0.8, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, 5),
@@ -2602,32 +2709,32 @@ impl TlasScene {
         let mut rng = SimpleRng::new(seed ^ 0x0B1E_0004);
         let mtl = r#"
 newmtl floor_marble
-Kd 0.96 0.94 0.90
+Kd 0.58 0.56 0.53
 Ks 0.22 0.22 0.22
 Pr 0.82
 map_Kd marble
 
 newmtl wall_brick
-Kd 0.96 0.92 0.88
+Kd 0.58 0.52 0.48
 Ks 0.06 0.06 0.06
 Pr 0.95
 map_Kd brick
 
 newmtl plinth_oak
-Kd 0.96 0.93 0.90
+Kd 0.56 0.52 0.48
 Ks 0.14 0.14 0.14
 Pr 0.85
 map_Kd oak
 
 newmtl wet_inlay
-Kd 1.0 1.0 1.0
-Ks 0.62 0.62 0.62
-Pr 0.72
+Kd 0.85 0.85 0.88
+Ks 0.68 0.68 0.68
+Pr 0.66
 map_Kd obsidian
 
 newmtl gallery_lamp
 Kd 0.05 0.05 0.05
-Ke 28.0 23.0 16.0
+Ke 56.0 43.0 30.0
 Pr 1.0
 "#;
         // Build clean UV-mapped .obj room with pedestal and alcove
@@ -2690,7 +2797,7 @@ Pr 1.0
         let mat_chrome = scene.materials.len() as u32;
         scene.materials.push(AaaMaterial::glossy_metal([0.94, 0.96, 1.0], 0.035, 0.95));
         let mat_lamp = scene.materials.len() as u32;
-        scene.materials.push(AaaMaterial::emissive([30.0, 24.0, 16.0]));
+        scene.materials.push(AaaMaterial::emissive([56.0, 43.0, 30.0]));
 
         let mut knot_tris = Vec::new();
         push_torus_knot_mesh(&mut knot_tris, 0.44, 0.11, 56, 22, mat_brass);
@@ -2701,19 +2808,19 @@ Pr 1.0
         let blas_orb = BlasMesh::build("museum_orb", orb_tris);
 
         let mut lamp_tris = Vec::new();
-        push_box_uv(&mut lamp_tris, [-0.65, -0.05, -0.65], [0.65, 0.05, 0.65], mat_lamp, 1.0);
+        push_box_uv(&mut lamp_tris, [-0.32, -0.04, -0.28], [0.32, 0.04, 0.28], mat_lamp, 1.0);
         let blas_lamp = BlasMesh::build("museum_lamp", lamp_tris);
 
         scene.blases.push(blas_knot); // 1
         scene.blases.push(blas_orb);  // 2
         scene.blases.push(blas_lamp); // 3
 
-        let lx = rng.range(-1.4, 1.4);
-        let lz = rng.range(-1.6, 0.6);
+        let lx = -2.1 + rng.range(-0.35, 0.65);
+        let lz = 0.6 + rng.range(-0.5, 0.5);
         scene.instances.push(TlasInstance::new(1, affine_trs([0.0, 1.56, -0.90], 0.35, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, 1));
         scene.instances.push(TlasInstance::new(2, affine_trs([-2.6, 1.21, -2.0], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, 2));
         scene.instances.push(TlasInstance::new(2, affine_trs([2.6, 1.21, -2.0], 0.0, 0.0, 0.0, [1.0; 3]), mat_brass, 3));
-        scene.instances.push(TlasInstance::new(3, affine_trs([lx, 3.65, lz], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, 4));
+        scene.instances.push(TlasInstance::new(3, affine_trs([lx, 3.25, lz], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, 4));
 
         scene.default_cam_pos = [0.0, 1.78, 3.75];
         scene.default_cam_look = [0.0, 1.28, -1.2];
@@ -2868,5 +2975,41 @@ mod tests {
         let nlen = v3_len(nrm);
         assert!((nlen - 1.0).abs() < 1e-3, "Sampled tangent normal not unit: {nlen}");
         assert!(s.effective_instanced_tris() > 500);
+    }
+
+    #[test]
+    fn official_crytek_sponza_and_bunny_teapot_load_and_trace_accurately() {
+        // 1. Official Crytek Sponza (262,267+ triangles)
+        let sponza = TlasScene::generate(AaaSceneFamily::CrytekSponza, 101);
+        let sponza_tris = sponza.effective_instanced_tris();
+        assert!(
+            sponza_tris >= 260_000,
+            "Expected >= 260,000 Crytek Sponza triangles, got {sponza_tris}"
+        );
+        let packed_sp = sponza.pack_gpu();
+        let ro = sponza.default_cam_pos;
+        let fwd = v3_norm(v3_sub(sponza.default_cam_look, ro));
+        let hit_sp = intersect_packed_tlas_cpu(&packed_sp, ro, fwd);
+        assert!(hit_sp.is_some(), "Crytek Sponza center ray should hit geometry");
+
+        // 2. Official Stanford Bunny (69,451 tris x 2 instances) + Utah Teapot (6,320 tris)
+        let gallery = TlasScene::generate(AaaSceneFamily::BunnyTeapotGallery, 202);
+        let gal_tris = gallery.effective_instanced_tris();
+        assert!(
+            gal_tris >= 140_000,
+            "Expected >= 140,000 effective tris (2x Bunny + Teapot + room), got {gal_tris}"
+        );
+        let packed_gal = gallery.pack_gpu();
+        let mut hits = 0usize;
+        for ix in -2..=2 {
+            for iy in -1..=1 {
+                let target = [ix as f32 * 0.65, 0.75 + iy as f32 * 0.35, -0.75];
+                let rd = v3_norm(v3_sub(target, gallery.default_cam_pos));
+                let r_tlas = intersect_packed_tlas_cpu(&packed_gal, gallery.default_cam_pos, rd);
+                assert!(r_tlas.is_some(), "BunnyTeapotGallery ray should hit");
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, 15);
     }
 }

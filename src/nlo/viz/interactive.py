@@ -13,7 +13,7 @@ import torch
 from PIL import Image, ImageTk
 
 from nlo.inverse.lighting_opt import _compose_scene_with_lamps, optimize_lamp_powers
-from nlo.game_gi import AAA_FAMILIES, GAME_FAMILIES, AaaRenderConfig, aces_tonemap
+from nlo.game_gi import AAA_FAMILIES, EXP15_FAMILIES, GAME_FAMILIES, AaaRenderConfig, aces_tonemap
 from nlo.mc import McCameraConfig, McSceneArrays, hdr_to_srgb_uint8, preset_mc_scene
 from nlo.model.fast_v3 import FastLightOptimizerV3, solve_v3_iterative
 from nlo.model.ufno_fgmres import SpectralLightPreconditioner, solve_fgmres, solve_gmres
@@ -425,11 +425,17 @@ class InteractiveLightApp:
         ttk.Label(ctrl, text="AAA PBR + 1M-Tri TLAS + WMMA GI", font=("Segoe UI", 10, "bold")).pack(anchor="w")
         a_row = ttk.Frame(ctrl)
         a_row.pack(fill="x", pady=2)
-        self.aaa_family_var = tk.StringVar(value=AAA_FAMILIES[0])
-        a_cb = ttk.Combobox(a_row, textvariable=self.aaa_family_var, values=list(AAA_FAMILIES), state="readonly")
+        self.aaa_family_var = tk.StringVar(value=EXP15_FAMILIES[0])
+        a_cb = ttk.Combobox(a_row, textvariable=self.aaa_family_var, values=list(EXP15_FAMILIES), state="readonly")
         a_cb.pack(side=tk.LEFT, fill="x", expand=True, padx=(0, 4))
-        self.aaa_mode_var = tk.StringVar(value="SplitLobe")
-        am_cb = ttk.Combobox(a_row, textvariable=self.aaa_mode_var, values=["ZeroInd", "SplitLobe", "Hyb1B"], width=10, state="readonly")
+        self.aaa_mode_var = tk.StringVar(value="NbsrfAdaptive")
+        am_cb = ttk.Combobox(
+            a_row,
+            textvariable=self.aaa_mode_var,
+            values=["CvNbsrfPcss", "NbsrfAdaptive", "NbsrfFullSpec", "SplitLobe", "ReSTIR_GI", "ZeroInd", "Hyb1B"],
+            width=13,
+            state="readonly",
+        )
         am_cb.pack(side=tk.LEFT)
 
         self.hud_var = tk.StringVar(value="Initializing...")
@@ -939,7 +945,7 @@ class InteractiveLightApp:
             if abs(self.aaa_light_scale - lscale) > 1e-4:
                 self.aaa_gi.update_lighting(light_scale=lscale, sun_scale=lscale)
                 self.aaa_light_scale = lscale
-            if fam in ("SkinnedArena", "TexturedVilla", "ObjMuseum"):
+            if fam in ("SkinnedArena", "TexturedVilla", "ObjMuseum", "BunnyTeapotGallery", "CrytekSponza"):
                 self.aaa_sim_t += 0.04
                 self.aaa_gi.animate_scene(self.aaa_sim_t)
 
@@ -957,7 +963,16 @@ class InteractiveLightApp:
             ]
             self.frame_idx += 1
             mode_str = self.aaa_mode_var.get()
-            gi_mode = 0 if mode_str == "ZeroInd" else (1 if mode_str == "Hyb1B" else 2)
+            mode_map = {
+                "ZeroInd": 0,
+                "Hyb1B": 1,
+                "SplitLobe": 2,
+                "ReSTIR_GI": 3,
+                "NbsrfAdaptive": 4,
+                "NbsrfFullSpec": 5,
+                "CvNbsrfPcss": 6,
+            }
+            gi_mode = mode_map.get(mode_str, 6)
             nrc_on = self.mc_nrc_on_var.get()
             osteps = min(4, max(1, int(self.mc_steps_var.get()))) if nrc_on else 0
             acfg = AaaRenderConfig(

@@ -1,5 +1,6 @@
 //! Pure-Rust system and physics core for Neural Light Optimizer (NLO).
 
+pub mod benchmarks_obj;
 pub mod bvh_mesh;
 pub mod complex;
 pub mod fft2d;

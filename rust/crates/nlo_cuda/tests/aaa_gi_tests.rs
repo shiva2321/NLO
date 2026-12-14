@@ -206,3 +206,137 @@ fn skinned_arena_animates_cleanly_on_gpu() {
         }
     }
 }
+
+#[test]
+fn nbsrf_dual_head_uncertainty_and_restir_gi_on_bunny_teapot() {
+    let eng = CudaEngine::new(0).expect("CUDA init");
+    let kernels = CudaAaaGiKernels::new(&eng).expect("AAA kernels init");
+    let scene = TlasScene::generate(AaaSceneFamily::BunnyTeapotGallery, 505);
+    let cam = cam_for(&scene);
+    let (w, h) = (640, 360);
+
+    let mut ws = CudaAaaGiWorkspace::new(&eng, &kernels, &scene, w, h, 42).expect("ws");
+    let (ref_hdr, ref_ms) = ws.render_pure_mc(&eng, &kernels, &cam, 64, 4, true, 9999).expect("ref");
+
+    let run_cfg = |ws: &mut CudaAaaGiWorkspace, cfg: AaaGiConfig| -> (f64, f64, u32, u32) {
+        ws.reset_cache(&eng, &kernels, 42).unwrap();
+        ws.reset_temporal();
+        let mut ms_sum = 0.0;
+        let mut last = None;
+        for f in 0..20 {
+            let r = ws.render_frame_ex(&eng, &kernels, &cam, cfg, 7000 + f, 0, f == 19).unwrap();
+            if f >= 12 {
+                ms_sum += r.total_ms;
+            }
+            if f == 19 {
+                last = Some(r);
+            }
+        }
+        let r = last.unwrap();
+        assert!(r.hdr.iter().all(|v| v.is_finite()), "Non-finite HDR in gi_mode={}", cfg.gi_mode);
+        (mse_tonemapped(&r.hdr, &ref_hdr), ms_sum / 8.0, r.glossy_rays_skipped, r.glossy_rays_traced)
+    };
+
+    let mut cfg_split = AaaGiConfig::default();
+    cfg_split.gi_mode = 2;
+    cfg_split.profile_stages = false;
+    let (mse_split, ms_split, _, _) = run_cfg(&mut ws, cfg_split);
+
+    let mut cfg_rgi = cfg_split;
+    cfg_rgi.gi_mode = 3; // ReSTIR GI baseline
+    let (mse_rgi, ms_rgi, _, _) = run_cfg(&mut ws, cfg_rgi);
+
+    let mut cfg_nb_full = cfg_split;
+    cfg_nb_full.gi_mode = 5; // N-BSRF Dual-Head FullSpec
+    let (mse_nbf, ms_nbf, _, _) = run_cfg(&mut ws, cfg_nb_full);
+
+    let mut cfg_nb_adp = cfg_split;
+    cfg_nb_adp.gi_mode = 4; // N-BSRF Adaptive Uncertainty Gate
+    cfg_nb_adp.tau_unc = 0.45;
+    cfg_nb_adp.unc_mode = 0;
+    let (mse_nba, ms_nba, sk_a, tr_a) = run_cfg(&mut ws, cfg_nb_adp);
+
+    // Inspect learned uncertainty map on glossy pixels
+    let unc_map = ws.read_uncertainty_map(&eng).expect("read unc");
+    let sigmas: Vec<f32> = unc_map.chunks_exact(4).map(|c| c[3]).filter(|&s| s > 1e-4).collect();
+    assert!(!sigmas.is_empty(), "Expected active glossy pixels with positive learned sigma_spec");
+    let s_min = sigmas.iter().cloned().fold(f32::INFINITY, f32::min);
+    let s_max = sigmas.iter().cloned().fold(0.0f32, f32::max);
+    let s_mean = sigmas.iter().sum::<f32>() / sigmas.len() as f32;
+
+    // Matched random ray-drop null control
+    let drop_frac = if sk_a + tr_a > 0 { sk_a as f32 / (sk_a + tr_a) as f32 } else { 0.0 };
+    let mut cfg_rand = cfg_nb_adp;
+    cfg_rand.unc_mode = 2;
+    cfg_rand.tau_unc = drop_frac;
+    let (mse_rnd, ms_rnd, sk_r, tr_r) = run_cfg(&mut ws, cfg_rand);
+
+    println!(
+        "[BunnyTeapot 360p vs 64spp ({:.0}ms)] SingleHead={:.5} ({:.2}ms) | ReSTIR_GI={:.5} ({:.2}ms) | NBSRF_Full={:.5} ({:.2}ms) | NBSRF_Adp={:.5} ({:.2}ms, skip={}/{}={:.1}%) | RandDrop={:.5} ({:.2}ms, skip={}/{}) | sigma=[{:.3}..{:.3}, mean={:.3}]",
+        ref_ms, mse_split, ms_split, mse_rgi, ms_rgi, mse_nbf, ms_nbf,
+        mse_nba, ms_nba, sk_a, sk_a + tr_a, drop_frac * 100.0,
+        mse_rnd, ms_rnd, sk_r, sk_r + tr_r, s_min, s_max, s_mean
+    );
+    assert!(s_max > s_min + 1e-3, "Learned sigma_spec should vary spatially across glossy surfaces");
+    assert!(mse_nbf < 0.03 && mse_nba < 0.03, "N-BSRF MSE unexpectedly high on BunnyTeapotGallery");
+}
+
+#[test]
+fn crytek_sponza_renders_with_volumetric_sun_godrays() {
+    let eng = CudaEngine::new(0).expect("CUDA init");
+    let kernels = CudaAaaGiKernels::new(&eng).expect("AAA kernels init");
+    let scene = TlasScene::generate(AaaSceneFamily::CrytekSponza, 606);
+    let cam = cam_for(&scene);
+    assert!(scene.effective_instanced_tris() >= 260_000);
+
+    let mut ws = CudaAaaGiWorkspace::new(&eng, &kernels, &scene, 640, 360, 42).expect("ws");
+    let (ref_hdr, ref_ms) = ws.render_pure_mc(&eng, &kernels, &cam, 32, 4, true, 8888).expect("ref");
+
+    let mut cfg = AaaGiConfig::default();
+    cfg.gi_mode = 4; // N-BSRF Adaptive
+    cfg.tau_unc = 0.40;
+    cfg.profile_stages = true;
+    let mut last = None;
+    for f in 0..16 {
+        last = Some(ws.render_frame_ex(&eng, &kernels, &cam, cfg, 8000 + f, 0, f == 15).unwrap());
+    }
+    let r = last.unwrap();
+    let mse = mse_tonemapped(&r.hdr, &ref_hdr);
+    let mean_hdr = r.hdr.iter().sum::<f32>() / r.hdr.len() as f32;
+    println!(
+        "[CrytekSponza 360p ({} tris) vs 32spp ({:.0}ms)] NBSRF_Adp: tm_mse={:.5}, total={:.2}ms (gbuf={:.2} restir={:.2} train={:.2} eval={:.2} svgf={:.2}), mean_hdr={:.4}, skip={}/{}",
+        ws.effective_instanced_tris, ref_ms, mse, r.total_ms,
+        r.gbuf_ms, r.restir_ms, r.nrc_train_ms, r.nrc_eval_ms, r.svgf_ms,
+        mean_hdr, r.glossy_rays_skipped, r.glossy_rays_skipped + r.glossy_rays_traced
+    );
+    assert!(r.hdr.iter().all(|v| v.is_finite()));
+    assert!(mean_hdr > 0.08 && mean_hdr < 8.0, "Unexpected Crytek Sponza radiance: {mean_hdr}");
+    assert!(mse < 0.04, "Crytek Sponza N-BSRF MSE too high: {mse:.5}");
+
+    // Also verify gi_mode = 6 (CV-NBSRF + Decoupled PCSS Shadows + Null_UniformCV) on Crytek Sponza
+    ws.reset_cache(&eng, &kernels, 42).unwrap();
+    ws.reset_temporal();
+    cfg.gi_mode = 6;
+    cfg.tau_unc = 0.0;
+    cfg.unc_mode = 0;
+    let mut last_cv = None;
+    for f in 0..16 {
+        last_cv = Some(ws.render_frame_ex(&eng, &kernels, &cam, cfg, 9000 + f, 0, f == 15).unwrap());
+    }
+    let r_cv = last_cv.unwrap();
+    let mse_cv = mse_tonemapped(&r_cv.hdr, &ref_hdr);
+    let drop_d = if r_cv.diffuse_rays_skipped + r_cv.diffuse_rays_traced > 0 {
+        r_cv.diffuse_rays_traced as f32 / (r_cv.diffuse_rays_skipped + r_cv.diffuse_rays_traced) as f32
+    } else {
+        0.35
+    };
+    println!(
+        "[CrytekSponza 360p] CV-NBSRF+PCSS: tm_mse={:.5}, total={:.2}ms (diff_traced={}/{}={:.1}%, spec_traced={}/{})",
+        mse_cv, r_cv.total_ms, r_cv.diffuse_rays_traced,
+        r_cv.diffuse_rays_skipped + r_cv.diffuse_rays_traced, drop_d * 100.0,
+        r_cv.glossy_rays_traced, r_cv.glossy_rays_skipped + r_cv.glossy_rays_traced
+    );
+    assert!(r_cv.hdr.iter().all(|v| v.is_finite()));
+    assert!(r_cv.diffuse_rays_traced > 1000 && r_cv.diffuse_rays_skipped > 1000);
+    assert!(mse_cv < 0.035, "Crytek Sponza CV-NBSRF MSE too high: {mse_cv:.5}");
+}

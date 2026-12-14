@@ -20,6 +20,7 @@ use std::time::Instant;
 
 const TLAS_TRACE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tlas_trace.cubin"));
 const HASH_NRC_WMMA_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_nrc_wmma.cubin"));
+const HASH_NBSRF_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_nbsrf.cubin"));
 const SVGF_DUAL_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/svgf_dual.cubin"));
 
 const QUERY_STRIDE: usize = 16;
@@ -43,9 +44,17 @@ pub const AAA_MLP_PARAMS: usize = OFF_B3 + OUT_DIM; // 3267
 pub const AAA_TOTAL_PARAMS: usize = AAA_HASH_GRID_PARAMS + AAA_MLP_PARAMS; // 330947
 const MLP_F16_WEIGHTS: usize = 3 * 1024; // 3072 halfs (u16)
 
+// Dual-Head N-BSRF-V layout (shared 5-level hash grid + Head 1 Diff+Unc [3300] + Head 2 Spec+Unc [3300])
+const NBSRF_DIFF_MLP_PARAMS: usize = 3300;
+const NBSRF_SPEC_BASE: usize = AAA_HASH_GRID_PARAMS + NBSRF_DIFF_MLP_PARAMS; // 330980
+const NBSRF_SPEC_MLP_PARAMS: usize = 3300;
+const OFF_S_B3: usize = 3296;
+pub const NBSRF_TOTAL_PARAMS: usize = NBSRF_SPEC_BASE + NBSRF_SPEC_MLP_PARAMS; // 334280
+const NBSRF_F16_WEIGHTS: usize = 6 * 1024; // 6144 halfs
+
 #[derive(Clone, Copy, Debug)]
 pub struct AaaGiConfig {
-    /// `0`: ZeroInd (0 indirect screen rays), `1`: Hyb1B (full-res 1-bounce), `2`: SplitLobe (0 diffuse rays + half-res checkerboard glossy rays).
+    /// `0`: ZeroInd, `1`: Hyb1B, `2`: SplitLobe, `3`: ReSTIR GI, `4`: NbsrfAdaptive, `5`: NbsrfFullSpec, `6`: CV-NBSRF + PCSS Shadows.
     pub gi_mode: usize,
     pub use_restir: bool,
     pub restir_mode: usize,
@@ -66,12 +75,16 @@ pub struct AaaGiConfig {
     pub jitter_aa: bool,
     pub profile_stages: bool,
     pub exposure: f32,
+    /// Uncertainty threshold for N-BSRF adaptive specular ray allocation (`gi_mode == 4`), or random drop probability when `unc_mode == 2`.
+    pub tau_unc: f32,
+    /// `0`: learned aleatoric uncertainty gate (`sigma_spec < tau_unc`); `2`: random ray-dropping null control at probability `tau_unc`.
+    pub unc_mode: usize,
 }
 
 impl Default for AaaGiConfig {
     fn default() -> Self {
         Self {
-            gi_mode: 2, // SplitLobe default!
+            gi_mode: 2, // SplitLobe default (4 = NbsrfAdaptive)
             use_restir: true,
             restir_mode: 1,
             use_alias_table: true,
@@ -88,6 +101,8 @@ impl Default for AaaGiConfig {
             jitter_aa: true,
             profile_stages: true,
             exposure: 1.0,
+            tau_unc: 0.35,
+            unc_mode: 0,
         }
     }
 }
@@ -103,11 +118,16 @@ pub struct AaaFrameResult {
     pub nrc_eval_ms: f64,
     pub svgf_ms: f64,
     pub total_ms: f64,
+    pub glossy_rays_skipped: u32,
+    pub glossy_rays_traced: u32,
+    pub diffuse_rays_skipped: u32,
+    pub diffuse_rays_traced: u32,
 }
 
 pub struct CudaAaaGiKernels {
     _mod_tlas: Arc<CudaModule>,
     _mod_wmma: Arc<CudaModule>,
+    _mod_nbsrf: Arc<CudaModule>,
     _mod_svgf: Arc<CudaModule>,
     fn_gbuffer: CudaFunction,
     fn_restir_init: CudaFunction,
@@ -115,6 +135,24 @@ pub struct CudaAaaGiKernels {
     fn_gi_query: CudaFunction,
     fn_collect_train: CudaFunction,
     fn_pure_mc: CudaFunction,
+    fn_restir_gi_init: CudaFunction,
+    fn_restir_gi_spatial: CudaFunction,
+    // Wavefront Vulkan HW RT bridge kernels
+    fn_hwrt_shade_gbuf: CudaFunction,
+    fn_hwrt_restir_init_emit: CudaFunction,
+    fn_hwrt_restir_init_finish: CudaFunction,
+    fn_hwrt_restir_spatial_emit: CudaFunction,
+    fn_hwrt_restir_spatial_finish: CudaFunction,
+    fn_hwrt_gi_emit_spec: CudaFunction,
+    fn_hwrt_gi_finish_spec: CudaFunction,
+    // EXP_016: Dedicated Sun Blocker Shadow + Control-Variate CV-NBSRF
+    fn_sun_shadow_sw: CudaFunction,
+    fn_sun_shadow_emit: CudaFunction,
+    fn_sun_shadow_finish: CudaFunction,
+    fn_trace_batch_sw: CudaFunction,
+    fn_cv_emit_rays: CudaFunction,
+    fn_cv_shade_hits: CudaFunction,
+    // Single-Head NRC (WMMA + FP32)
     fn_sync_f16: CudaFunction,
     fn_eval_wmma: CudaFunction,
     fn_eval_fp32: CudaFunction,
@@ -122,11 +160,24 @@ pub struct CudaAaaGiKernels {
     fn_backup_targets: CudaFunction,
     fn_train_fused_wmma: CudaFunction,
     fn_adamw_ema: CudaFunction,
+    // Dual-Head N-BSRF (WMMA train + FP32 register inference + Uncertainty Pre-Pass)
+    fn_nb_sync_f16: CudaFunction,
+    fn_nb_pre_spec_unc: CudaFunction,
+    fn_nb_pre_dual_unc: CudaFunction,
+    fn_nb_eval_diff: CudaFunction,
+    fn_nb_eval_bounce: CudaFunction,
+    fn_nb_eval_cv_bounce: CudaFunction,
+    fn_nb_eval_tail: CudaFunction,
+    fn_nb_train_head_wmma: CudaFunction,
+    fn_nb_adamw_ema: CudaFunction,
+    // Dual SVGF + PCSS Direct Shadow + Vol Smooth
     fn_spec_cb_recon: CudaFunction,
     fn_dual_temporal: CudaFunction,
     fn_dual_variance: CudaFunction,
     fn_diff_atrous: CudaFunction,
     fn_spec_atrous: CudaFunction,
+    fn_direct_shadow_atrous: CudaFunction,
+    fn_vol_smooth: CudaFunction,
     fn_dual_composite: CudaFunction,
 }
 
@@ -134,6 +185,7 @@ impl CudaAaaGiKernels {
     pub fn new(eng: &CudaEngine) -> Result<Self, DriverError> {
         let mod_tlas = eng.ctx.load_module(Ptx::from_binary(TLAS_TRACE_CUBIN.to_vec()))?;
         let mod_wmma = eng.ctx.load_module(Ptx::from_binary(HASH_NRC_WMMA_CUBIN.to_vec()))?;
+        let mod_nbsrf = eng.ctx.load_module(Ptx::from_binary(HASH_NBSRF_CUBIN.to_vec()))?;
         let mod_svgf = eng.ctx.load_module(Ptx::from_binary(SVGF_DUAL_CUBIN.to_vec()))?;
         Ok(Self {
             fn_gbuffer: mod_tlas.load_function("tlas_gbuffer_kernel")?,
@@ -142,6 +194,21 @@ impl CudaAaaGiKernels {
             fn_gi_query: mod_tlas.load_function("tlas_gi_query_kernel")?,
             fn_collect_train: mod_tlas.load_function("tlas_collect_train_paths_kernel")?,
             fn_pure_mc: mod_tlas.load_function("tlas_pure_mc_kernel")?,
+            fn_restir_gi_init: mod_tlas.load_function("tlas_restir_gi_initial_kernel")?,
+            fn_restir_gi_spatial: mod_tlas.load_function("tlas_restir_gi_spatial_kernel")?,
+            fn_hwrt_shade_gbuf: mod_tlas.load_function("tlas_shade_gbuffer_from_hwrt_kernel")?,
+            fn_hwrt_restir_init_emit: mod_tlas.load_function("tlas_restir_initial_emit_rays_kernel")?,
+            fn_hwrt_restir_init_finish: mod_tlas.load_function("tlas_restir_initial_finish_kernel")?,
+            fn_hwrt_restir_spatial_emit: mod_tlas.load_function("tlas_restir_spatial_emit_rays_kernel")?,
+            fn_hwrt_restir_spatial_finish: mod_tlas.load_function("tlas_restir_spatial_finish_kernel")?,
+            fn_hwrt_gi_emit_spec: mod_tlas.load_function("tlas_gi_emit_spec_rays_kernel")?,
+            fn_hwrt_gi_finish_spec: mod_tlas.load_function("tlas_gi_finish_spec_rays_kernel")?,
+            fn_sun_shadow_sw: mod_tlas.load_function("tlas_sun_shadow_sw_kernel")?,
+            fn_sun_shadow_emit: mod_tlas.load_function("tlas_sun_shadow_emit_rays_kernel")?,
+            fn_sun_shadow_finish: mod_tlas.load_function("tlas_sun_shadow_finish_kernel")?,
+            fn_trace_batch_sw: mod_tlas.load_function("tlas_trace_batch_sw_kernel")?,
+            fn_cv_emit_rays: mod_tlas.load_function("tlas_cv_emit_rays_kernel")?,
+            fn_cv_shade_hits: mod_tlas.load_function("tlas_cv_shade_hits_kernel")?,
             fn_sync_f16: mod_wmma.load_function("hash_nrc_sync_fp16_weights_kernel")?,
             fn_eval_wmma: mod_wmma.load_function("hash_nrc_eval_wmma_kernel")?,
             fn_eval_fp32: mod_wmma.load_function("hash_nrc_eval_fp32_kernel")?,
@@ -149,14 +216,26 @@ impl CudaAaaGiKernels {
             fn_backup_targets: mod_wmma.load_function("hash_nrc_backup_targets_kernel")?,
             fn_train_fused_wmma: mod_wmma.load_function("hash_nrc_train_fused_wmma_kernel")?,
             fn_adamw_ema: mod_wmma.load_function("hash_nrc_adamw_ema_step_kernel")?,
+            fn_nb_sync_f16: mod_nbsrf.load_function("hash_nbsrf_sync_fp16_kernel")?,
+            fn_nb_pre_spec_unc: mod_nbsrf.load_function("hash_nbsrf_pre_spec_unc_kernel")?,
+            fn_nb_pre_dual_unc: mod_nbsrf.load_function("hash_nbsrf_pre_dual_unc_kernel")?,
+            fn_nb_eval_diff: mod_nbsrf.load_function("hash_nbsrf_eval_diff_kernel")?,
+            fn_nb_eval_bounce: mod_nbsrf.load_function("hash_nbsrf_eval_bounce_kernel")?,
+            fn_nb_eval_cv_bounce: mod_nbsrf.load_function("hash_nbsrf_eval_cv_bounce_kernel")?,
+            fn_nb_eval_tail: mod_nbsrf.load_function("hash_nbsrf_eval_tail_kernel")?,
+            fn_nb_train_head_wmma: mod_nbsrf.load_function("hash_nbsrf_train_head_wmma_kernel")?,
+            fn_nb_adamw_ema: mod_nbsrf.load_function("hash_nbsrf_adamw_ema_step_kernel")?,
             fn_spec_cb_recon: mod_svgf.load_function("svgf_spec_cb_reconstruct_kernel")?,
             fn_dual_temporal: mod_svgf.load_function("svgf_dual_temporal_kernel")?,
             fn_dual_variance: mod_svgf.load_function("svgf_dual_variance_kernel")?,
             fn_diff_atrous: mod_svgf.load_function("svgf_diff_atrous_kernel")?,
             fn_spec_atrous: mod_svgf.load_function("svgf_spec_atrous_kernel")?,
+            fn_direct_shadow_atrous: mod_svgf.load_function("svgf_direct_shadow_atrous_kernel")?,
+            fn_vol_smooth: mod_svgf.load_function("svgf_vol_smooth_kernel")?,
             fn_dual_composite: mod_svgf.load_function("svgf_dual_composite_kernel")?,
             _mod_tlas: mod_tlas,
             _mod_wmma: mod_wmma,
+            _mod_nbsrf: mod_nbsrf,
             _mod_svgf: mod_svgf,
         })
     }
@@ -224,6 +303,51 @@ fn init_hash_nrc_params(seed: u64) -> Vec<f32> {
     p
 }
 
+fn init_nbsrf_params(seed: u64) -> Vec<f32> {
+    let mut p = vec![0.0f32; NBSRF_TOTAL_PARAMS];
+    let mut st = seed.wrapping_add(0xD6E8FEB86659FD93);
+    let mut next_u = || -> f32 {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((st >> 32) as u32 & 0x00FFFFFF) as f32 / 16777216.0 - 0.5
+    };
+    for i in 0..AAA_HASH_GRID_PARAMS {
+        p[i] = next_u() * 2e-3;
+    }
+    let scale_h = (2.0f32 / H_DIM as f32).sqrt();
+    // Head 1 (Diffuse + Aleatoric Diffuse Uncertainty, OUT=4)
+    for i in 0..(H_DIM * IN_DIM) {
+        p[AAA_HASH_GRID_PARAMS + OFF_W0 + i] = next_u() * 2.0 * scale_h * 0.7;
+    }
+    for i in 0..(H_DIM * H_DIM) {
+        p[AAA_HASH_GRID_PARAMS + OFF_W1 + i] = next_u() * 2.0 * scale_h * 0.7;
+        p[AAA_HASH_GRID_PARAMS + OFF_W2 + i] = next_u() * 2.0 * scale_h * 0.7;
+    }
+    for i in 0..(4 * H_DIM) {
+        p[AAA_HASH_GRID_PARAMS + OFF_W3 + i] = next_u() * 0.15;
+    }
+    for c in 0..3 {
+        p[AAA_HASH_GRID_PARAMS + OFF_S_B3 + c] = -2.5;
+    }
+    p[AAA_HASH_GRID_PARAMS + OFF_S_B3 + 3] = -0.3;
+    // Head 2 (Specular + Uncertainty, OUT=4)
+    for i in 0..(H_DIM * IN_DIM) {
+        p[NBSRF_SPEC_BASE + OFF_W0 + i] = next_u() * 2.0 * scale_h * 0.7;
+    }
+    for i in 0..(H_DIM * H_DIM) {
+        p[NBSRF_SPEC_BASE + OFF_W1 + i] = next_u() * 2.0 * scale_h * 0.7;
+        p[NBSRF_SPEC_BASE + OFF_W2 + i] = next_u() * 2.0 * scale_h * 0.7;
+    }
+    for i in 0..(4 * H_DIM) {
+        p[NBSRF_SPEC_BASE + OFF_W3 + i] = next_u() * 0.15;
+    }
+    for c in 0..3 {
+        p[NBSRF_SPEC_BASE + OFF_S_B3 + c] = -2.5;
+    }
+    // Initialize sigma_spec bias slightly positive (softplus(-0.3) ≈ 0.55) so cold-start traces rays until confident!
+    p[NBSRF_SPEC_BASE + OFF_S_B3 + 3] = -0.3;
+    p
+}
+
 #[inline]
 fn cam_basis(cam: &McCamera3D, w: usize, h: usize) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3], f32, f32) {
     let fx = cam.look_at[0] - cam.pos[0];
@@ -288,6 +412,14 @@ pub struct CudaAaaGiWorkspace {
     d_res_a_mid: CudaSlice<f32>,
     d_res_b_mid: CudaSlice<f32>,
 
+    // Spatiotemporal ReSTIR GI baseline reservoirs (gi_mode == 3)
+    d_gi_a: [CudaSlice<f32>; 2],
+    d_gi_b: [CudaSlice<f32>; 2],
+    d_gi_c: [CudaSlice<f32>; 2],
+    d_gi_a_mid: CudaSlice<f32>,
+    d_gi_b_mid: CudaSlice<f32>,
+    d_gi_c_mid: CudaSlice<f32>,
+
     // Split Diffuse + Specular Irradiance & Dual SVGF History
     d_diff_raw: CudaSlice<f32>,
     d_spec_raw: CudaSlice<f32>,
@@ -304,15 +436,16 @@ pub struct CudaAaaGiWorkspace {
     d_spong: CudaSlice<f32>,
     d_out_rgb: CudaSlice<f32>,
 
-    // Hash-NRC Query SoA (full-res diff + compact half-res spec)
+    // Hash-NRC / N-BSRF Query SoA (full-res diff + compact half-res spec)
     d_q_diff_geom: CudaSlice<f32>,
     d_q_diff_thru: CudaSlice<f32>,
     d_q_spec_geom: CudaSlice<f32>,
     d_q_spec_thru: CudaSlice<f32>,
     d_q_spec_pix_map: CudaSlice<i32>,
-    half_total: usize,
+    d_spec_ray_w_pdf: CudaSlice<f32>, // Wavefront HW RT glossy bounce weights
+    pub half_total: usize,
 
-    // Hash-NRC Online Training & FP16 WMMA Weight Buffers
+    // Single-Head Hash-NRC Online Training & FP16 WMMA Weight Buffers
     max_train_rays: usize,
     max_train_rows: usize,
     d_params: CudaSlice<f32>,
@@ -325,6 +458,37 @@ pub struct CudaAaaGiWorkspace {
     d_v: CudaSlice<f32>,
     d_grads: CudaSlice<f32>,
     d_loss_acc: CudaSlice<f32>,
+
+    // Dual-Head N-BSRF Online Training, FP16 WMMA Weight Buffers, & Specular Uncertainty Gate
+    pub nb_adam_step: usize,
+    d_nb_params: CudaSlice<f32>,
+    d_nb_params_ema: CudaSlice<f32>,
+    d_nb_f16_t: CudaSlice<u16>,
+    d_nb_f16_nt: CudaSlice<u16>,
+    d_nb_m: CudaSlice<f32>,
+    d_nb_v: CudaSlice<f32>,
+    d_nb_grads: CudaSlice<f32>,
+    d_nbsrf_diff_pred_unc: CudaSlice<f32>, // total * 4: (L_diff.r, g, b, sigma_diff)
+    d_nbsrf_spec_pred_unc: CudaSlice<f32>, // total * 4: (L_spec.r, g, b, sigma_spec)
+    d_adaptive_stats: CudaSlice<u32>,      // [0]=skipped_spec, [1]=traced_spec, [2]=skipped_diff, [3]=traced_diff
+
+    // EXP_016: Dedicated Sun Blocker + PCSS Direct Filter + CV-NBSRF Queues
+    d_sun_vis: CudaSlice<f32>,
+    d_direct_diff: CudaSlice<f32>,
+    d_direct_ping: CudaSlice<f32>,
+    d_direct_pong: CudaSlice<f32>,
+    d_vol_shaft: CudaSlice<f32>,
+    d_vol_smooth: CudaSlice<f32>,
+    max_cv_rays: usize,
+    d_cv_meta_w_p: CudaSlice<f32>,
+    d_cv_lhat_pdf: CudaSlice<f32>,
+    d_cv_pix_kind: CudaSlice<i32>,
+    d_cv_count: CudaSlice<i32>,
+    d_q_cv_geom: CudaSlice<f32>,
+    d_q_cv_thru: CudaSlice<f32>,
+    d_sw_ray_in: CudaSlice<f32>,
+    d_sw_hit_out: CudaSlice<f32>,
+
     d_step_geom: CudaSlice<f32>,
     d_step_dw: CudaSlice<f32>,
     d_tail_geom: CudaSlice<f32>,
@@ -376,9 +540,20 @@ impl CudaAaaGiWorkspace {
         let mut d_mlp_ema_f16_t = st.alloc_zeros::<u16>(MLP_F16_WEIGHTS)?;
         let mut d_mlp_ema_f16_nt = st.alloc_zeros::<u16>(MLP_F16_WEIGHTS)?;
 
+        let init_nb = init_nbsrf_params(seed);
+        let d_nb_params = st.clone_htod(&init_nb)?;
+        let d_nb_params_ema = st.clone_htod(&init_nb)?;
+        let mut d_nb_f16_t = st.alloc_zeros::<u16>(NBSRF_F16_WEIGHTS)?;
+        let mut d_nb_f16_nt = st.alloc_zeros::<u16>(NBSRF_F16_WEIGHTS)?;
+
         // Sync initial FP16 transposed weights for WMMA immediately
         let cfg_f16 = LaunchConfig {
             grid_dim: (div_ceil(MLP_F16_WEIGHTS, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let cfg_nb_f16 = LaunchConfig {
+            grid_dim: (div_ceil(NBSRF_F16_WEIGHTS, 256), 1, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -389,6 +564,9 @@ impl CudaAaaGiWorkspace {
             let mut b2 = st.launch_builder(&kernels.fn_sync_f16);
             b2.arg(&d_params_ema).arg(&mut d_mlp_ema_f16_t).arg(&mut d_mlp_ema_f16_nt);
             b2.launch(cfg_f16)?;
+            let mut b3 = st.launch_builder(&kernels.fn_nb_sync_f16);
+            b3.arg(&d_nb_params).arg(&mut d_nb_f16_t).arg(&mut d_nb_f16_nt);
+            b3.launch(cfg_nb_f16)?;
         }
 
         let max_train_rays = 4096usize;
@@ -430,6 +608,13 @@ impl CudaAaaGiWorkspace {
             d_res_a_mid: st.alloc_zeros::<f32>(total * 4)?,
             d_res_b_mid: st.alloc_zeros::<f32>(total * 4)?,
 
+            d_gi_a: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_gi_b: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_gi_c: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_gi_a_mid: st.alloc_zeros::<f32>(total * 4)?,
+            d_gi_b_mid: st.alloc_zeros::<f32>(total * 4)?,
+            d_gi_c_mid: st.alloc_zeros::<f32>(total * 4)?,
+
             d_diff_raw: st.alloc_zeros::<f32>(total * 4)?,
             d_spec_raw: st.alloc_zeros::<f32>(total * 4)?,
             d_spec_filled: st.alloc_zeros::<f32>(total * 4)?,
@@ -450,6 +635,7 @@ impl CudaAaaGiWorkspace {
             d_q_spec_geom: st.alloc_zeros::<f32>(half_total * QUERY_STRIDE)?,
             d_q_spec_thru: st.alloc_zeros::<f32>(half_total * 3)?,
             d_q_spec_pix_map: st.alloc_zeros::<i32>(half_total)?,
+            d_spec_ray_w_pdf: st.alloc_zeros::<f32>(half_total * 4)?,
             half_total,
 
             max_train_rays,
@@ -464,6 +650,35 @@ impl CudaAaaGiWorkspace {
             d_v: st.alloc_zeros::<f32>(AAA_TOTAL_PARAMS)?,
             d_grads: st.alloc_zeros::<f32>(AAA_TOTAL_PARAMS)?,
             d_loss_acc: st.alloc_zeros::<f32>(1)?,
+
+            nb_adam_step: 0,
+            d_nb_params,
+            d_nb_params_ema,
+            d_nb_f16_t,
+            d_nb_f16_nt,
+            d_nb_m: st.alloc_zeros::<f32>(NBSRF_TOTAL_PARAMS)?,
+            d_nb_v: st.alloc_zeros::<f32>(NBSRF_TOTAL_PARAMS)?,
+            d_nb_grads: st.alloc_zeros::<f32>(NBSRF_TOTAL_PARAMS)?,
+            d_nbsrf_diff_pred_unc: st.alloc_zeros::<f32>(total * 4)?,
+            d_nbsrf_spec_pred_unc: st.alloc_zeros::<f32>(total * 4)?,
+            d_adaptive_stats: st.alloc_zeros::<u32>(4)?,
+
+            d_sun_vis: st.alloc_zeros::<f32>(total * 4)?,
+            d_direct_diff: st.alloc_zeros::<f32>(total * 4)?,
+            d_direct_ping: st.alloc_zeros::<f32>(total * 4)?,
+            d_direct_pong: st.alloc_zeros::<f32>(total * 4)?,
+            d_vol_shaft: st.alloc_zeros::<f32>(total * 4)?,
+            d_vol_smooth: st.alloc_zeros::<f32>(total * 4)?,
+            max_cv_rays: total * 2,
+            d_cv_meta_w_p: st.alloc_zeros::<f32>(total * 2 * 4)?,
+            d_cv_lhat_pdf: st.alloc_zeros::<f32>(total * 2 * 4)?,
+            d_cv_pix_kind: st.alloc_zeros::<i32>(total * 2)?,
+            d_cv_count: st.alloc_zeros::<i32>(1)?,
+            d_q_cv_geom: st.alloc_zeros::<f32>(total * 2 * QUERY_STRIDE)?,
+            d_q_cv_thru: st.alloc_zeros::<f32>(total * 2 * 3)?,
+            d_sw_ray_in: st.alloc_zeros::<f32>(total * 2 * 8)?,
+            d_sw_hit_out: st.alloc_zeros::<f32>(total * 2 * 8)?,
+
             d_step_geom: st.alloc_zeros::<f32>(max_train_rays * MAX_TRAIN_DEPTH * QUERY_STRIDE)?,
             d_step_dw: st.alloc_zeros::<f32>(max_train_rays * MAX_TRAIN_DEPTH * 6)?,
             d_tail_geom: st.alloc_zeros::<f32>(max_train_rays * QUERY_STRIDE)?,
@@ -519,14 +734,27 @@ impl CudaAaaGiWorkspace {
 
     pub fn reset_cache(&mut self, eng: &CudaEngine, kernels: &CudaAaaGiKernels, seed: u64) -> Result<(), DriverError> {
         let init_p = init_hash_nrc_params(seed);
+        let init_nb = init_nbsrf_params(seed);
         let st = &eng.stream;
         st.memcpy_htod(&init_p, &mut self.d_params)?;
         st.memcpy_htod(&init_p, &mut self.d_params_ema)?;
         st.memset_zeros(&mut self.d_m)?;
         st.memset_zeros(&mut self.d_v)?;
         self.adam_step = 0;
+
+        st.memcpy_htod(&init_nb, &mut self.d_nb_params)?;
+        st.memcpy_htod(&init_nb, &mut self.d_nb_params_ema)?;
+        st.memset_zeros(&mut self.d_nb_m)?;
+        st.memset_zeros(&mut self.d_nb_v)?;
+        self.nb_adam_step = 0;
+
         let cfg_f16 = LaunchConfig {
             grid_dim: (div_ceil(MLP_F16_WEIGHTS, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let cfg_nb_f16 = LaunchConfig {
+            grid_dim: (div_ceil(NBSRF_F16_WEIGHTS, 256), 1, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -537,6 +765,227 @@ impl CudaAaaGiWorkspace {
             let mut b2 = st.launch_builder(&kernels.fn_sync_f16);
             b2.arg(&self.d_params_ema).arg(&mut self.d_mlp_ema_f16_t).arg(&mut self.d_mlp_ema_f16_nt);
             b2.launch(cfg_f16)?;
+            let mut b3 = st.launch_builder(&kernels.fn_nb_sync_f16);
+            b3.arg(&self.d_nb_params).arg(&mut self.d_nb_f16_t).arg(&mut self.d_nb_f16_nt);
+            b3.launch(cfg_nb_f16)?;
+        }
+        Ok(())
+    }
+
+    /// Read back the latest per-pixel N-BSRF Head 2 prediction & aleatoric uncertainty `(L_spec.r, g, b, sigma_spec)` (`W * H * 4` floats).
+    pub fn read_uncertainty_map(&self, eng: &CudaEngine) -> Result<Vec<f32>, DriverError> {
+        eng.stream.clone_dtoh(&self.d_nbsrf_spec_pred_unc)
+    }
+
+    /// Internal shared online training stage (supports BOTH Single-Head NRC and Dual-Head N-BSRF!).
+    pub fn run_online_training(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        seed: u64,
+    ) -> Result<(), DriverError> {
+        if !cfg.use_nrc || cfg.train_steps == 0 || cfg.gi_mode == 3 {
+            return Ok(());
+        }
+        let st = &eng.stream;
+        let (f_v, r_v, u_v, _, _, _, _, _) = cam_basis(cam, self.width, self.height);
+        let nem_i = self.num_emissives as i32;
+        let use_alias_i = if cfg.use_alias_table { 1i32 } else { 0i32 };
+        let blind_i = if cfg.blind_zero { 1i32 } else { 0i32 };
+        let max_lvls_i = cfg.max_hash_levels.clamp(1, HASH_LEVELS) as i32;
+        let ntex_i = self.num_textures as i32;
+        let use_nbsrf = cfg.gi_mode == 4 || cfg.gi_mode == 5 || cfg.gi_mode == 6;
+
+        let m_rays = cfg.train_rays.min(self.max_train_rays);
+        let m_rays_i = m_rays as i32;
+        let max_rows_i = self.max_train_rows as i32;
+        let cfg_rays = LaunchConfig {
+            grid_dim: (div_ceil(m_rays, 128), 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let cfg_train_wmma = LaunchConfig {
+            grid_dim: (div_ceil(m_rays * MAX_TRAIN_DEPTH, 64), 1, 1),
+            block_dim: (64, 1, 1),
+            shared_mem_bytes: 0,
+        };
+
+        for step in 0..cfg.train_steps {
+            let s_tr = seed
+                ^ ((self.frame_idx as u64).wrapping_mul(0xD1B54A32D192ED03))
+                ^ ((step as u64).wrapping_mul(0x94D049BB133111EB));
+            let cur_step = if use_nbsrf { self.nb_adam_step } else { self.adam_step };
+            let use_tail_i = if cur_step >= 4 { 1i32 } else { 0i32 };
+
+            st.memset_zeros(&mut self.d_tr_count)?;
+            st.memset_zeros(&mut self.d_loss_acc)?;
+
+            unsafe {
+                // Collect 3-bounce PBR training paths (with spec_frac in slot 13!)
+                let mut bc = st.launch_builder(&kernels.fn_collect_train);
+                bc.arg(&self.d_tlas_nodes)
+                    .arg(&self.d_tlas_instances)
+                    .arg(&self.d_blas_nodes)
+                    .arg(&self.d_blas_tri_isect)
+                    .arg(&self.d_blas_tri_shade)
+                    .arg(&self.d_mats)
+                    .arg(&self.d_atlas_ar)
+                    .arg(&self.d_atlas_nm)
+                    .arg(&ntex_i)
+                    .arg(&self.d_emissives)
+                    .arg(&self.d_emissive_alias)
+                    .arg(&nem_i).arg(&use_alias_i)
+                    .arg(&self.d_env)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&f_v[0]).arg(&f_v[1]).arg(&f_v[2])
+                    .arg(&r_v[0]).arg(&r_v[1]).arg(&r_v[2])
+                    .arg(&u_v[0]).arg(&u_v[1]).arg(&u_v[2])
+                    .arg(&mut self.d_step_geom)
+                    .arg(&mut self.d_step_dw)
+                    .arg(&mut self.d_tail_geom)
+                    .arg(&m_rays_i).arg(&s_tr);
+                bc.launch(cfg_rays)?;
+
+                if use_nbsrf {
+                    st.memset_zeros(&mut self.d_nb_grads)?;
+                    if use_tail_i != 0 {
+                        let mut bt = st.launch_builder(&kernels.fn_nb_eval_tail);
+                        bt.arg(&self.d_tail_geom)
+                            .arg(&self.d_nb_params_ema)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_tail_raw3)
+                            .arg(&m_rays_i).arg(&blind_i).arg(&max_lvls_i);
+                        bt.launch(cfg_rays)?;
+                    }
+                    let mut bb = st.launch_builder(&kernels.fn_backup_targets);
+                    bb.arg(&self.d_step_geom)
+                        .arg(&self.d_step_dw)
+                        .arg(&self.d_tail_geom)
+                        .arg(&self.d_tail_raw3)
+                        .arg(&mut self.d_tr_geom)
+                        .arg(&mut self.d_tr_tgt)
+                        .arg(&mut self.d_tr_count)
+                        .arg(&m_rays_i).arg(&max_rows_i).arg(&use_tail_i).arg(&blind_i);
+                    bb.launch(cfg_rays)?;
+
+                    // Train Head 1 (Diffuse) + Head 2 (Specular + Aleatoric Uncertainty) via Fused sm_86 WMMA!
+                    for head_id in [0i32, 1i32] {
+                        let mut bf = st.launch_builder(&kernels.fn_nb_train_head_wmma);
+                        bf.arg(&self.d_tr_geom)
+                            .arg(&self.d_tr_tgt)
+                            .arg(&self.d_tr_count)
+                            .arg(&self.d_nb_params)
+                            .arg(&self.d_nb_f16_t)
+                            .arg(&self.d_nb_f16_nt)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_nb_grads)
+                            .arg(&mut self.d_loss_acc)
+                            .arg(&head_id)
+                            .arg(&max_rows_i).arg(&blind_i).arg(&max_lvls_i);
+                        bf.launch(cfg_train_wmma)?;
+                    }
+
+                    self.nb_adam_step += 1;
+                    let step_i = self.nb_adam_step as i32;
+                    let lr_grid = cfg.lr * 1.4f32;
+                    let lr_mlp = cfg.lr;
+                    let cfg_nb_adam = LaunchConfig {
+                        grid_dim: (div_ceil(NBSRF_TOTAL_PARAMS, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut ba = st.launch_builder(&kernels.fn_nb_adamw_ema);
+                    ba.arg(&mut self.d_nb_params)
+                        .arg(&mut self.d_nb_params_ema)
+                        .arg(&mut self.d_nb_m)
+                        .arg(&mut self.d_nb_v)
+                        .arg(&self.d_nb_grads)
+                        .arg(&lr_grid).arg(&lr_mlp).arg(&cfg.ema_decay).arg(&step_i);
+                    ba.launch(cfg_nb_adam)?;
+
+                    let cfg_nb_f16 = LaunchConfig {
+                        grid_dim: (div_ceil(NBSRF_F16_WEIGHTS, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut bs = st.launch_builder(&kernels.fn_nb_sync_f16);
+                    bs.arg(&self.d_nb_params).arg(&mut self.d_nb_f16_t).arg(&mut self.d_nb_f16_nt);
+                    bs.launch(cfg_nb_f16)?;
+                } else {
+                    st.memset_zeros(&mut self.d_grads)?;
+                    if use_tail_i != 0 {
+                        let mut bt = st.launch_builder(&kernels.fn_eval_tail_wmma);
+                        bt.arg(&self.d_tail_geom)
+                            .arg(&self.d_params_ema)
+                            .arg(&self.d_mlp_ema_f16_t)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_tail_raw3)
+                            .arg(&m_rays_i).arg(&blind_i).arg(&max_lvls_i);
+                        bt.launch(cfg_rays)?;
+                    }
+                    let mut bb = st.launch_builder(&kernels.fn_backup_targets);
+                    bb.arg(&self.d_step_geom)
+                        .arg(&self.d_step_dw)
+                        .arg(&self.d_tail_geom)
+                        .arg(&self.d_tail_raw3)
+                        .arg(&mut self.d_tr_geom)
+                        .arg(&mut self.d_tr_tgt)
+                        .arg(&mut self.d_tr_count)
+                        .arg(&m_rays_i).arg(&max_rows_i).arg(&use_tail_i).arg(&blind_i);
+                    bb.launch(cfg_rays)?;
+
+                    let mut bf = st.launch_builder(&kernels.fn_train_fused_wmma);
+                    bf.arg(&self.d_tr_geom)
+                        .arg(&self.d_tr_tgt)
+                        .arg(&self.d_tr_count)
+                        .arg(&self.d_params)
+                        .arg(&self.d_mlp_f16_t)
+                        .arg(&self.d_mlp_f16_nt)
+                        .arg(&self.d_world_box)
+                        .arg(&mut self.d_grads)
+                        .arg(&mut self.d_loss_acc)
+                        .arg(&max_rows_i).arg(&blind_i).arg(&max_lvls_i);
+                    bf.launch(cfg_train_wmma)?;
+
+                    self.adam_step += 1;
+                    let t_f = self.adam_step as f32;
+                    let bc1 = 1.0f32 - 0.9f32.powf(t_f);
+                    let bc2 = 1.0f32 - 0.99f32.powf(t_f);
+                    let lr_grid = cfg.lr * 1.4f32;
+                    let lr_mlp = cfg.lr;
+                    let wd_grid = 2e-4f32;
+                    let wd_mlp = 1e-4f32;
+                    let n_p_i = AAA_TOTAL_PARAMS as i32;
+                    let cfg_adam = LaunchConfig {
+                        grid_dim: (div_ceil(AAA_TOTAL_PARAMS, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut ba = st.launch_builder(&kernels.fn_adamw_ema);
+                    ba.arg(&mut self.d_params)
+                        .arg(&mut self.d_params_ema)
+                        .arg(&mut self.d_m)
+                        .arg(&mut self.d_v)
+                        .arg(&self.d_grads)
+                        .arg(&lr_grid).arg(&lr_mlp).arg(&wd_grid).arg(&wd_mlp)
+                        .arg(&cfg.ema_decay).arg(&bc1).arg(&bc2).arg(&n_p_i);
+                    ba.launch(cfg_adam)?;
+
+                    let cfg_f16 = LaunchConfig {
+                        grid_dim: (div_ceil(MLP_F16_WEIGHTS, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut bs1 = st.launch_builder(&kernels.fn_sync_f16);
+                    bs1.arg(&self.d_params).arg(&mut self.d_mlp_f16_t).arg(&mut self.d_mlp_f16_nt);
+                    bs1.launch(cfg_f16)?;
+                    let mut bs2 = st.launch_builder(&kernels.fn_sync_f16);
+                    bs2.arg(&self.d_params_ema).arg(&mut self.d_mlp_ema_f16_t).arg(&mut self.d_mlp_ema_f16_nt);
+                    bs2.launch(cfg_f16)?;
+                }
+            }
         }
         Ok(())
     }
@@ -640,10 +1089,27 @@ impl CudaAaaGiWorkspace {
         let gi_mode_i = cfg.gi_mode as i32;
         let w_i = w as i32;
         let h_i = h as i32;
+        let separate_sun_i = if cfg.gi_mode == 6 { 1i32 } else { 0i32 };
+        let null_ptr: u64 = 0;
         {
             let s1 = seed ^ ((self.frame_idx as u64).wrapping_mul(0x9E3779B97F4A7C15));
             let s2 = s1.wrapping_add(0xBF58476D1CE4E5B9);
             unsafe {
+                if cfg.gi_mode == 6 {
+                    let mut bs = st.launch_builder(&kernels.fn_sun_shadow_sw);
+                    bs.arg(&self.d_tlas_nodes)
+                        .arg(&self.d_tlas_instances)
+                        .arg(&self.d_blas_nodes)
+                        .arg(&self.d_blas_tri_isect)
+                        .arg(&self.d_blas_tri_shade)
+                        .arg(&self.d_env)
+                        .arg(&self.d_g_pos_t[cur])
+                        .arg(&self.d_g_norm_r[cur])
+                        .arg(&mut self.d_sun_vis)
+                        .arg(&w_i).arg(&h_i).arg(&s1);
+                    bs.launch(grid_pix)?;
+                }
+
                 let mut b = st.launch_builder(&kernels.fn_restir_init);
                 b.arg(&self.d_tlas_nodes)
                     .arg(&self.d_tlas_instances)
@@ -667,7 +1133,7 @@ impl CudaAaaGiWorkspace {
                     .arg(&mut self.d_res_a_mid)
                     .arg(&mut self.d_res_b_mid)
                     .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
-                    .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&use_restir_i).arg(&s1);
+                    .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&use_restir_i).arg(&separate_sun_i).arg(&s1);
                 b.launch(grid_pix)?;
 
                 let mut b2 = st.launch_builder(&kernels.fn_restir_spatial);
@@ -687,8 +1153,13 @@ impl CudaAaaGiWorkspace {
                     .arg(&mut self.d_res_a[cur])
                     .arg(&mut self.d_res_b[cur])
                     .arg(&mut self.d_diff_raw)
-                    .arg(&mut self.d_spec_raw)
-                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&mut self.d_spec_raw);
+                if cfg.gi_mode == 6 {
+                    b2.arg(&self.d_sun_vis).arg(&mut self.d_direct_diff).arg(&mut self.d_vol_shaft);
+                } else {
+                    b2.arg(&null_ptr).arg(&null_ptr).arg(&null_ptr);
+                }
+                b2.arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
                     .arg(&w_i).arg(&h_i).arg(&use_restir_i).arg(&dual_i).arg(&gi_mode_i).arg(&s2);
                 b2.launch(grid_pix)?;
             }
@@ -701,45 +1172,89 @@ impl CudaAaaGiWorkspace {
         let blind_i = if cfg.blind_zero { 1i32 } else { 0i32 };
         let max_lvls_i = cfg.max_hash_levels.clamp(1, HASH_LEVELS) as i32;
         let ntex_i = self.num_textures as i32;
-        if cfg.use_nrc && cfg.train_steps > 0 {
-            let m_rays = cfg.train_rays.min(self.max_train_rays);
-            let m_rays_i = m_rays as i32;
-            let max_rows_i = self.max_train_rows as i32;
-            let cfg_rays = LaunchConfig {
-                grid_dim: (div_ceil(m_rays, 128), 1, 1),
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let cfg_train_wmma = LaunchConfig {
-                grid_dim: (div_ceil(m_rays * MAX_TRAIN_DEPTH, 64), 1, 1),
-                block_dim: (64, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let cfg_adam = LaunchConfig {
-                grid_dim: (div_ceil(AAA_TOTAL_PARAMS, 256), 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let cfg_f16 = LaunchConfig {
-                grid_dim: (div_ceil(MLP_F16_WEIGHTS, 256), 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            };
+        let use_nbsrf = cfg.gi_mode == 4 || cfg.gi_mode == 5 || cfg.gi_mode == 6;
+        self.run_online_training(eng, kernels, cam, cfg, seed)?;
+        if prof { st.synchronize()?; }
+        let nrc_train_ms = if prof { t2.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
 
-            for step in 0..cfg.train_steps {
-                let s_tr = seed
-                    ^ ((self.frame_idx as u64).wrapping_mul(0xD1B54A32D192ED03))
-                    ^ ((step as u64).wrapping_mul(0x94D049BB133111EB));
-                let use_tail_i = if self.adam_step >= 4 { 1i32 } else { 0i32 };
+        // 4. GI Stage (ZeroInd / Hyb1B / SplitLobe / ReSTIR GI / N-BSRF Adaptive / N-BSRF FullSpec / CV-NBSRF)
+        let t3 = Instant::now();
+        let parity_i = (self.frame_idx & 1) as i32;
+        let s_gi = seed ^ ((self.frame_idx as u64).wrapping_mul(0x632BE59BD9B4E019));
+        let total_i = total as i32;
+        let half_i = self.half_total as i32;
 
-                st.memset_zeros(&mut self.d_tr_count)?;
-                st.memset_zeros(&mut self.d_grads)?;
-                st.memset_zeros(&mut self.d_loss_acc)?;
+        if cfg.gi_mode == 4 || cfg.gi_mode == 6 {
+            st.memset_zeros(&mut self.d_adaptive_stats)?;
+        }
 
-                unsafe {
-                    // 3a. Collect 3-bounce PBR training paths
-                    let mut bc = st.launch_builder(&kernels.fn_collect_train);
-                    bc.arg(&self.d_tlas_nodes)
+        unsafe {
+            if cfg.gi_mode == 6 {
+                // CV-NBSRF (Stochastic Unbiased Control-Variate Diffuse + Specular GI on Dual-Head N-BSRF-V)
+                st.memset_zeros(&mut self.d_cv_count)?;
+                let mut bpre = st.launch_builder(&kernels.fn_nb_pre_dual_unc);
+                bpre.arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_nb_params_ema)
+                    .arg(&self.d_world_box)
+                    .arg(&mut self.d_nbsrf_diff_pred_unc)
+                    .arg(&mut self.d_nbsrf_spec_pred_unc)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&blind_i).arg(&max_lvls_i);
+                bpre.launch(grid_pix)?;
+
+                let max_cv_i = self.max_cv_rays as i32;
+                let unc_mode_i = cfg.unc_mode as i32;
+                let mut bem = st.launch_builder(&kernels.fn_cv_emit_rays);
+                bem.arg(&self.d_env)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_nbsrf_diff_pred_unc)
+                    .arg(&self.d_nbsrf_spec_pred_unc)
+                    .arg(&mut self.d_diff_raw)
+                    .arg(&mut self.d_spec_raw)
+                    .arg(&mut self.d_sw_ray_in)
+                    .arg(&mut self.d_cv_meta_w_p)
+                    .arg(&mut self.d_cv_lhat_pdf)
+                    .arg(&mut self.d_cv_pix_kind)
+                    .arg(&mut self.d_cv_count)
+                    .arg(&mut self.d_adaptive_stats)
+                    .arg(&cfg.tau_unc).arg(&unc_mode_i)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&s_gi);
+                bem.launch(grid_pix)?;
+
+                let cv_n = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as usize;
+                if cv_n > 0 {
+                    let grid_cv = LaunchConfig {
+                        grid_dim: (div_ceil(cv_n, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut bt = st.launch_builder(&kernels.fn_trace_batch_sw);
+                    bt.arg(&self.d_tlas_nodes)
+                        .arg(&self.d_tlas_instances)
+                        .arg(&self.d_blas_nodes)
+                        .arg(&self.d_blas_tri_isect)
+                        .arg(&self.d_blas_tri_shade)
+                        .arg(&self.d_sw_ray_in)
+                        .arg(&mut self.d_sw_hit_out)
+                        .arg(&self.d_cv_count)
+                        .arg(&max_cv_i);
+                    bt.launch(grid_cv)?;
+
+                    let mut bsh = st.launch_builder(&kernels.fn_cv_shade_hits);
+                    bsh.arg(&self.d_sw_ray_in)
+                        .arg(&self.d_sw_hit_out)
+                        .arg(&self.d_cv_meta_w_p)
+                        .arg(&self.d_cv_lhat_pdf)
+                        .arg(&self.d_cv_pix_kind)
+                        .arg(&self.d_cv_count)
+                        .arg(&self.d_tlas_nodes)
                         .arg(&self.d_tlas_instances)
                         .arg(&self.d_blas_nodes)
                         .arg(&self.d_blas_tri_isect)
@@ -752,198 +1267,316 @@ impl CudaAaaGiWorkspace {
                         .arg(&self.d_emissive_alias)
                         .arg(&nem_i).arg(&use_alias_i)
                         .arg(&self.d_env)
-                        .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
-                        .arg(&f_v[0]).arg(&f_v[1]).arg(&f_v[2])
-                        .arg(&r_v[0]).arg(&r_v[1]).arg(&r_v[2])
-                        .arg(&u_v[0]).arg(&u_v[1]).arg(&u_v[2])
-                        .arg(&mut self.d_step_geom)
-                        .arg(&mut self.d_step_dw)
-                        .arg(&mut self.d_tail_geom)
-                        .arg(&m_rays_i).arg(&s_tr);
-                    bc.launch(cfg_rays)?;
+                        .arg(&self.d_g_diff_alb)
+                        .arg(&self.d_g_spec_alb)
+                        .arg(&mut self.d_diff_raw)
+                        .arg(&mut self.d_spec_raw)
+                        .arg(&mut self.d_q_cv_geom)
+                        .arg(&mut self.d_q_cv_thru)
+                        .arg(&max_cv_i).arg(&s_gi);
+                    bsh.launch(grid_cv)?;
 
-                    // 3b. Evaluate EMA tail via WMMA Tensor Cores
-                    if use_tail_i != 0 {
-                        let mut bt = st.launch_builder(&kernels.fn_eval_tail_wmma);
-                        bt.arg(&self.d_tail_geom)
+                    if cfg.use_nrc {
+                        let mut bev = st.launch_builder(&kernels.fn_nb_eval_cv_bounce);
+                        bev.arg(&self.d_q_cv_geom)
+                            .arg(&self.d_q_cv_thru)
+                            .arg(&self.d_cv_pix_kind)
+                            .arg(&self.d_cv_count)
+                            .arg(&self.d_nb_params_ema)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_diff_raw)
+                            .arg(&mut self.d_spec_raw)
+                            .arg(&max_cv_i).arg(&blind_i).arg(&max_lvls_i);
+                        bev.launch(grid_cv)?;
+                    }
+                }
+            } else if cfg.gi_mode == 3 {
+                // Spatiotemporal ReSTIR GI baseline (Ouyang et al. 2021 style)
+                let s_gi2 = s_gi.wrapping_add(0x9E3779B97F4A7C15);
+                let mut bgi1 = st.launch_builder(&kernels.fn_restir_gi_init);
+                bgi1.arg(&self.d_tlas_nodes)
+                    .arg(&self.d_tlas_instances)
+                    .arg(&self.d_blas_nodes)
+                    .arg(&self.d_blas_tri_isect)
+                    .arg(&self.d_blas_tri_shade)
+                    .arg(&self.d_mats)
+                    .arg(&self.d_atlas_ar)
+                    .arg(&self.d_atlas_nm)
+                    .arg(&ntex_i)
+                    .arg(&self.d_emissives)
+                    .arg(&self.d_emissive_alias)
+                    .arg(&nem_i).arg(&use_alias_i)
+                    .arg(&self.d_env)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&self.d_g_motion)
+                    .arg(&self.d_g_pos_t[prv])
+                    .arg(&self.d_g_norm_r[prv])
+                    .arg(&self.d_g_mat_id[prv])
+                    .arg(&self.d_gi_a[prv])
+                    .arg(&self.d_gi_b[prv])
+                    .arg(&self.d_gi_c[prv])
+                    .arg(&mut self.d_gi_a_mid)
+                    .arg(&mut self.d_gi_b_mid)
+                    .arg(&mut self.d_gi_c_mid)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&s_gi);
+                bgi1.launch(grid_pix)?;
+
+                let mut bgi2 = st.launch_builder(&kernels.fn_restir_gi_spatial);
+                bgi2.arg(&self.d_tlas_nodes)
+                    .arg(&self.d_tlas_instances)
+                    .arg(&self.d_blas_nodes)
+                    .arg(&self.d_blas_tri_isect)
+                    .arg(&self.d_env)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&self.d_gi_a_mid)
+                    .arg(&self.d_gi_b_mid)
+                    .arg(&self.d_gi_c_mid)
+                    .arg(&mut self.d_gi_a[cur])
+                    .arg(&mut self.d_gi_b[cur])
+                    .arg(&mut self.d_gi_c[cur])
+                    .arg(&mut self.d_diff_raw)
+                    .arg(&mut self.d_spec_raw)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&dual_i).arg(&s_gi2);
+                bgi2.launch(grid_pix)?;
+            } else {
+                // Pre-pass Head 2 Specular + Aleatoric Uncertainty on glossy pixels (for N-BSRF gi_mode 4/5!)
+                if use_nbsrf && cfg.use_nrc {
+                    let mut bp = st.launch_builder(&kernels.fn_nb_pre_spec_unc);
+                    bp.arg(&self.d_g_pos_t[cur])
+                        .arg(&self.d_g_norm_r[cur])
+                        .arg(&self.d_g_spec_alb)
+                        .arg(&self.d_nb_params_ema)
+                        .arg(&self.d_world_box)
+                        .arg(&mut self.d_nbsrf_spec_pred_unc)
+                        .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                        .arg(&w_i).arg(&h_i).arg(&blind_i).arg(&max_lvls_i);
+                    bp.launch(grid_pix)?;
+                }
+
+                let unc_mode_i = cfg.unc_mode as i32;
+                let mut bq = st.launch_builder(&kernels.fn_gi_query);
+                bq.arg(&self.d_tlas_nodes)
+                    .arg(&self.d_tlas_instances)
+                    .arg(&self.d_blas_nodes)
+                    .arg(&self.d_blas_tri_isect)
+                    .arg(&self.d_blas_tri_shade)
+                    .arg(&self.d_mats)
+                    .arg(&self.d_atlas_ar)
+                    .arg(&self.d_atlas_nm)
+                    .arg(&ntex_i)
+                    .arg(&self.d_emissives)
+                    .arg(&self.d_emissive_alias)
+                    .arg(&nem_i).arg(&use_alias_i)
+                    .arg(&self.d_env)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&mut self.d_diff_raw)
+                    .arg(&mut self.d_spec_raw)
+                    .arg(&mut self.d_q_diff_geom)
+                    .arg(&mut self.d_q_diff_thru)
+                    .arg(&mut self.d_q_spec_geom)
+                    .arg(&mut self.d_q_spec_thru)
+                    .arg(&mut self.d_q_spec_pix_map);
+                if use_nbsrf && cfg.use_nrc {
+                    bq.arg(&self.d_nbsrf_spec_pred_unc).arg(&mut self.d_adaptive_stats);
+                } else {
+                    bq.arg(&null_ptr).arg(&null_ptr);
+                }
+                bq.arg(&cfg.tau_unc).arg(&unc_mode_i)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&gi_mode_i).arg(&dual_i).arg(&parity_i).arg(&s_gi);
+                bq.launch(grid_pix)?;
+
+                // Evaluate Specular half-res multi-bounce tail NOW (before Dual SVGF)
+                if cfg.use_nrc && (cfg.gi_mode == 2 || cfg.gi_mode == 4 || cfg.gi_mode == 5) {
+                    if use_nbsrf {
+                        let mut be = st.launch_builder(&kernels.fn_nb_eval_bounce);
+                        be.arg(&self.d_q_spec_geom)
+                            .arg(&self.d_q_spec_thru)
+                            .arg(&self.d_q_spec_pix_map)
+                            .arg(&self.d_nb_params_ema)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_spec_raw)
+                            .arg(&half_i).arg(&blind_i).arg(&max_lvls_i);
+                        be.launch(LaunchConfig {
+                            grid_dim: (div_ceil(self.half_total, 256), 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                    } else if cfg.use_fp16_wmma {
+                        let mut be = st.launch_builder(&kernels.fn_eval_wmma);
+                        be.arg(&self.d_q_spec_geom)
+                            .arg(&self.d_q_spec_thru)
+                            .arg(&self.d_q_spec_pix_map)
                             .arg(&self.d_params_ema)
                             .arg(&self.d_mlp_ema_f16_t)
                             .arg(&self.d_world_box)
-                            .arg(&mut self.d_tail_raw3)
-                            .arg(&m_rays_i).arg(&blind_i).arg(&max_lvls_i);
-                        bt.launch(cfg_rays)?;
+                            .arg(&mut self.d_spec_raw)
+                            .arg(&half_i).arg(&blind_i).arg(&max_lvls_i);
+                        be.launch(grid_wmma_half)?;
+                    } else {
+                        let mut be = st.launch_builder(&kernels.fn_eval_fp32);
+                        be.arg(&self.d_q_spec_geom)
+                            .arg(&self.d_q_spec_thru)
+                            .arg(&self.d_q_spec_pix_map)
+                            .arg(&self.d_params_ema)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_spec_raw)
+                            .arg(&half_i).arg(&blind_i).arg(&max_lvls_i);
+                        be.launch(LaunchConfig {
+                            grid_dim: (div_ceil(self.half_total, 256), 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
                     }
-
-                    // 3c. Backup suffix targets
-                    let mut bb = st.launch_builder(&kernels.fn_backup_targets);
-                    bb.arg(&self.d_step_geom)
-                        .arg(&self.d_step_dw)
-                        .arg(&self.d_tail_geom)
-                        .arg(&self.d_tail_raw3)
-                        .arg(&mut self.d_tr_geom)
-                        .arg(&mut self.d_tr_tgt)
-                        .arg(&mut self.d_tr_count)
-                        .arg(&m_rays_i).arg(&max_rows_i).arg(&use_tail_i).arg(&blind_i);
-                    bb.launch(cfg_rays)?;
-
-                    // 3d. Single Fused WMMA Tensor-Core Forward + Backward + Grid Gradient Kernel!
-                    let mut bf = st.launch_builder(&kernels.fn_train_fused_wmma);
-                    bf.arg(&self.d_tr_geom)
-                        .arg(&self.d_tr_tgt)
-                        .arg(&self.d_tr_count)
-                        .arg(&self.d_params)
-                        .arg(&self.d_mlp_f16_t)
-                        .arg(&self.d_mlp_f16_nt)
-                        .arg(&self.d_world_box)
-                        .arg(&mut self.d_grads)
-                        .arg(&mut self.d_loss_acc)
-                        .arg(&max_rows_i).arg(&blind_i).arg(&max_lvls_i);
-                    bf.launch(cfg_train_wmma)?;
-
-                    // 3e. FP32 Master AdamW + EMA update
-                    self.adam_step += 1;
-                    let t_f = self.adam_step as f32;
-                    let bc1 = 1.0f32 - 0.9f32.powf(t_f);
-                    let bc2 = 1.0f32 - 0.99f32.powf(t_f);
-                    let lr_grid = cfg.lr * 1.4f32;
-                    let lr_mlp = cfg.lr;
-                    let wd_grid = 2e-4f32;
-                    let wd_mlp = 1e-4f32;
-                    let n_p_i = AAA_TOTAL_PARAMS as i32;
-                    let mut ba = st.launch_builder(&kernels.fn_adamw_ema);
-                    ba.arg(&mut self.d_params)
-                        .arg(&mut self.d_params_ema)
-                        .arg(&mut self.d_m)
-                        .arg(&mut self.d_v)
-                        .arg(&self.d_grads)
-                        .arg(&lr_grid).arg(&lr_mlp).arg(&wd_grid).arg(&wd_mlp)
-                        .arg(&cfg.ema_decay).arg(&bc1).arg(&bc2).arg(&n_p_i);
-                    ba.launch(cfg_adam)?;
-
-                    // 3f. Mirror updated FP32 weights -> FP16 WMMA weight buffers (< 0.01ms!)
-                    let mut bs1 = st.launch_builder(&kernels.fn_sync_f16);
-                    bs1.arg(&self.d_params).arg(&mut self.d_mlp_f16_t).arg(&mut self.d_mlp_f16_nt);
-                    bs1.launch(cfg_f16)?;
-                    let mut bs2 = st.launch_builder(&kernels.fn_sync_f16);
-                    bs2.arg(&self.d_params_ema).arg(&mut self.d_mlp_ema_f16_t).arg(&mut self.d_mlp_ema_f16_nt);
-                    bs2.launch(cfg_f16)?;
                 }
-            }
-        }
-        if prof { st.synchronize()?; }
-        let nrc_train_ms = if prof { t2.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
 
-        // 4. GI Query (ZeroInd / Hyb1B / SplitLobe Half-Res Glossy) + FP16 WMMA (or FP32) Hash-NRC Eval!
-        let t3 = Instant::now();
-        let parity_i = (self.frame_idx & 1) as i32;
-        let s_gi = seed ^ ((self.frame_idx as u64).wrapping_mul(0x632BE59BD9B4E019));
-        let total_i = total as i32;
-        let half_i = self.half_total as i32;
-        let null_ptr: u64 = 0;
-
-        // Keep ZeroInd deterministic NRC smooth by running SVGF on Direct first when gi_mode == 0, OR add NRC right here
-        // For SplitLobe (gi_mode == 2): Diffuse NRC is deterministic smooth (add after diffuse SVGF? Wait: on glossy surfaces
-        // specular bounce is noisy so spec_irrad MUST be denoised by Dual SVGF AFTER specular NRC tail!).
-        // Let's trace gi_query now (adds 1-bounce glossy rays into d_spec_raw and populates q_diff / q_spec):
-        unsafe {
-            let mut bq = st.launch_builder(&kernels.fn_gi_query);
-            bq.arg(&self.d_tlas_nodes)
-                .arg(&self.d_tlas_instances)
-                .arg(&self.d_blas_nodes)
-                .arg(&self.d_blas_tri_isect)
-                .arg(&self.d_blas_tri_shade)
-                .arg(&self.d_mats)
-                .arg(&self.d_atlas_ar)
-                .arg(&self.d_atlas_nm)
-                .arg(&ntex_i)
-                .arg(&self.d_emissives)
-                .arg(&self.d_emissive_alias)
-                .arg(&nem_i).arg(&use_alias_i)
-                .arg(&self.d_env)
-                .arg(&self.d_g_pos_t[cur])
-                .arg(&self.d_g_norm_r[cur])
-                .arg(&self.d_g_diff_alb)
-                .arg(&self.d_g_spec_alb)
-                .arg(&mut self.d_diff_raw)
-                .arg(&mut self.d_spec_raw)
-                .arg(&mut self.d_q_diff_geom)
-                .arg(&mut self.d_q_diff_thru)
-                .arg(&mut self.d_q_spec_geom)
-                .arg(&mut self.d_q_spec_thru)
-                .arg(&mut self.d_q_spec_pix_map)
-                .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
-                .arg(&w_i).arg(&h_i).arg(&gi_mode_i).arg(&dual_i).arg(&parity_i).arg(&s_gi);
-            bq.launch(grid_pix)?;
-
-            // Evaluate Specular half-res multi-bounce tail NOW (before Dual SVGF so checkerboard reconstructor gets full multi-bounce spec!)
-            if cfg.use_nrc && cfg.gi_mode == 2 {
-                if cfg.use_fp16_wmma {
-                    let mut be = st.launch_builder(&kernels.fn_eval_wmma);
-                    be.arg(&self.d_q_spec_geom)
-                        .arg(&self.d_q_spec_thru)
-                        .arg(&self.d_q_spec_pix_map)
-                        .arg(&self.d_params_ema)
-                        .arg(&self.d_mlp_ema_f16_t)
-                        .arg(&self.d_world_box)
-                        .arg(&mut self.d_spec_raw)
-                        .arg(&half_i).arg(&blind_i).arg(&max_lvls_i);
-                    be.launch(grid_wmma_half)?;
-                } else {
-                    let mut be = st.launch_builder(&kernels.fn_eval_fp32);
-                    be.arg(&self.d_q_spec_geom)
-                        .arg(&self.d_q_spec_thru)
-                        .arg(&self.d_q_spec_pix_map)
-                        .arg(&self.d_params_ema)
-                        .arg(&self.d_world_box)
-                        .arg(&mut self.d_spec_raw)
-                        .arg(&half_i).arg(&blind_i).arg(&max_lvls_i);
-                    be.launch(LaunchConfig {
-                        grid_dim: (div_ceil(self.half_total, 256), 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
-                }
-            }
-
-            // If Hyb1B (noisy 1-bounce diffuse) or !use_svgf, evaluate Diffuse NRC BEFORE SVGF;
-            // For ZeroInd / SplitLobe with use_svgf, we evaluate smooth deterministic Diffuse NRC AFTER Diffuse SVGF
-            // so SVGF never smears cold-start Hash-NRC warmup frames!
-            let eval_diff_before_svgf = cfg.gi_mode == 1 || !cfg.use_svgf;
-            if cfg.use_nrc && eval_diff_before_svgf {
-                if cfg.use_fp16_wmma {
-                    let mut be = st.launch_builder(&kernels.fn_eval_wmma);
-                    be.arg(&self.d_q_diff_geom)
-                        .arg(&self.d_q_diff_thru)
-                        .arg(&null_ptr)
-                        .arg(&self.d_params_ema)
-                        .arg(&self.d_mlp_ema_f16_t)
-                        .arg(&self.d_world_box)
-                        .arg(&mut self.d_diff_raw)
-                        .arg(&total_i).arg(&blind_i).arg(&max_lvls_i);
-                    be.launch(grid_wmma_full)?;
-                } else {
-                    let mut be = st.launch_builder(&kernels.fn_eval_fp32);
-                    be.arg(&self.d_q_diff_geom)
-                        .arg(&self.d_q_diff_thru)
-                        .arg(&null_ptr)
-                        .arg(&self.d_params_ema)
-                        .arg(&self.d_world_box)
-                        .arg(&mut self.d_diff_raw)
-                        .arg(&total_i).arg(&blind_i).arg(&max_lvls_i);
-                    be.launch(grid_pix)?;
+                // Evaluate Diffuse neural query before SVGF if Hyb1B or !use_svgf
+                let eval_diff_before_svgf = cfg.gi_mode == 1 || !cfg.use_svgf;
+                if cfg.use_nrc && eval_diff_before_svgf {
+                    if use_nbsrf {
+                        let mut be = st.launch_builder(&kernels.fn_nb_eval_diff);
+                        be.arg(&self.d_q_diff_geom)
+                            .arg(&self.d_q_diff_thru)
+                            .arg(&null_ptr)
+                            .arg(&self.d_nb_params_ema)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_diff_raw)
+                            .arg(&total_i).arg(&blind_i).arg(&max_lvls_i);
+                        be.launch(grid_pix)?;
+                    } else if cfg.use_fp16_wmma {
+                        let mut be = st.launch_builder(&kernels.fn_eval_wmma);
+                        be.arg(&self.d_q_diff_geom)
+                            .arg(&self.d_q_diff_thru)
+                            .arg(&null_ptr)
+                            .arg(&self.d_params_ema)
+                            .arg(&self.d_mlp_ema_f16_t)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_diff_raw)
+                            .arg(&total_i).arg(&blind_i).arg(&max_lvls_i);
+                        be.launch(grid_wmma_full)?;
+                    } else {
+                        let mut be = st.launch_builder(&kernels.fn_eval_fp32);
+                        be.arg(&self.d_q_diff_geom)
+                            .arg(&self.d_q_diff_thru)
+                            .arg(&null_ptr)
+                            .arg(&self.d_params_ema)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_diff_raw)
+                            .arg(&total_i).arg(&blind_i).arg(&max_lvls_i);
+                        be.launch(grid_pix)?;
+                    }
                 }
             }
         }
         if prof { st.synchronize()?; }
         let mut nrc_eval_ms = if prof { t3.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
 
-        // 5. Dual Diffuse + Roughness-Adaptive Specular SVGF + Checkerboard Reconstructor
+        // 5. Dual Diffuse + Roughness-Adaptive Specular SVGF + Post-SVGF Diffuse Eval + Composite
+        let (svgf_ms, extra_nrc_ms) = self.run_svgf_and_composite(
+            eng,
+            kernels,
+            cfg,
+            cur,
+            prv,
+            has_prev,
+            ext_rgba8_dev_ptr,
+        )?;
+        nrc_eval_ms += extra_nrc_ms;
+
+        let total_ms = t_total_start.elapsed().as_secs_f64() * 1000.0;
+        self.prev_cam = Some(*cam);
+        self.prev_jitter = (jx, jy);
+        self.frame_idx += 1;
+
+        let (glossy_rays_skipped, glossy_rays_traced, diffuse_rays_skipped, diffuse_rays_traced) =
+            if cfg.gi_mode == 4 || cfg.gi_mode == 6 {
+                let st_v = st.clone_dtoh(&self.d_adaptive_stats)?;
+                (st_v[0], st_v[1], st_v[2], st_v[3])
+            } else {
+                (0, 0, 0, 0)
+            };
+
+        let hdr = if readback_hdr {
+            st.clone_dtoh(&self.d_out_rgb)?
+        } else {
+            Vec::new()
+        };
+
+        Ok(AaaFrameResult {
+            hdr,
+            width: w,
+            height: h,
+            gbuf_ms,
+            restir_ms,
+            nrc_train_ms,
+            nrc_eval_ms,
+            svgf_ms: if prof { (total_ms - gbuf_ms - restir_ms - nrc_train_ms - nrc_eval_ms).max(0.0) } else { svgf_ms },
+            total_ms,
+            glossy_rays_skipped,
+            glossy_rays_traced,
+            diffuse_rays_skipped,
+            diffuse_rays_traced,
+        })
+    }
+
+    /// Shared Stage 5 (Checkerboard Recon + Dual SVGF + Smooth Diffuse Neural Eval + Composite) used by both SW TLAS and Unified Vulkan HW RT!
+    fn run_svgf_and_composite(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cfg: AaaGiConfig,
+        cur: usize,
+        prv: usize,
+        has_prev: i32,
+        ext_rgba8_dev_ptr: u64,
+    ) -> Result<(f64, f64), DriverError> {
+        let st = &eng.stream;
+        let w = self.width;
+        let h = self.height;
+        let total = w * h;
+        let w_i = w as i32;
+        let h_i = h as i32;
+        let total_i = total as i32;
+        let dual_i = if cfg.dual_lobe { 1i32 } else { 0i32 };
+        let blind_i = if cfg.blind_zero { 1i32 } else { 0i32 };
+        let max_lvls_i = cfg.max_hash_levels.clamp(1, HASH_LEVELS) as i32;
+        let use_nbsrf = cfg.gi_mode == 4 || cfg.gi_mode == 5 || cfg.gi_mode == 6;
+        let null_ptr: u64 = 0;
+        let prof = cfg.profile_stages;
+
+        let grid_pix = LaunchConfig {
+            grid_dim: (div_ceil(total, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let grid_wmma_full = LaunchConfig {
+            grid_dim: (div_ceil(total, 128), 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+
         let t4 = Instant::now();
-        let eval_diff_after_svgf = cfg.use_nrc && cfg.use_svgf && cfg.gi_mode != 1;
+        let mut extra_nrc_ms = 0.0f64;
+        let eval_diff_after_svgf =
+            cfg.use_nrc && cfg.use_svgf && cfg.gi_mode != 1 && cfg.gi_mode != 3 && cfg.gi_mode != 6;
+        let need_cb_recon = cfg.dual_lobe && (cfg.gi_mode == 2 || cfg.gi_mode == 4 || cfg.gi_mode == 5);
+
         unsafe {
             if cfg.use_svgf {
-                // 5a. Checkerboard Specular Reconstructor (fills inactive checkerboard glossy pixels)
-                if cfg.dual_lobe && cfg.gi_mode == 2 {
+                if need_cb_recon {
                     let mut bcb = st.launch_builder(&kernels.fn_spec_cb_recon);
                     bcb.arg(&self.d_spec_raw)
                         .arg(&self.d_g_pos_t[cur])
@@ -961,7 +1594,6 @@ impl CudaAaaGiWorkspace {
                     st.memcpy_dtod(&self.d_spec_raw, &mut self.d_spec_filled)?;
                 }
 
-                // 5b. Dual Temporal Accumulation
                 fn split_pair<T>(pair: &mut [T; 2], cur: usize) -> (&T, &mut T) {
                     let (a, b) = pair.split_at_mut(1);
                     if cur == 0 { (&b[0], &mut a[0]) } else { (&a[0], &mut b[0]) }
@@ -979,25 +1611,16 @@ impl CudaAaaGiWorkspace {
                     .arg(&self.d_g_norm_r[cur])
                     .arg(&self.d_g_mat_id[cur])
                     .arg(&self.d_g_motion)
-                    .arg(dh_prv)
-                    .arg(dm_prv)
-                    .arg(dl_prv)
-                    .arg(sh_prv)
-                    .arg(sm_prv)
-                    .arg(sl_prv)
+                    .arg(dh_prv).arg(dm_prv).arg(dl_prv)
+                    .arg(sh_prv).arg(sm_prv).arg(sl_prv)
                     .arg(&self.d_g_pos_t[prv])
                     .arg(&self.d_g_norm_r[prv])
                     .arg(&self.d_g_mat_id[prv])
-                    .arg(dh_cur)
-                    .arg(dm_cur)
-                    .arg(dl_cur)
-                    .arg(sh_cur)
-                    .arg(sm_cur)
-                    .arg(sl_cur)
+                    .arg(dh_cur).arg(dm_cur).arg(dl_cur)
+                    .arg(sh_cur).arg(sm_cur).arg(sl_cur)
                     .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&dual_i);
                 bt.launch(grid_pix)?;
 
-                // 5c. Diffuse Variance + 3-pass À-Trous (steps 1, 2, 4 -> ends in d_pong)
                 let mut bv = st.launch_builder(&kernels.fn_dual_variance);
                 bv.arg(&self.d_diff_hist_ir[cur])
                     .arg(&self.d_diff_mom[cur])
@@ -1028,7 +1651,6 @@ impl CudaAaaGiWorkspace {
                     ba.launch(grid_pix)?;
                 }
 
-                // 5d. Roughness-Adaptive Specular Variance + 2-pass narrow À-Trous (mirrors rough<0.08 skip blur!)
                 if cfg.dual_lobe {
                     let mut bvs = st.launch_builder(&kernels.fn_dual_variance);
                     bvs.arg(&self.d_spec_hist_ir[cur])
@@ -1061,11 +1683,20 @@ impl CudaAaaGiWorkspace {
                     bs2.launch(grid_pix)?;
                 }
 
-                // 5e. Add smooth deterministic Diffuse Hash-NRC cleanly onto denoised Direct Diffuse (d_pong)
                 if eval_diff_after_svgf {
                     if prof { st.synchronize()?; }
                     let t_nrc2 = Instant::now();
-                    if cfg.use_fp16_wmma {
+                    if use_nbsrf {
+                        let mut be = st.launch_builder(&kernels.fn_nb_eval_diff);
+                        be.arg(&self.d_q_diff_geom)
+                            .arg(&self.d_q_diff_thru)
+                            .arg(&null_ptr)
+                            .arg(&self.d_nb_params_ema)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_pong)
+                            .arg(&total_i).arg(&blind_i).arg(&max_lvls_i);
+                        be.launch(grid_pix)?;
+                    } else if cfg.use_fp16_wmma {
                         let mut be = st.launch_builder(&kernels.fn_eval_wmma);
                         be.arg(&self.d_q_diff_geom)
                             .arg(&self.d_q_diff_thru)
@@ -1089,11 +1720,39 @@ impl CudaAaaGiWorkspace {
                     }
                     if prof {
                         st.synchronize()?;
-                        nrc_eval_ms += t_nrc2.elapsed().as_secs_f64() * 1000.0;
+                        extra_nrc_ms = t_nrc2.elapsed().as_secs_f64() * 1000.0;
                     }
                 }
 
-                // 5f. Dual PBR Remodulation + Optional Zero-Copy Vulkan RGBA8 Output
+                if cfg.gi_mode == 6 {
+                    // PCSS Blocker-Penumbra Tight 2-pass filter on direct shadows + clean depth-aware volumetric filter
+                    let step1 = 1i32;
+                    let step2 = 2i32;
+                    let mut bd1 = st.launch_builder(&kernels.fn_direct_shadow_atrous);
+                    bd1.arg(&self.d_direct_diff)
+                        .arg(&self.d_g_pos_t[cur])
+                        .arg(&self.d_g_norm_r[cur])
+                        .arg(&self.d_g_mat_id[cur])
+                        .arg(&mut self.d_direct_ping)
+                        .arg(&w_i).arg(&h_i).arg(&step1);
+                    bd1.launch(grid_pix)?;
+                    let mut bd2 = st.launch_builder(&kernels.fn_direct_shadow_atrous);
+                    bd2.arg(&self.d_direct_ping)
+                        .arg(&self.d_g_pos_t[cur])
+                        .arg(&self.d_g_norm_r[cur])
+                        .arg(&self.d_g_mat_id[cur])
+                        .arg(&mut self.d_direct_pong)
+                        .arg(&w_i).arg(&h_i).arg(&step2);
+                    bd2.launch(grid_pix)?;
+
+                    let mut bv_vol = st.launch_builder(&kernels.fn_vol_smooth);
+                    bv_vol.arg(&self.d_vol_shaft)
+                        .arg(&self.d_g_pos_t[cur])
+                        .arg(&mut self.d_vol_smooth)
+                        .arg(&w_i).arg(&h_i).arg(&step2);
+                    bv_vol.launch(grid_pix)?;
+                }
+
                 let mut bcomp = st.launch_builder(&kernels.fn_dual_composite);
                 bcomp.arg(&self.d_pong)
                     .arg(&self.d_sping)
@@ -1105,9 +1764,13 @@ impl CudaAaaGiWorkspace {
                     .arg(&mut self.d_out_rgb)
                     .arg(&ext_rgba8_dev_ptr)
                     .arg(&w_i).arg(&h_i).arg(&dual_i).arg(&cfg.exposure);
+                if cfg.gi_mode == 6 {
+                    bcomp.arg(&self.d_direct_pong).arg(&self.d_vol_smooth);
+                } else {
+                    bcomp.arg(&null_ptr).arg(&null_ptr);
+                }
                 bcomp.launch(grid_pix)?;
             } else {
-                // No SVGF: composite raw diff + raw/filled spec directly
                 let mut bcomp = st.launch_builder(&kernels.fn_dual_composite);
                 bcomp.arg(&self.d_diff_raw)
                     .arg(&self.d_spec_raw)
@@ -1119,39 +1782,602 @@ impl CudaAaaGiWorkspace {
                     .arg(&mut self.d_out_rgb)
                     .arg(&ext_rgba8_dev_ptr)
                     .arg(&w_i).arg(&h_i).arg(&dual_i).arg(&cfg.exposure);
+                if cfg.gi_mode == 6 {
+                    bcomp.arg(&self.d_direct_diff).arg(&self.d_vol_shaft);
+                } else {
+                    bcomp.arg(&null_ptr).arg(&null_ptr);
+                }
                 bcomp.launch(grid_pix)?;
             }
         }
         st.synchronize()?;
         let svgf_raw_ms = if prof { t4.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
-        let svgf_ms = if prof && eval_diff_after_svgf {
-            (svgf_raw_ms - (nrc_eval_ms - if cfg.gi_mode == 2 { 0.0 } else { 0.0 })).max(0.0)
+        Ok(((svgf_raw_ms - extra_nrc_ms).max(0.0), extra_nrc_ms))
+    }
+
+    // =========================================================================
+    // Unified Zero-Copy Vulkan HW RT (`VK_KHR_ray_query`) Wavefront Stage API
+    // =========================================================================
+
+    /// Compute the exact Halton jitter used for the current frame so Vulkan HW RT primary rays match CUDA G-Buffer!
+    pub fn current_frame_jitter(&self, cfg: AaaGiConfig) -> (f32, f32) {
+        if cfg.jitter_aa {
+            (halton(self.frame_idx + 1, 2) - 0.5, halton(self.frame_idx + 1, 3) - 0.5)
         } else {
-            svgf_raw_ms
+            (0.0, 0.0)
+        }
+    }
+
+    /// Stage 1 (HW RT): Shade G-Buffer from Vulkan HW RT primary hits (`shared_hit_out_ptr`).
+    pub fn hwrt_shade_gbuffer(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        shared_hit_out_ptr: u64,
+    ) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        let w = self.width;
+        let h = self.height;
+        let total = w * h;
+        let cur = self.frame_idx & 1;
+        let pcam = self.prev_cam.unwrap_or(*cam);
+        let (jx, jy) = self.current_frame_jitter(cfg);
+        let (pjx, pjy) = self.prev_jitter;
+        let (f_v, r_v, u_v, _, _, _, _, _) = cam_basis(cam, w, h);
+        let (_, _, _, pfu, pru, puu, pinv_w, pinv_h) = cam_basis(&pcam, w, h);
+        let w_i = w as i32;
+        let h_i = h as i32;
+        let ntex_i = self.num_textures as i32;
+        let grid_pix = LaunchConfig {
+            grid_dim: (div_ceil(total, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
         };
-        let total_ms = t_total_start.elapsed().as_secs_f64() * 1000.0;
+        unsafe {
+            let mut b = st.launch_builder(&kernels.fn_hwrt_shade_gbuf);
+            b.arg(&shared_hit_out_ptr)
+                .arg(&self.d_tlas_instances)
+                .arg(&self.d_blas_tri_isect)
+                .arg(&self.d_blas_tri_shade)
+                .arg(&self.d_mats)
+                .arg(&self.d_atlas_ar)
+                .arg(&self.d_atlas_nm)
+                .arg(&ntex_i)
+                .arg(&self.d_env)
+                .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                .arg(&f_v[0]).arg(&f_v[1]).arg(&f_v[2])
+                .arg(&r_v[0]).arg(&r_v[1]).arg(&r_v[2])
+                .arg(&u_v[0]).arg(&u_v[1]).arg(&u_v[2])
+                .arg(&pcam.pos[0]).arg(&pcam.pos[1]).arg(&pcam.pos[2])
+                .arg(&pfu[0]).arg(&pfu[1]).arg(&pfu[2])
+                .arg(&pru[0]).arg(&pru[1]).arg(&pru[2])
+                .arg(&puu[0]).arg(&puu[1]).arg(&puu[2])
+                .arg(&pinv_w).arg(&pinv_h)
+                .arg(&jx).arg(&jy).arg(&pjx).arg(&pjy)
+                .arg(&mut self.d_g_pos_t[cur])
+                .arg(&mut self.d_g_norm_r[cur])
+                .arg(&mut self.d_g_diff_alb)
+                .arg(&mut self.d_g_spec_alb)
+                .arg(&mut self.d_g_emit)
+                .arg(&mut self.d_g_mat_id[cur])
+                .arg(&mut self.d_g_motion)
+                .arg(&w_i).arg(&h_i);
+            b.launch(grid_pix)?;
+        }
+        Ok(())
+    }
+
+    /// Stage 2A (HW RT): ReSTIR DI Initial RIS -> emit `W*H` shadow rays into `shared_ray_in_ptr`.
+    pub fn hwrt_restir_init_emit(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        seed: u64,
+        shared_ray_in_ptr: u64,
+    ) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        let total = self.width * self.height;
+        let cur = self.frame_idx & 1;
+        let nem_i = self.num_emissives as i32;
+        let use_alias_i = if cfg.use_alias_table { 1i32 } else { 0i32 };
+        let use_restir_i = if cfg.use_restir { cfg.restir_mode as i32 } else { 0i32 };
+        let w_i = self.width as i32;
+        let h_i = self.height as i32;
+        let s1 = seed ^ ((self.frame_idx as u64).wrapping_mul(0x9E3779B97F4A7C15));
+        let grid_pix = LaunchConfig {
+            grid_dim: (div_ceil(total, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let separate_sun_i = if cfg.gi_mode == 6 { 1i32 } else { 0i32 };
+        unsafe {
+            let mut b = st.launch_builder(&kernels.fn_hwrt_restir_init_emit);
+            b.arg(&self.d_emissives)
+                .arg(&self.d_emissive_alias)
+                .arg(&nem_i).arg(&use_alias_i)
+                .arg(&self.d_env)
+                .arg(&self.d_g_pos_t[cur])
+                .arg(&self.d_g_norm_r[cur])
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&mut self.d_res_a_mid)
+                .arg(&mut self.d_res_b_mid)
+                .arg(&shared_ray_in_ptr)
+                .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                .arg(&w_i).arg(&h_i).arg(&use_restir_i).arg(&separate_sun_i).arg(&s1);
+            b.launch(grid_pix)?;
+        }
+        st.synchronize()
+    }
+
+    /// Stage 2S-A (HW RT): Emit dedicated jittered sun soft-shadow rays (`mode = 1` ClosestHit gives blocker distance!).
+    pub fn hwrt_sun_shadow_emit(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        seed: u64,
+        shared_ray_in_ptr: u64,
+    ) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        let total = self.width * self.height;
+        let cur = self.frame_idx & 1;
+        let w_i = self.width as i32;
+        let h_i = self.height as i32;
+        let s1 = seed ^ ((self.frame_idx as u64).wrapping_mul(0x9E3779B97F4A7C15));
+        let grid_pix = LaunchConfig {
+            grid_dim: (div_ceil(total, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut b = st.launch_builder(&kernels.fn_sun_shadow_emit);
+            b.arg(&self.d_env)
+                .arg(&self.d_g_pos_t[cur])
+                .arg(&self.d_g_norm_r[cur])
+                .arg(&mut self.d_sun_vis)
+                .arg(&shared_ray_in_ptr)
+                .arg(&w_i).arg(&h_i).arg(&s1);
+            b.launch(grid_pix)?;
+        }
+        st.synchronize()
+    }
+
+    /// Stage 2S-B (HW RT): Consume sun blocker hits from `shared_hit_out_ptr` -> `d_sun_vis`.
+    pub fn hwrt_sun_shadow_finish(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        shared_ray_in_ptr: u64,
+        shared_hit_out_ptr: u64,
+    ) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        let total = self.width * self.height;
+        let w_i = self.width as i32;
+        let h_i = self.height as i32;
+        let grid_pix = LaunchConfig {
+            grid_dim: (div_ceil(total, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut b = st.launch_builder(&kernels.fn_sun_shadow_finish);
+            b.arg(&shared_ray_in_ptr)
+                .arg(&shared_hit_out_ptr)
+                .arg(&mut self.d_sun_vis)
+                .arg(&w_i).arg(&h_i);
+            b.launch(grid_pix)?;
+        }
+        st.synchronize()
+    }
+
+    /// Stage 2B (HW RT): Consume HW RT shadow hits + temporal reuse + emit spatial + god-ray shadow rays (`3*W*H`)!
+    pub fn hwrt_restir_spatial_emit(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        seed: u64,
+        shared_hit_out_ptr: u64,
+        shared_ray_in_ptr: u64,
+    ) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        let total = self.width * self.height;
+        let cur = self.frame_idx & 1;
+        let prv = 1 - cur;
+        let has_prev = if self.prev_cam.is_some() { 1i32 } else { 0i32 };
+        let nem_i = self.num_emissives as i32;
+        let use_restir_i = if cfg.use_restir { cfg.restir_mode as i32 } else { 0i32 };
+        let w_i = self.width as i32;
+        let h_i = self.height as i32;
+        let s1 = seed ^ ((self.frame_idx as u64).wrapping_mul(0x9E3779B97F4A7C15));
+        let s2 = s1.wrapping_add(0xBF58476D1CE4E5B9);
+        let grid_pix = LaunchConfig {
+            grid_dim: (div_ceil(total, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut bf = st.launch_builder(&kernels.fn_hwrt_restir_init_finish);
+            bf.arg(&shared_hit_out_ptr)
+                .arg(&self.d_emissives).arg(&nem_i)
+                .arg(&self.d_env)
+                .arg(&self.d_g_pos_t[cur])
+                .arg(&self.d_g_norm_r[cur])
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&self.d_g_mat_id[cur])
+                .arg(&self.d_g_motion)
+                .arg(&self.d_g_pos_t[prv])
+                .arg(&self.d_g_norm_r[prv])
+                .arg(&self.d_g_mat_id[prv])
+                .arg(&self.d_res_a[prv])
+                .arg(&self.d_res_b[prv])
+                .arg(&mut self.d_res_a_mid)
+                .arg(&mut self.d_res_b_mid)
+                .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&use_restir_i).arg(&s1);
+            bf.launch(grid_pix)?;
+
+            let mut be = st.launch_builder(&kernels.fn_hwrt_restir_spatial_emit);
+            be.arg(&self.d_emissives).arg(&nem_i)
+                .arg(&self.d_env)
+                .arg(&self.d_g_pos_t[cur])
+                .arg(&self.d_g_norm_r[cur])
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&self.d_g_mat_id[cur])
+                .arg(&self.d_res_a_mid)
+                .arg(&self.d_res_b_mid)
+                .arg(&mut self.d_res_a[cur])
+                .arg(&mut self.d_res_b[cur])
+                .arg(&shared_ray_in_ptr)
+                .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                .arg(&w_i).arg(&h_i).arg(&use_restir_i).arg(&s2);
+            be.launch(grid_pix)?;
+        }
+        st.synchronize()
+    }
+
+    /// Stage 2C + 3 + 4A (HW RT): Finish Spatial ReSTIR + God-Rays -> Online Neural Training -> Pre-Pass -> Emit GI Bounce Rays!
+    /// Returns `(train_ms, ray_count_for_hwrt_dispatch)`.
+    pub fn hwrt_spatial_finish_train_and_emit_spec(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        seed: u64,
+        shared_hit_out_ptr: u64,
+        shared_ray_in_ptr: u64,
+    ) -> Result<(f64, u32), DriverError> {
+        let st = &eng.stream;
+        let total = self.width * self.height;
+        let cur = self.frame_idx & 1;
+        let nem_i = self.num_emissives as i32;
+        let dual_i = if cfg.dual_lobe { 1i32 } else { 0i32 };
+        let gi_mode_i = cfg.gi_mode as i32;
+        let w_i = self.width as i32;
+        let h_i = self.height as i32;
+        let blind_i = if cfg.blind_zero { 1i32 } else { 0i32 };
+        let max_lvls_i = cfg.max_hash_levels.clamp(1, HASH_LEVELS) as i32;
+        let use_nbsrf = cfg.gi_mode == 4 || cfg.gi_mode == 5 || cfg.gi_mode == 6;
+        let parity_i = (self.frame_idx & 1) as i32;
+        let s_gi = seed ^ ((self.frame_idx as u64).wrapping_mul(0x632BE59BD9B4E019));
+        let unc_mode_i = cfg.unc_mode as i32;
+        let null_ptr: u64 = 0;
+
+        let grid_pix = LaunchConfig {
+            grid_dim: (div_ceil(total, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+
+        unsafe {
+            let mut bf = st.launch_builder(&kernels.fn_hwrt_restir_spatial_finish);
+            bf.arg(&shared_hit_out_ptr)
+                .arg(&self.d_emissives).arg(&nem_i)
+                .arg(&self.d_env)
+                .arg(&self.d_g_pos_t[cur])
+                .arg(&self.d_g_norm_r[cur])
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&mut self.d_res_a[cur])
+                .arg(&mut self.d_res_b[cur])
+                .arg(&mut self.d_diff_raw)
+                .arg(&mut self.d_spec_raw);
+            if cfg.gi_mode == 6 {
+                bf.arg(&self.d_sun_vis).arg(&mut self.d_direct_diff).arg(&mut self.d_vol_shaft);
+            } else {
+                bf.arg(&null_ptr).arg(&null_ptr).arg(&null_ptr);
+            }
+            bf.arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                .arg(&w_i).arg(&h_i).arg(&dual_i).arg(&gi_mode_i);
+            bf.launch(grid_pix)?;
+        }
+
+        let t_tr = Instant::now();
+        self.run_online_training(eng, kernels, cam, cfg, seed)?;
+        if cfg.profile_stages { st.synchronize()?; }
+        let train_ms = if cfg.profile_stages { t_tr.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
+
+        if cfg.gi_mode == 4 || cfg.gi_mode == 6 {
+            st.memset_zeros(&mut self.d_adaptive_stats)?;
+        }
+
+        let mut dispatch_rays = 0u32;
+        unsafe {
+            if cfg.gi_mode == 6 {
+                st.memset_zeros(&mut self.d_cv_count)?;
+                let mut bp = st.launch_builder(&kernels.fn_nb_pre_dual_unc);
+                bp.arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_nb_params_ema)
+                    .arg(&self.d_world_box)
+                    .arg(&mut self.d_nbsrf_diff_pred_unc)
+                    .arg(&mut self.d_nbsrf_spec_pred_unc)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&blind_i).arg(&max_lvls_i);
+                bp.launch(grid_pix)?;
+
+                let max_cv_i = self.max_cv_rays as i32;
+                let mut bem = st.launch_builder(&kernels.fn_cv_emit_rays);
+                bem.arg(&self.d_env)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_nbsrf_diff_pred_unc)
+                    .arg(&self.d_nbsrf_spec_pred_unc)
+                    .arg(&mut self.d_diff_raw)
+                    .arg(&mut self.d_spec_raw)
+                    .arg(&shared_ray_in_ptr)
+                    .arg(&mut self.d_cv_meta_w_p)
+                    .arg(&mut self.d_cv_lhat_pdf)
+                    .arg(&mut self.d_cv_pix_kind)
+                    .arg(&mut self.d_cv_count)
+                    .arg(&mut self.d_adaptive_stats)
+                    .arg(&cfg.tau_unc).arg(&unc_mode_i)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&s_gi);
+                bem.launch(grid_pix)?;
+                dispatch_rays = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as u32;
+            } else {
+                if use_nbsrf && cfg.use_nrc {
+                    let mut bp = st.launch_builder(&kernels.fn_nb_pre_spec_unc);
+                    bp.arg(&self.d_g_pos_t[cur])
+                        .arg(&self.d_g_norm_r[cur])
+                        .arg(&self.d_g_spec_alb)
+                        .arg(&self.d_nb_params_ema)
+                        .arg(&self.d_world_box)
+                        .arg(&mut self.d_nbsrf_spec_pred_unc)
+                        .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                        .arg(&w_i).arg(&h_i).arg(&blind_i).arg(&max_lvls_i);
+                    bp.launch(grid_pix)?;
+                }
+
+                let mut be = st.launch_builder(&kernels.fn_hwrt_gi_emit_spec);
+                be.arg(&self.d_env)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&mut self.d_spec_raw)
+                    .arg(&mut self.d_q_diff_geom)
+                    .arg(&mut self.d_q_diff_thru)
+                    .arg(&mut self.d_q_spec_geom)
+                    .arg(&mut self.d_q_spec_pix_map)
+                    .arg(&shared_ray_in_ptr)
+                    .arg(&mut self.d_spec_ray_w_pdf);
+                if use_nbsrf && cfg.use_nrc {
+                    be.arg(&self.d_nbsrf_spec_pred_unc).arg(&mut self.d_adaptive_stats);
+                } else {
+                    be.arg(&null_ptr).arg(&null_ptr);
+                }
+                be.arg(&cfg.tau_unc).arg(&unc_mode_i)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&gi_mode_i).arg(&dual_i).arg(&parity_i).arg(&s_gi);
+                be.launch(grid_pix)?;
+                if cfg.gi_mode == 2 || cfg.gi_mode == 4 || cfg.gi_mode == 5 {
+                    dispatch_rays = self.half_total as u32;
+                }
+            }
+        }
+        st.synchronize()?;
+        Ok((train_ms, dispatch_rays))
+    }
+
+    /// Stage 4B + 5 (HW RT): Consume HW RT GI Hits -> Dual-Head N-BSRF Bounce Eval -> PCSS Direct + Dual SVGF -> Composite!
+    pub fn hwrt_finish_spec_and_composite(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        seed: u64,
+        shared_ray_in_ptr: u64,
+        shared_hit_out_ptr: u64,
+        ext_rgba8_dev_ptr: u64,
+        readback_hdr: bool,
+    ) -> Result<(Vec<f32>, f64, f64, u32, u32, u32, u32), DriverError> {
+        let st = &eng.stream;
+        let cur = self.frame_idx & 1;
+        let prv = 1 - cur;
+        let has_prev = if self.prev_cam.is_some() { 1i32 } else { 0i32 };
+        let (jx, jy) = self.current_frame_jitter(cfg);
+        let nem_i = self.num_emissives as i32;
+        let use_alias_i = if cfg.use_alias_table { 1i32 } else { 0i32 };
+        let ntex_i = self.num_textures as i32;
+        let half_i = self.half_total as i32;
+        let blind_i = if cfg.blind_zero { 1i32 } else { 0i32 };
+        let max_lvls_i = cfg.max_hash_levels.clamp(1, HASH_LEVELS) as i32;
+        let use_nbsrf = cfg.gi_mode == 4 || cfg.gi_mode == 5 || cfg.gi_mode == 6;
+        let s_gi = seed ^ ((self.frame_idx as u64).wrapping_mul(0x632BE59BD9B4E019));
+
+        let grid_half = LaunchConfig {
+            grid_dim: (div_ceil(self.half_total, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let grid_wmma_half = LaunchConfig {
+            grid_dim: (div_ceil(self.half_total, 128), 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+
+        let t_ev = Instant::now();
+        unsafe {
+            if cfg.gi_mode == 6 {
+                let max_cv_i = self.max_cv_rays as i32;
+                let cv_n = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as usize;
+                if cv_n > 0 {
+                    let grid_cv = LaunchConfig {
+                        grid_dim: (div_ceil(cv_n, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut bsh = st.launch_builder(&kernels.fn_cv_shade_hits);
+                    bsh.arg(&shared_ray_in_ptr)
+                        .arg(&shared_hit_out_ptr)
+                        .arg(&self.d_cv_meta_w_p)
+                        .arg(&self.d_cv_lhat_pdf)
+                        .arg(&self.d_cv_pix_kind)
+                        .arg(&self.d_cv_count)
+                        .arg(&self.d_tlas_nodes)
+                        .arg(&self.d_tlas_instances)
+                        .arg(&self.d_blas_nodes)
+                        .arg(&self.d_blas_tri_isect)
+                        .arg(&self.d_blas_tri_shade)
+                        .arg(&self.d_mats)
+                        .arg(&self.d_atlas_ar)
+                        .arg(&self.d_atlas_nm)
+                        .arg(&ntex_i)
+                        .arg(&self.d_emissives)
+                        .arg(&self.d_emissive_alias)
+                        .arg(&nem_i).arg(&use_alias_i)
+                        .arg(&self.d_env)
+                        .arg(&self.d_g_diff_alb)
+                        .arg(&self.d_g_spec_alb)
+                        .arg(&mut self.d_diff_raw)
+                        .arg(&mut self.d_spec_raw)
+                        .arg(&mut self.d_q_cv_geom)
+                        .arg(&mut self.d_q_cv_thru)
+                        .arg(&max_cv_i).arg(&s_gi);
+                    bsh.launch(grid_cv)?;
+
+                    if cfg.use_nrc {
+                        let mut bev = st.launch_builder(&kernels.fn_nb_eval_cv_bounce);
+                        bev.arg(&self.d_q_cv_geom)
+                            .arg(&self.d_q_cv_thru)
+                            .arg(&self.d_cv_pix_kind)
+                            .arg(&self.d_cv_count)
+                            .arg(&self.d_nb_params_ema)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_diff_raw)
+                            .arg(&mut self.d_spec_raw)
+                            .arg(&max_cv_i).arg(&blind_i).arg(&max_lvls_i);
+                        bev.launch(grid_cv)?;
+                    }
+                }
+            } else if cfg.gi_mode == 2 || cfg.gi_mode == 4 || cfg.gi_mode == 5 {
+                let mut bf = st.launch_builder(&kernels.fn_hwrt_gi_finish_spec);
+                bf.arg(&shared_ray_in_ptr)
+                    .arg(&shared_hit_out_ptr)
+                    .arg(&self.d_spec_ray_w_pdf)
+                    .arg(&self.d_q_spec_pix_map)
+                    .arg(&self.d_tlas_nodes)
+                    .arg(&self.d_tlas_instances)
+                    .arg(&self.d_blas_nodes)
+                    .arg(&self.d_blas_tri_isect)
+                    .arg(&self.d_blas_tri_shade)
+                    .arg(&self.d_mats)
+                    .arg(&self.d_atlas_ar)
+                    .arg(&self.d_atlas_nm)
+                    .arg(&ntex_i)
+                    .arg(&self.d_emissives)
+                    .arg(&self.d_emissive_alias)
+                    .arg(&nem_i).arg(&use_alias_i)
+                    .arg(&self.d_env)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&mut self.d_spec_raw)
+                    .arg(&mut self.d_q_spec_geom)
+                    .arg(&mut self.d_q_spec_thru)
+                    .arg(&half_i).arg(&s_gi);
+                bf.launch(grid_half)?;
+
+                if cfg.use_nrc {
+                    if use_nbsrf {
+                        let mut be = st.launch_builder(&kernels.fn_nb_eval_bounce);
+                        be.arg(&self.d_q_spec_geom)
+                            .arg(&self.d_q_spec_thru)
+                            .arg(&self.d_q_spec_pix_map)
+                            .arg(&self.d_nb_params_ema)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_spec_raw)
+                            .arg(&half_i).arg(&blind_i).arg(&max_lvls_i);
+                        be.launch(grid_half)?;
+                    } else if cfg.use_fp16_wmma {
+                        let mut be = st.launch_builder(&kernels.fn_eval_wmma);
+                        be.arg(&self.d_q_spec_geom)
+                            .arg(&self.d_q_spec_thru)
+                            .arg(&self.d_q_spec_pix_map)
+                            .arg(&self.d_params_ema)
+                            .arg(&self.d_mlp_ema_f16_t)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_spec_raw)
+                            .arg(&half_i).arg(&blind_i).arg(&max_lvls_i);
+                        be.launch(grid_wmma_half)?;
+                    } else {
+                        let mut be = st.launch_builder(&kernels.fn_eval_fp32);
+                        be.arg(&self.d_q_spec_geom)
+                            .arg(&self.d_q_spec_thru)
+                            .arg(&self.d_q_spec_pix_map)
+                            .arg(&self.d_params_ema)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_spec_raw)
+                            .arg(&half_i).arg(&blind_i).arg(&max_lvls_i);
+                        be.launch(grid_half)?;
+                    }
+                }
+            }
+        }
+        if cfg.profile_stages { st.synchronize()?; }
+        let mut eval_ms = if cfg.profile_stages { t_ev.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
+
+        let (svgf_ms, extra_nrc_ms) = self.run_svgf_and_composite(
+            eng,
+            kernels,
+            cfg,
+            cur,
+            prv,
+            has_prev,
+            ext_rgba8_dev_ptr,
+        )?;
+        eval_ms += extra_nrc_ms;
 
         self.prev_cam = Some(*cam);
         self.prev_jitter = (jx, jy);
         self.frame_idx += 1;
 
+        let (skipped, traced, diff_sk, diff_tr) = if cfg.gi_mode == 4 || cfg.gi_mode == 6 {
+            let v = st.clone_dtoh(&self.d_adaptive_stats)?;
+            (v[0], v[1], v[2], v[3])
+        } else {
+            (0, 0, 0, 0)
+        };
         let hdr = if readback_hdr {
             st.clone_dtoh(&self.d_out_rgb)?
         } else {
             Vec::new()
         };
-
-        Ok(AaaFrameResult {
-            hdr,
-            width: w,
-            height: h,
-            gbuf_ms,
-            restir_ms,
-            nrc_train_ms,
-            nrc_eval_ms,
-            svgf_ms: if prof { (total_ms - gbuf_ms - restir_ms - nrc_train_ms - nrc_eval_ms).max(0.0) } else { svgf_ms },
-            total_ms,
-        })
+        Ok((hdr, eval_ms, svgf_ms, skipped, traced, diff_sk, diff_tr))
     }
 
     pub fn render_frame(
@@ -1193,8 +2419,8 @@ impl CudaAaaGiWorkspace {
         let h_i = h as i32;
         let mb_i = max_bounces as i32;
 
-        // Batch in chunks of <= 16 spp per kernel launch so Windows WDDM TDR never triggers on 512-spp 720p!
-        let chunk = 16usize;
+        // Batch in small chunks per kernel launch so Windows WDDM TDR (<2s) never triggers on 512-spp 720p Crytek Sponza!
+        let chunk = if total >= 400_000 { 4usize } else { 16usize };
         let t0 = Instant::now();
         if spp <= chunk {
             let spp_i = spp as i32;

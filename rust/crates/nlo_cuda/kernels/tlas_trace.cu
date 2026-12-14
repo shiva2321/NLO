@@ -225,15 +225,36 @@ __device__ void resolve_textured_pbr(
 }
 
 __inline__ __device__ f3 eval_env_sky_base(f3 d, const float* __restrict__ env) {
-    float t = fminf(fmaxf(d.y * 0.5f + 0.5f, 0.0f), 1.0f);
-    t = powf(t, 0.65f);
+    float dy = fmaxf(d.y, 0.0f);
+    // Physically-inspired Rayleigh zenith-to-horizon scattering + warm horizon haze
+    float t_ray = powf(fminf(fmaxf(d.y * 0.5f + 0.5f, 0.0f), 1.0f), 0.62f);
     f3 hor = mk3(env[8], env[9], env[10]);
     f3 zen = mk3(env[11], env[12], env[13]);
-    return mk3(
-        hor.x + (zen.x - hor.x) * t,
-        hor.y + (zen.y - hor.y) * t,
-        hor.z + (zen.z - hor.z) * t
+    f3 col = mk3(
+        hor.x + (zen.x - hor.x) * t_ray,
+        hor.y + (zen.y - hor.y) * t_ray,
+        hor.z + (zen.z - hor.z) * t_ray
     );
+    // Forward Mie solar aureole halo around the sun disk (only when sun is active)
+    float sun_sum = env[4] + env[5] + env[6];
+    if (sun_sum > 1e-4f) {
+        f3 sdir = mk3(env[0], env[1], env[2]);
+        float cos_s = fmaxf(dot3(d, sdir), 0.0f);
+        float mie_broad = powf(cos_s, 8.0f) * 0.032f;
+        float mie_aureole = powf(cos_s, 48.0f) * 0.14f;
+        float horizon_glow = expf(-dy * 6.0f) * (0.04f + 0.08f * cos_s * cos_s);
+        float w_mie = mie_broad + mie_aureole + horizon_glow;
+        col.x += env[4] * w_mie;
+        col.y += env[5] * w_mie;
+        col.z += env[6] * w_mie;
+    }
+    return col;
+}
+
+__inline__ __device__ float hg_phase(float cos_theta, float g) {
+    float g2 = g * g;
+    float denom = fmaxf(1.0f + g2 - 2.0f * g * cos_theta, 1e-4f);
+    return (1.0f - g2) / (12.5663706f * denom * sqrtf(denom));
 }
 
 __inline__ __device__ f3 eval_env_sky_full(f3 d, const float* __restrict__ env) {
@@ -539,6 +560,49 @@ __device__ bool tlas_occluded(
     return false;
 }
 
+// Stratified Shadowed Volumetric Sun God-Rays (Henyey-Greenstein Mie forward scattering).
+// Mathematically identical unbiased expectation between real-time (2 steps + SVGF) and 512-spp MC (4 steps)!
+__device__ f3 eval_volumetric_sun_shafts(
+    f3 ro, f3 rd, float t_hit, const float* __restrict__ env,
+    unsigned long long* rng, int n_steps,
+    const float* __restrict__ tlas_nodes,
+    const float* __restrict__ tlas_instances,
+    const float* __restrict__ blas_nodes,
+    const float* __restrict__ blas_tri_isect
+) {
+    float fog_t = env[7];
+    float sun_sum = env[4] + env[5] + env[6];
+    if (fog_t <= 1e-4f || sun_sum <= 1e-4f || n_steps <= 0) {
+        return mk3(0.0f, 0.0f, 0.0f);
+    }
+    float t_max = fminf(t_hit, 28.0f);
+    if (t_max <= 0.05f) return mk3(0.0f, 0.0f, 0.0f);
+
+    f3 sdir = mk3(env[0], env[1], env[2]);
+    f3 srad = mk3(env[4], env[5], env[6]);
+    f3 sig_s = mk3(env[15], env[16], env[17]);
+    float g = fminf(fmaxf(env[14], 0.0f), 0.82f);
+    float phase = hg_phase(dot3(rd, sdir), g);
+    // Physically scaled sun-disk solid-angle factor * Mie phase
+    float sun_sa = 6.283185307f * fmaxf(1.0f - env[3], 1e-5f);
+    float coeff = phase * sun_sa * 4.5f;
+    float dt = t_max / (float)n_steps;
+
+    f3 acc = mk3(0.0f, 0.0f, 0.0f);
+    for (int i = 0; i < n_steps; ++i) {
+        float s = ((float)i + rng_f32(rng)) * dt;
+        f3 ps = add3(ro, mul3(rd, s));
+        if (!tlas_occluded(ps, sdir, FLT_BIG, tlas_nodes, tlas_instances, blas_nodes, blas_tri_isect)) {
+            float tr = expf(-fog_t * s);
+            float w = tr * dt * coeff;
+            acc.x += w * sig_s.x * srad.x;
+            acc.y += w * sig_s.y * srad.y;
+            acc.z += w * sig_s.z * srad.z;
+        }
+    }
+    return acc;
+}
+
 // ---- Split Diffuse + GGX Specular BSDF ----
 
 __inline__ __device__ float ggx_d_f(float ndoth, float alpha2) {
@@ -580,10 +644,16 @@ __device__ void eval_bsdf_split(
         float gv = ggx_g1_f(ndotwo, alpha2) * ggx_g1_f(ndotwi, alpha2);
         float om = 1.0f - widoth;
         float f_sch = om * om * om * om * om;
+        // Turquin (2019) Multiple-Scattering GGX Energy Compensation (eliminates rough-metal darkening!)
+        float e_ss = fminf(fmaxf(1.0f - 0.36f * rough * (1.0f - 0.45f * ndotwo), 0.38f), 1.0f);
+        float ms_k = (1.0f - e_ss) / e_ss;
         float sc = (w_s * dv * gv) / fmaxf(4.0f * ndotwo, 1e-5f);
-        fcs.x = sc * (spec_alb.x + (1.0f - spec_alb.x) * f_sch);
-        fcs.y = sc * (spec_alb.y + (1.0f - spec_alb.y) * f_sch);
-        fcs.z = sc * (spec_alb.z + (1.0f - spec_alb.z) * f_sch);
+        float fx0 = spec_alb.x + (1.0f - spec_alb.x) * f_sch;
+        float fy0 = spec_alb.y + (1.0f - spec_alb.y) * f_sch;
+        float fz0 = spec_alb.z + (1.0f - spec_alb.z) * f_sch;
+        fcs.x = sc * fx0 * fminf(1.0f + spec_alb.x * ms_k, 1.85f);
+        fcs.y = sc * fy0 * fminf(1.0f + spec_alb.y * ms_k, 1.85f);
+        fcs.z = sc * fz0 * fminf(1.0f + spec_alb.z * ms_k, 1.85f);
         float pdf_spec = (dv * ndoth) / fmaxf(4.0f * wodoth, 1e-6f);
         pdf += w_s * pdf_spec;
     }
@@ -591,10 +661,10 @@ __device__ void eval_bsdf_split(
     *pdf_out = pdf;
 }
 
-__device__ bool sample_bsdf_full(
+__device__ bool sample_bsdf_full_split(
     f3 alb, f3 spec_alb, float rough, float spec_frac,
     f3 n, f3 wo, unsigned long long* rng,
-    f3* wi_out, float* pdf_out, f3* weight_out
+    f3* wi_out, float* pdf_out, f3* weight_out, float* spec_share_out
 ) {
     f3 tx, bx;
     onb_f(n, &tx, &bx);
@@ -619,8 +689,19 @@ __device__ bool sample_bsdf_full(
     f3 fcd, fcs; float pdf;
     eval_bsdf_split(alb, spec_alb, rough, spec_frac, n, wo, wi, &fcd, &fcs, &pdf);
     if (pdf <= 1e-7f) return false;
+    float ld = lum3(fcd), ls = lum3(fcs);
+    *spec_share_out = ls / fmaxf(ld + ls, 1e-7f);
     *wi_out = wi; *pdf_out = pdf; *weight_out = mul3(add3(fcd, fcs), 1.0f / pdf);
     return true;
+}
+
+__device__ bool sample_bsdf_full(
+    f3 alb, f3 spec_alb, float rough, float spec_frac,
+    f3 n, f3 wo, unsigned long long* rng,
+    f3* wi_out, float* pdf_out, f3* weight_out
+) {
+    float dummy_rs = 0.0f;
+    return sample_bsdf_full_split(alb, spec_alb, rough, spec_frac, n, wo, rng, wi_out, pdf_out, weight_out, &dummy_rs);
 }
 
 // Pure GGX Specular Lobe sampler (used in gi_mode = 2 SplitLobe!)
@@ -654,14 +735,20 @@ __device__ bool sample_ggx_spec_only(
     if (pdf_spec <= 1e-7f) return false;
     float om = 1.0f - widoth;
     float f_sch = om * om * om * om * om;
-    // Exact fc_spec / pdf_spec = spec_frac * F * G * (wo.h) / (n.wo * n.h)
+    // Turquin (2019) Multiple-Scattering GGX Energy Compensation (exact parity with eval_bsdf_split!)
+    float e_ss = fminf(fmaxf(1.0f - 0.36f * rough * (1.0f - 0.45f * ndotwo), 0.38f), 1.0f);
+    float ms_k = (1.0f - e_ss) / e_ss;
+    // Exact fc_spec / pdf_spec = spec_frac * F_ms * G * (wo.h) / (n.wo * n.h)
     float sc = fminf((spec_frac * gv * wodoth) / fmaxf(ndotwo * ndoth, 1e-5f), 4.0f);
+    float fx0 = spec_alb.x + (1.0f - spec_alb.x) * f_sch;
+    float fy0 = spec_alb.y + (1.0f - spec_alb.y) * f_sch;
+    float fz0 = spec_alb.z + (1.0f - spec_alb.z) * f_sch;
     *wi_out = wi;
     *pdf_spec_out = pdf_spec;
     *spec_weight_out = mk3(
-        sc * (spec_alb.x + (1.0f - spec_alb.x) * f_sch),
-        sc * (spec_alb.y + (1.0f - spec_alb.y) * f_sch),
-        sc * (spec_alb.z + (1.0f - spec_alb.z) * f_sch)
+        sc * fx0 * fminf(1.0f + spec_alb.x * ms_k, 1.85f),
+        sc * fy0 * fminf(1.0f + spec_alb.y * ms_k, 1.85f),
+        sc * fz0 * fminf(1.0f + spec_alb.z * ms_k, 1.85f)
     );
     return true;
 }
@@ -775,14 +862,14 @@ __inline__ __device__ f3 eff_albedo_pbr(f3 alb, f3 spec_alb, float sf) {
 
 __inline__ __device__ void write_soa_q(
     float* q_geom, float* q_thru, int stride, int idx,
-    f3 pos, f3 wo, f3 n, f3 alb, float rough, f3 thru
+    f3 pos, f3 wo, f3 n, f3 alb, float rough, float spec_frac, f3 thru
 ) {
     q_geom[0 * stride + idx] = pos.x; q_geom[1 * stride + idx] = pos.y; q_geom[2 * stride + idx] = pos.z;
     q_geom[3 * stride + idx] = wo.x;  q_geom[4 * stride + idx] = wo.y;  q_geom[5 * stride + idx] = wo.z;
     q_geom[6 * stride + idx] = n.x;   q_geom[7 * stride + idx] = n.y;   q_geom[8 * stride + idx] = n.z;
     q_geom[9 * stride + idx] = alb.x; q_geom[10 * stride + idx] = alb.y; q_geom[11 * stride + idx] = alb.z;
     q_geom[12 * stride + idx] = rough;
-    q_geom[13 * stride + idx] = 0.0f;
+    q_geom[13 * stride + idx] = spec_frac;
     q_geom[14 * stride + idx] = fabsf(dot3(n, wo));
     q_geom[15 * stride + idx] = 1.0f;
     q_thru[0 * stride + idx] = thru.x;
@@ -897,7 +984,7 @@ extern "C" __global__ void tlas_restir_initial_kernel(
     float4* __restrict__ res_a_mid,
     float4* __restrict__ res_b_mid,
     float cx, float cy, float cz,
-    int W, int H, int has_prev, int use_restir, unsigned long long seed
+    int W, int H, int has_prev, int use_restir, int separate_sun, unsigned long long seed
 ) {
     int pix = blockIdx.x * blockDim.x + threadIdx.x;
     int total = W * H;
@@ -911,7 +998,7 @@ extern "C" __global__ void tlas_restir_initial_kernel(
     }
 
     bool has_sun = (env[4] + env[5] + env[6]) > 1e-4f;
-    if (num_emit <= 0 && !has_sun) {
+    if (num_emit <= 0 && (!has_sun || separate_sun != 0)) {
         res_a_mid[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         res_b_mid[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         return;
@@ -935,7 +1022,7 @@ extern "C" __global__ void tlas_restir_initial_kernel(
     unsigned int r_code = 0U;
     float r_u = 0.0f, r_v = 0.0f, r_w_sum = 0.0f, r_phat = 0.0f, r_M = 0.0f;
 
-    float p_sun_prob = (has_sun && num_emit > 0) ? 0.35f : (has_sun ? 1.0f : 0.0f);
+    float p_sun_prob = (has_sun && separate_sun == 0) ? (num_emit > 0 ? 0.35f : 1.0f) : 0.0f;
     const int M_CAND = use_restir ? 8 : 1;
     for (int k = 0; k < M_CAND; ++k) {
         int ltype = (rng_f32(&rng) < p_sun_prob) ? 2 : 1;
@@ -1044,6 +1131,9 @@ extern "C" __global__ void tlas_restir_spatial_kernel(
     float4* __restrict__ res_b_out,
     float4* __restrict__ diff_irrad_out,
     float4* __restrict__ spec_irrad_out,
+    const float4* __restrict__ sun_vis_in,
+    float4* __restrict__ direct_diff_out,
+    float4* __restrict__ vol_shaft_out,
     float cx, float cy, float cz,
     int W, int H, int use_restir, int dual_lobe, int gi_mode, unsigned long long seed
 ) {
@@ -1057,6 +1147,8 @@ extern "C" __global__ void tlas_restir_spatial_kernel(
         res_b_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         diff_irrad_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         spec_irrad_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (direct_diff_out != nullptr) direct_diff_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (vol_shaft_out != nullptr) vol_shaft_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
 
@@ -1143,9 +1235,9 @@ extern "C" __global__ void tlas_restir_spatial_kernel(
             float sc = W_fin * t_med * t_cam;
             direct_diff = mul3(rd_c, sc);
             float w_mis_s = 1.0f;
-            if (gi_mode == 2 && sf > 0.15f && rough < 0.48f) {
+            if ((gi_mode == 2 || gi_mode == 4 || gi_mode == 5 || gi_mode == 6) && sf > 0.15f && rough < 0.48f) {
                 bool has_sun = (env[4] + env[5] + env[6]) > 1e-4f;
-                float p_sun = (has_sun && num_emit > 0) ? 0.35f : (has_sun ? 1.0f : 0.0f);
+                float p_sun = (has_sun && sun_vis_in == nullptr) ? (num_emit > 0 ? 0.35f : 1.0f) : 0.0f;
                 float p_mix = (lt == 2) ? (fmaxf(p_sun, 1e-4f) * apdf) : (fmaxf(1.0f - p_sun, 1e-4f) * apdf);
                 f3 h = norm3(add3(wo, wi));
                 float ndoth = fmaxf(dot3(norm, h), 0.0f);
@@ -1158,6 +1250,44 @@ extern "C" __global__ void tlas_restir_spatial_kernel(
         }
     }
 
+    // Dedicated soft-disk directional sun lighting + blocker penumbra distance (when gi_mode == 6)
+    float sun_blk = 0.0f;
+    if (sun_vis_in != nullptr && (env[4] + env[5] + env[6]) > 1e-4f) {
+        float4 sv = sun_vis_in[pix];
+        sun_blk = fmaxf(sv.y, 0.0f);
+        if (sv.x > 0.5f) {
+            f3 rd_s, rs_s, wi_s; float d_s, ap_s;
+            eval_light_candidate_split(pos, norm, wo, alb, spec_alb, rough, sf, 2, 0, sv.z, sv.w, emissives, num_emit, env, &rd_s, &rs_s, &wi_s, &d_s, &ap_s);
+            float fog_t = env[7];
+            float t_cam = (fog_t > 1e-6f) ? expf(-fog_t * pt.w) : 1.0f;
+            float inv_p = t_cam / fmaxf(ap_s, 1e-4f);
+            direct_diff = add3(direct_diff, mul3(rd_s, inv_p));
+            float w_mis_s = 1.0f;
+            if (sf > 0.15f && rough < 0.48f) {
+                f3 h = norm3(add3(wo, wi_s));
+                float ndoth = fmaxf(dot3(norm, h), 0.0f);
+                float wodoth = fmaxf(dot3(wo, h), 1e-4f);
+                float alpha = fminf(fmaxf(rough * rough, 0.012f), 1.0f);
+                float pdf_sp = (ggx_d_f(ndoth, alpha * alpha) * ndoth) / fmaxf(4.0f * wodoth, 1e-6f);
+                w_mis_s = (ap_s * ap_s) / fmaxf(ap_s * ap_s + pdf_sp * pdf_sp, 1e-12f);
+            }
+            direct_spec = add3(direct_spec, mul3(rs_s, inv_p * w_mis_s));
+        }
+    }
+
+    // Shadowed volumetric sun god-rays (4 stratified steps -> isolated cleanly when vol_shaft_out != nullptr)
+    f3 cam_o = mk3(cx, cy, cz);
+    f3 ray_d = mul3(wo, -1.0f);
+    f3 godray = eval_volumetric_sun_shafts(
+        cam_o, ray_d, pt.w, env, &rng, 4,
+        tlas_nodes, tlas_instances, blas_nodes, blas_tri_isect
+    );
+    if (vol_shaft_out != nullptr) {
+        vol_shaft_out[pix] = make_float4(godray.x, godray.y, godray.z, 1.0f);
+    } else {
+        direct_diff = add3(direct_diff, godray);
+    }
+
     res_a_out[pix] = make_float4(__uint_as_float(r_code), r_u, r_v, W_fin);
     res_b_out[pix] = make_float4(r_phat, fminf(r_M, 20.0f), 0.0f, 0.0f);
 
@@ -1165,13 +1295,23 @@ extern "C" __global__ void tlas_restir_spatial_kernel(
         float wd = 1.0f - sf;
         float dk0 = fmaxf(alb.x * wd, 0.03f), dk1 = fmaxf(alb.y * wd, 0.03f), dk2 = fmaxf(alb.z * wd, 0.03f);
         float sk0 = fmaxf(spec_alb.x * sf, 0.03f), sk1 = fmaxf(spec_alb.y * sf, 0.03f), sk2 = fmaxf(spec_alb.z * sf, 0.03f);
-        diff_irrad_out[pix] = make_float4(direct_diff.x / dk0, direct_diff.y / dk1, direct_diff.z / dk2, 1.0f);
+        if (direct_diff_out != nullptr) {
+            direct_diff_out[pix] = make_float4(direct_diff.x / dk0, direct_diff.y / dk1, direct_diff.z / dk2, sun_blk);
+            diff_irrad_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+        } else {
+            diff_irrad_out[pix] = make_float4(direct_diff.x / dk0, direct_diff.y / dk1, direct_diff.z / dk2, 1.0f);
+        }
         spec_irrad_out[pix] = make_float4(direct_spec.x / sk0, direct_spec.y / sk1, direct_spec.z / sk2, 1.0f);
     } else {
         f3 eff = eff_albedo_pbr(alb, spec_alb, sf);
         float d0 = fmaxf(eff.x, 0.05f), d1 = fmaxf(eff.y, 0.05f), d2 = fmaxf(eff.z, 0.05f);
         f3 tot = add3(direct_diff, direct_spec);
-        diff_irrad_out[pix] = make_float4(tot.x / d0, tot.y / d1, tot.z / d2, 1.0f);
+        if (direct_diff_out != nullptr) {
+            direct_diff_out[pix] = make_float4(tot.x / d0, tot.y / d1, tot.z / d2, sun_blk);
+            diff_irrad_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+        } else {
+            diff_irrad_out[pix] = make_float4(tot.x / d0, tot.y / d1, tot.z / d2, 1.0f);
+        }
         spec_irrad_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 }
@@ -1242,6 +1382,9 @@ extern "C" __global__ void tlas_gi_query_kernel(
     float* __restrict__ q_spec_geom,      // compact half-res stride = H * ((W+1)/2)
     float* __restrict__ q_spec_thru,
     int*   __restrict__ q_spec_pix_map,   // maps half_idx -> full pix
+    const float4* __restrict__ nbsrf_spec_pred_unc, // optional (nullptr outside gi_mode 4/5): (L_spec_rgb, sigma_spec)
+    unsigned int* __restrict__ adaptive_stats,      // optional [2]: [0]=skipped_glossy, [1]=traced_glossy
+    float tau_unc, int unc_mode,          // unc_mode: 0=learned sigma, 2=random drop @ prob=tau_unc
     float cx, float cy, float cz,
     int W, int H, int gi_mode, int dual_lobe, int frame_parity, unsigned long long seed
 ) {
@@ -1289,11 +1432,11 @@ extern "C" __global__ void tlas_gi_query_kernel(
         if (dual_lobe) {
             float dk0 = fmaxf(alb.x * wd, 0.03f), dk1 = fmaxf(alb.y * wd, 0.03f), dk2 = fmaxf(alb.z * wd, 0.03f);
             f3 thru = mk3(t_cam / dk0, t_cam / dk1, t_cam / dk2);
-            write_soa_q(q_diff_geom, q_diff_thru, total, pix, pos, wo, norm, eff, rough, thru);
+            write_soa_q(q_diff_geom, q_diff_thru, total, pix, pos, wo, norm, eff, rough, sf, thru);
         } else {
             float d0 = fmaxf(eff.x, 0.05f), d1 = fmaxf(eff.y, 0.05f), d2 = fmaxf(eff.z, 0.05f);
             f3 thru = mk3(t_cam / d0, t_cam / d1, t_cam / d2);
-            write_soa_q(q_diff_geom, q_diff_thru, total, pix, pos, wo, norm, eff, rough, thru);
+            write_soa_q(q_diff_geom, q_diff_thru, total, pix, pos, wo, norm, eff, rough, sf, thru);
         }
         return;
     }
@@ -1301,19 +1444,19 @@ extern "C" __global__ void tlas_gi_query_kernel(
     unsigned long long rng;
     pcg_init(seed ^ 0xA5A55A5AULL, (unsigned long long)pix + 31ULL, &rng);
 
-    // Mode 2: SplitLobe — ZERO diffuse indirect rays + Half-Res Checkerboard Glossy Ray on glossy surfaces!
-    if (gi_mode == 2) {
+    // Modes 2 (Single-Head SplitLobe), 4 (N-BSRF Uncertainty-Guided Adaptive), 5 (N-BSRF Full Half-Res Specular)
+    if (gi_mode == 2 || gi_mode == 4 || gi_mode == 5) {
         bool is_glossy = (sf > 0.15f && rough < 0.48f);
         float dk0 = fmaxf(alb.x * wd, 0.03f), dk1 = fmaxf(alb.y * wd, 0.03f), dk2 = fmaxf(alb.z * wd, 0.03f);
         float sk0 = fmaxf(spec_alb.x * sf, 0.03f), sk1 = fmaxf(spec_alb.y * sf, 0.03f), sk2 = fmaxf(spec_alb.z * sf, 0.03f);
 
-        // Diffuse indirect: ALWAYS 0 screen rays via Hash-NRC!
+        // Diffuse indirect: ALWAYS 0 screen rays via neural diffuse head!
         if (!is_glossy) {
             f3 eff = eff_albedo_pbr(alb, spec_alb, sf);
             f3 thru = dual_lobe
                 ? mk3(t_cam / dk0, t_cam / dk1, t_cam / dk2)
                 : mk3(t_cam / fmaxf(eff.x, 0.05f), t_cam / fmaxf(eff.y, 0.05f), t_cam / fmaxf(eff.z, 0.05f));
-            write_soa_q(q_diff_geom, q_diff_thru, total, pix, pos, wo, norm, eff, rough, thru);
+            write_soa_q(q_diff_geom, q_diff_thru, total, pix, pos, wo, norm, eff, rough, sf, thru);
             if (dual_lobe) {
                 float4 sp_cur = spec_irrad_buf[pix];
                 spec_irrad_buf[pix] = make_float4(sp_cur.x, sp_cur.y, sp_cur.z, 1.0f);
@@ -1321,11 +1464,39 @@ extern "C" __global__ void tlas_gi_query_kernel(
             return;
         }
 
-        // Glossy surface: diffuse lobe still 0 rays (geom[9..11] = alb * wd so NRC outputs diffuse L_ind directly)
+        // Glossy surface: diffuse lobe still 0 rays (geom[9..11] = alb * wd so diffuse head outputs diffuse L_ind directly)
         if (wd > 0.02f) {
             f3 diff_refl = mul3(alb, wd);
             f3 thru_d = mk3(t_cam / dk0, t_cam / dk1, t_cam / dk2);
-            write_soa_q(q_diff_geom, q_diff_thru, total, pix, pos, wo, norm, diff_refl, 0.85f, thru_d);
+            write_soa_q(q_diff_geom, q_diff_thru, total, pix, pos, wo, norm, diff_refl, 0.85f, 0.0f, thru_d);
+        }
+
+        // N-BSRF Uncertainty-Guided Adaptive Specular Ray Gate (gi_mode == 4)!
+        if (gi_mode == 4 && nbsrf_spec_pred_unc != nullptr && rough > 0.14f) {
+            float4 pu = nbsrf_spec_pred_unc[pix];
+            bool skip_ray = false;
+            if (unc_mode == 2) {
+                // Random ray-dropping null control at matched probability tau_unc
+                skip_ray = (rng_f32(&rng) < tau_unc);
+            } else {
+                // Learned aleatoric residual uncertainty gate: skip ray where Head 2 is confident!
+                skip_ray = (pu.w < tau_unc);
+            }
+            if (skip_ray) {
+                if (adaptive_stats != nullptr) atomicAdd(&adaptive_stats[0], 1U);
+                float4 sp_cur = spec_irrad_buf[pix];
+                // pu.xyz is Head 2 predicted specular radiance (already multiplied by spec_alb * sf)!
+                spec_irrad_buf[pix] = make_float4(
+                    sp_cur.x + pu.x * t_cam / sk0,
+                    sp_cur.y + pu.y * t_cam / sk1,
+                    sp_cur.z + pu.z * t_cam / sk2,
+                    1.0f
+                );
+                return;
+            }
+            if (adaptive_stats != nullptr) atomicAdd(&adaptive_stats[1], 1U);
+        } else if (gi_mode == 4 && adaptive_stats != nullptr) {
+            atomicAdd(&adaptive_stats[1], 1U);
         }
 
         // Specular lobe: Half-Res Checkerboard Glossy Ray!
@@ -1374,7 +1545,7 @@ extern "C" __global__ void tlas_gi_query_kernel(
                 );
                 add_spec = add3(add_spec, had3(w_tot, nee1));
 
-                // Multi-bounce indirect tail at h1 via compact half-res Hash-NRC query (pred already includes eff1!)
+                // Multi-bounce indirect tail at h1 via compact half-res neural query (with m1.spec_frac for N-BSRF dual-head routing!)
                 f3 eff1 = eff_albedo_pbr(m1.alb, m1.spec_alb, m1.spec_frac);
                 f3 q_th = mk3(
                     fminf(w_tot.x / sk0, 8.0f),
@@ -1382,7 +1553,7 @@ extern "C" __global__ void tlas_gi_query_kernel(
                     fminf(w_tot.z / sk2, 8.0f)
                 );
                 if (hidx < half_total) {
-                    write_soa_q(q_spec_geom, q_spec_thru, half_total, hidx, h1.pos, wo1, n1, eff1, m1.rough, q_th);
+                    write_soa_q(q_spec_geom, q_spec_thru, half_total, hidx, h1.pos, wo1, n1, eff1, m1.rough, m1.spec_frac, q_th);
                 }
             }
         }
@@ -1440,7 +1611,7 @@ extern "C" __global__ void tlas_gi_query_kernel(
                 fminf(w_tot.y / d1, 8.0f),
                 fminf(w_tot.z / d2, 8.0f)
             );
-            write_soa_q(q_diff_geom, q_diff_thru, total, pix, h1.pos, wo1, n1, eff1, m1.rough, q_th);
+            write_soa_q(q_diff_geom, q_diff_thru, total, pix, h1.pos, wo1, n1, eff1, m1.rough, m1.spec_frac, q_th);
         }
     }
     float4 cur = diff_irrad_buf[pix];
@@ -1565,7 +1736,11 @@ extern "C" __global__ void tlas_collect_train_paths_kernel(
                 tg[3] = wo.x;    tg[4] = wo.y;    tg[5] = wo.z;
                 tg[6] = n.x;     tg[7] = n.y;     tg[8] = n.z;
                 tg[9] = eff.x;   tg[10] = eff.y;  tg[11] = eff.z;
-                tg[12] = mat.rough; tg[13] = 0.0f; tg[14] = fabsf(dot3(n, wo)); tg[15] = 1.0f;
+                tg[12] = mat.rough; tg[13] = mat.spec_frac; tg[14] = fabsf(dot3(n, wo)); tg[15] = 1.0f;
+                break;
+            }
+            f3 wi, bw; float bpdf, r_s;
+            if (!sample_bsdf_full_split(mat.alb, mat.spec_alb, mat.rough, mat.spec_frac, n, wo, &rng, &wi, &bpdf, &bw, &r_s)) {
                 break;
             }
             float* gp = step_geom + (r * MAX_TRAIN_DEPTH + rec_k) * 16;
@@ -1573,12 +1748,7 @@ extern "C" __global__ void tlas_collect_train_paths_kernel(
             gp[3] = wo.x;    gp[4] = wo.y;    gp[5] = wo.z;
             gp[6] = n.x;     gp[7] = n.y;     gp[8] = n.z;
             gp[9] = eff.x;   gp[10] = eff.y;  gp[11] = eff.z;
-            gp[12] = mat.rough; gp[13] = 0.0f; gp[14] = fabsf(dot3(n, wo)); gp[15] = 1.0f;
-
-            f3 wi, bw; float bpdf;
-            if (!sample_bsdf_full(mat.alb, mat.spec_alb, mat.rough, mat.spec_frac, n, wo, &rng, &wi, &bpdf, &bw)) {
-                break;
-            }
+            gp[12] = mat.rough; gp[13] = mat.spec_frac; gp[14] = fabsf(dot3(n, wo)); gp[15] = 1.0f + r_s;
             int cidx = r * MAX_TRAIN_DEPTH + rec_k;
             step_direct_w[cidx * 6 + 3] = bw.x;
             step_direct_w[cidx * 6 + 4] = bw.y;
@@ -1658,6 +1828,13 @@ extern "C" __global__ void tlas_pure_mc_kernel(
                 rad = add3(rad, had3(thru, sky));
                 break;
             }
+            if (b == 0) {
+                f3 godray = eval_volumetric_sun_shafts(
+                    ro, rd, h.t, env, &rng, 4,
+                    tlas_nodes, tlas_instances, blas_nodes, blas_tri_isect
+                );
+                rad = add3(rad, godray);
+            }
             float t_med = (fog_t > 1e-6f) ? expf(-fog_t * h.t) : 1.0f;
             thru = mul3(thru, t_med);
 
@@ -1714,4 +1891,1576 @@ extern "C" __global__ void tlas_pure_mc_kernel(
         out_rgb[pix * 3 + 1] = sum.y * inv_s;
         out_rgb[pix * 3 + 2] = sum.z * inv_s;
     }
+}
+
+// =================================================================================================
+// Kernel 6A/6B: Spatiotemporal ReSTIR GI Baseline (Ouyang et al. 2021 style, gi_mode == 3)
+// =================================================================================================
+// Uses 3 float4 buffers per pixel (ping-pong prev/mid/out):
+//   gi_a: (hit_pos.x, hit_pos.y, hit_pos.z, W_gi)
+//   gi_b: (hit_norm.x, hit_norm.y, hit_norm.z, M_gi)
+//   gi_c: (L_sample.x, L_sample.y, L_sample.z, phat_gi)
+// Uses identical ReSTIR DI direct pass & Dual SVGF denoiser as N-BSRF for apples-to-apples comparison!
+
+extern "C" __global__ void tlas_restir_gi_initial_kernel(
+    const float* __restrict__ tlas_nodes,
+    const float* __restrict__ tlas_instances,
+    const float* __restrict__ blas_nodes,
+    const float* __restrict__ blas_tri_isect,
+    const float* __restrict__ blas_tri_shade,
+    const float* __restrict__ mats,
+    const unsigned int* __restrict__ atlas_ar,
+    const unsigned int* __restrict__ atlas_nm,
+    int num_textures,
+    const float* __restrict__ emissives,
+    const float2* __restrict__ emissive_alias,
+    int num_emit, int use_alias,
+    const float* __restrict__ env,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    const unsigned int* __restrict__ g_mat_id,
+    const float2* __restrict__ g_motion,
+    const float4* __restrict__ g_pos_t_prev,
+    const float4* __restrict__ g_norm_r_prev,
+    const unsigned int* __restrict__ g_mat_id_prev,
+    const float4* __restrict__ gi_a_prev,
+    const float4* __restrict__ gi_b_prev,
+    const float4* __restrict__ gi_c_prev,
+    float4* __restrict__ gi_a_mid,
+    float4* __restrict__ gi_b_mid,
+    float4* __restrict__ gi_c_mid,
+    float cx, float cy, float cz,
+    int W, int H, int has_prev, unsigned long long seed
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    float4 pt = g_pos_t[pix];
+    if (pt.w < 0.0f) {
+        gi_a_mid[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        gi_b_mid[pix] = make_float4(0.0f, 1.0f, 0.0f, 0.0f);
+        gi_c_mid[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    unsigned long long rng;
+    pcg_init(seed ^ 0x51A7C0DEULL, (unsigned long long)pix + 131ULL, &rng);
+
+    f3 pos = mk3(pt.x, pt.y, pt.z);
+    float4 nr = g_norm_r[pix];
+    f3 norm = mk3(nr.x, nr.y, nr.z);
+    float rough = nr.w;
+    f3 wo = norm3(sub3(mk3(cx, cy, cz), pos));
+    float4 da = g_diff_alb[pix];
+    float4 sa = g_spec_alb[pix];
+    f3 alb = mk3(da.x, da.y, da.z);
+    f3 spec_alb = mk3(sa.x, sa.y, sa.z);
+    float sf = sa.w;
+    unsigned int mid_full = g_mat_id[pix];
+
+    float fog_t = env[7];
+    bool has_sun = (env[4] + env[5] + env[6]) > 1e-4f;
+    float p_sun = (has_sun && num_emit > 0) ? 0.35f : (has_sun ? 1.0f : 0.0f);
+    float sun_sa = 6.283185307f * fmaxf(1.0f - env[3], 1e-5f);
+    float p_sun_dir = (has_sun ? p_sun : 0.0f) / sun_sa;
+
+    // 1. Trace 1 initial BSDF indirect sample ray
+    f3 s_pos = add3(pos, mul3(norm, 100.0f));
+    f3 s_nrm = mul3(norm, -1.0f);
+    f3 s_rad = mk3(0.0f, 0.0f, 0.0f);
+    float s_W = 0.0f, s_phat = 0.0f, s_M = 1.0f;
+
+    f3 wi, bw; float bpdf;
+    if (sample_bsdf_full(alb, spec_alb, rough, sf, norm, wo, &rng, &wi, &bpdf, &bw)) {
+        f3 ro1 = add3(pos, mul3(norm, 5e-4f));
+        TlasHit h1 = tlas_intersect_closest(ro1, wi, FLT_BIG, tlas_nodes, tlas_instances, blas_nodes, blas_tri_isect, blas_tri_shade);
+        if (!h1.found) {
+            f3 sky = eval_env_sky_base(wi, env);
+            if (has_sun && dot3(wi, mk3(env[0], env[1], env[2])) >= env[3]) {
+                float w_mis = (bpdf * bpdf) / fmaxf(bpdf * bpdf + p_sun_dir * p_sun_dir, 1e-12f);
+                sky = add3(sky, mul3(mk3(env[4], env[5], env[6]), w_mis));
+            }
+            s_pos = add3(pos, mul3(wi, 500.0f));
+            s_nrm = mul3(wi, -1.0f);
+            s_rad = sky;
+        } else {
+            PbrMat m1 = load_raw_mat(mats, h1.mat_id);
+            f3 n1 = h1.shade_n;
+            resolve_textured_pbr(&m1, &n1, h1.geom_n, h1.tang_w, h1.tang_sign, h1.uv_u, h1.uv_v, wi, atlas_ar, atlas_nm, num_textures);
+            float t_b1 = (fog_t > 1e-6f) ? expf(-fog_t * h1.t) : 1.0f;
+            s_pos = h1.pos;
+            s_nrm = n1;
+            if (lum3(m1.emit) > 1e-5f) {
+                float cos_l = fmaxf(fabsf(dot3(h1.geom_n, wi)), 1e-5f);
+                float p_em = (1.0f - p_sun) * (h1.t * h1.t) / fmaxf((float)max(num_emit, 1) * fmaxf(h1.area, 1e-6f) * cos_l, 1e-8f);
+                float w_mis = (bpdf * bpdf) / fmaxf(bpdf * bpdf + p_em * p_em, 1e-12f);
+                s_rad = mul3(m1.emit, w_mis * t_b1);
+            } else {
+                f3 wo1 = mul3(wi, -1.0f);
+                f3 nee1 = sample_nee_tlas(
+                    h1.pos, n1, wo1, m1.alb, m1.spec_alb, m1.rough, m1.spec_frac, &rng,
+                    tlas_nodes, tlas_instances, blas_nodes, blas_tri_isect,
+                    emissives, emissive_alias, num_emit, use_alias, env
+                );
+                s_rad = mul3(nee1, t_b1);
+            }
+        }
+        // Target function phat = lum(f_cos * L_s)
+        f3 fcd, fcs; float pdf_e;
+        eval_bsdf_split(alb, spec_alb, rough, sf, norm, wo, wi, &fcd, &fcs, &pdf_e);
+        s_phat = lum3(had3(add3(fcd, fcs), s_rad));
+        s_W = (s_phat > 1e-7f && bpdf > 1e-7f) ? (1.0f / bpdf) : 0.0f;
+    }
+
+    // 2. Temporal GI reservoir reuse via dynamic motion vectors
+    float w_sum = s_phat * s_W * s_M;
+    if (has_prev) {
+        float2 mv = g_motion[pix];
+        int x = pix % W, y = pix / W;
+        int qx = (int)llroundf((float)x + mv.x);
+        int qy = (int)llroundf((float)y + mv.y);
+        if (qx >= 0 && qx < W && qy >= 0 && qy < H) {
+            int qpix = qy * W + qx;
+            float4 pt_q = g_pos_t_prev[qpix];
+            float4 nr_q = g_norm_r_prev[qpix];
+            if (pt_q.w > 0.0f && g_mat_id_prev[qpix] == mid_full &&
+                dot3(norm, mk3(nr_q.x, nr_q.y, nr_q.z)) > 0.88f &&
+                fabsf(pt.w - pt_q.w) / fmaxf(pt.w, 0.25f) < 0.06f) {
+                float4 pa = gi_a_prev[qpix];
+                float4 pb = gi_b_prev[qpix];
+                float4 pc = gi_c_prev[qpix];
+                float pW = pa.w;
+                float pM = fminf(pb.w, 16.0f);
+                if (pM > 0.0f) {
+                    s_M += pM;
+                    if (pW > 0.0f) {
+                        f3 p_pos = mk3(pa.x, pa.y, pa.z);
+                        f3 p_rad = mk3(pc.x, pc.y, pc.z);
+                        f3 to_p = sub3(p_pos, pos);
+                        float d2 = dot3(to_p, to_p);
+                        if (d2 > 1e-5f) {
+                            f3 p_wi = mul3(to_p, rsqrtf(d2));
+                            if (dot3(norm, p_wi) > 1e-4f) {
+                                f3 fcd, fcs; float pdf_e;
+                                eval_bsdf_split(alb, spec_alb, rough, sf, norm, wo, p_wi, &fcd, &fcs, &pdf_e);
+                                float ph_cur = lum3(had3(add3(fcd, fcs), p_rad));
+                                float w_prev = ph_cur * pW * pM;
+                                w_sum += w_prev;
+                                if (w_sum > 0.0f && rng_f32(&rng) * w_sum < w_prev) {
+                                    s_pos = p_pos;
+                                    s_nrm = mk3(pb.x, pb.y, pb.z);
+                                    s_rad = p_rad;
+                                    s_phat = ph_cur;
+                                }
+                            }
+                        }
+                    }
+                    s_W = (s_phat > 1e-7f) ? (w_sum / (s_phat * s_M)) : 0.0f;
+                }
+            }
+        }
+    }
+
+    gi_a_mid[pix] = make_float4(s_pos.x, s_pos.y, s_pos.z, fminf(s_W, 20.0f));
+    gi_b_mid[pix] = make_float4(s_nrm.x, s_nrm.y, s_nrm.z, s_M);
+    gi_c_mid[pix] = make_float4(s_rad.x, s_rad.y, s_rad.z, s_phat);
+}
+
+extern "C" __global__ void tlas_restir_gi_spatial_kernel(
+    const float* __restrict__ tlas_nodes,
+    const float* __restrict__ tlas_instances,
+    const float* __restrict__ blas_nodes,
+    const float* __restrict__ blas_tri_isect,
+    const float* __restrict__ env,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    const unsigned int* __restrict__ g_mat_id,
+    const float4* __restrict__ gi_a_mid,
+    const float4* __restrict__ gi_b_mid,
+    const float4* __restrict__ gi_c_mid,
+    float4* __restrict__ gi_a_out,
+    float4* __restrict__ gi_b_out,
+    float4* __restrict__ gi_c_out,
+    float4* __restrict__ diff_irrad_buf,
+    float4* __restrict__ spec_irrad_buf,
+    float cx, float cy, float cz,
+    int W, int H, int dual_lobe, unsigned long long seed
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    float4 pt = g_pos_t[pix];
+    if (pt.w < 0.0f) {
+        gi_a_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        gi_b_out[pix] = make_float4(0.0f, 1.0f, 0.0f, 0.0f);
+        gi_c_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    unsigned long long rng;
+    pcg_init(seed ^ 0x61C88647ULL, (unsigned long long)pix + 313ULL, &rng);
+
+    f3 pos = mk3(pt.x, pt.y, pt.z);
+    float4 nr = g_norm_r[pix];
+    f3 norm = mk3(nr.x, nr.y, nr.z);
+    float rough = nr.w;
+    f3 wo = norm3(sub3(mk3(cx, cy, cz), pos));
+    float4 da = g_diff_alb[pix];
+    float4 sa = g_spec_alb[pix];
+    f3 alb = mk3(da.x, da.y, da.z);
+    f3 spec_alb = mk3(sa.x, sa.y, sa.z);
+    float sf = sa.w;
+    float wd = 1.0f - sf;
+    unsigned int mid_full = g_mat_id[pix];
+
+    float4 ca = gi_a_mid[pix];
+    float4 cb = gi_b_mid[pix];
+    float4 cc = gi_c_mid[pix];
+    f3 s_pos = mk3(ca.x, ca.y, ca.z);
+    f3 s_nrm = mk3(cb.x, cb.y, cb.z);
+    f3 s_rad = mk3(cc.x, cc.y, cc.z);
+    float s_W = ca.w, s_M = cb.w, s_phat = cc.w;
+    float w_sum = s_phat * s_W * s_M;
+    bool from_nb = false;
+
+    int x = pix % W, y = pix / W;
+    for (int k = 0; k < 3; ++k) {
+        float ang = 6.283185307f * rng_f32(&rng);
+        float rr = 12.0f * sqrtf(rng_f32(&rng));
+        int qx = x + (int)llroundf(rr * cosf(ang));
+        int qy = y + (int)llroundf(rr * sinf(ang));
+        if (qx < 0 || qx >= W || qy < 0 || qy >= H) continue;
+        int qpix = qy * W + qx;
+        float4 pt_q = g_pos_t[qpix];
+        float4 nr_q = g_norm_r[qpix];
+        if (pt_q.w < 0.0f) continue;
+        if (g_mat_id[qpix] != mid_full) continue;
+        if (dot3(norm, mk3(nr_q.x, nr_q.y, nr_q.z)) < 0.88f) continue;
+        if (fabsf(pt.w - pt_q.w) / fmaxf(pt.w, 0.25f) > 0.06f) continue;
+
+        float4 na = gi_a_mid[qpix];
+        float4 nb = gi_b_mid[qpix];
+        float4 nc = gi_c_mid[qpix];
+        float nW = na.w, nM = fminf(nb.w, 16.0f);
+        if (nM <= 0.0f) continue;
+        s_M += nM;
+        if (nW <= 0.0f) continue;
+
+        f3 n_pos = mk3(na.x, na.y, na.z);
+        f3 n_nrm = mk3(nb.x, nb.y, nb.z);
+        f3 n_rad = mk3(nc.x, nc.y, nc.z);
+        f3 q_pos = mk3(pt_q.x, pt_q.y, pt_q.z);
+        f3 v_cur = sub3(n_pos, pos);
+        f3 v_nb  = sub3(n_pos, q_pos);
+        float d2_c = dot3(v_cur, v_cur);
+        float d2_n = dot3(v_nb, v_nb);
+        if (d2_c < 1e-4f || d2_n < 1e-4f) continue;
+        f3 wi_c = mul3(v_cur, rsqrtf(d2_c));
+        f3 wi_n = mul3(v_nb, rsqrtf(d2_n));
+        if (dot3(norm, wi_c) <= 1e-4f) continue;
+
+        // ReSTIR GI geometric Jacobian (clamped to prevent firefly explosion!)
+        float cos_c = fmaxf(fabsf(dot3(n_nrm, wi_c)), 0.05f);
+        float cos_n = fmaxf(fabsf(dot3(n_nrm, wi_n)), 0.05f);
+        float jac = fminf((cos_c * d2_n) / fmaxf(cos_n * d2_c, 1e-5f), 4.0f);
+
+        f3 fcd, fcs; float pdf_e;
+        eval_bsdf_split(alb, spec_alb, rough, sf, norm, wo, wi_c, &fcd, &fcs, &pdf_e);
+        float ph_here = lum3(had3(add3(fcd, fcs), n_rad));
+        float wn = ph_here * jac * nW * nM;
+        w_sum += wn;
+        if (w_sum > 0.0f && rng_f32(&rng) * w_sum < wn) {
+            s_pos = n_pos; s_nrm = n_nrm; s_rad = n_rad; s_phat = ph_here;
+            from_nb = true;
+        }
+    }
+
+    float W_fin = (s_phat > 1e-7f && s_M > 0.0f) ? fminf(w_sum / (s_phat * s_M), 20.0f) : 0.0f;
+    f3 ind_diff = mk3(0.0f, 0.0f, 0.0f);
+    f3 ind_spec = mk3(0.0f, 0.0f, 0.0f);
+
+    if (W_fin > 0.0f) {
+        f3 to_s = sub3(s_pos, pos);
+        float dist = len3(to_s);
+        f3 wi = mul3(to_s, 1.0f / fmaxf(dist, 1e-5f));
+        bool occ = false;
+        if (from_nb && dist < 400.0f) {
+            f3 orig = add3(pos, mul3(norm, 5e-4f));
+            occ = tlas_occluded(orig, wi, dist - 8e-4f, tlas_nodes, tlas_instances, blas_nodes, blas_tri_isect);
+        }
+        if (occ) {
+            W_fin = 0.0f;
+        } else {
+            float fog_t = env[7];
+            float t_cam = (fog_t > 1e-6f) ? expf(-fog_t * pt.w) : 1.0f;
+            f3 fcd, fcs; float pdf_e;
+            eval_bsdf_split(alb, spec_alb, rough, sf, norm, wo, wi, &fcd, &fcs, &pdf_e);
+            float sc = W_fin * t_cam;
+            ind_diff = mul3(had3(fcd, s_rad), sc);
+            ind_spec = mul3(had3(fcs, s_rad), sc);
+        }
+    }
+
+    gi_a_out[pix] = make_float4(s_pos.x, s_pos.y, s_pos.z, W_fin);
+    gi_b_out[pix] = make_float4(s_nrm.x, s_nrm.y, s_nrm.z, fminf(s_M, 20.0f));
+    gi_c_out[pix] = make_float4(s_rad.x, s_rad.y, s_rad.z, s_phat);
+
+    if (dual_lobe) {
+        float dk0 = fmaxf(alb.x * wd, 0.03f), dk1 = fmaxf(alb.y * wd, 0.03f), dk2 = fmaxf(alb.z * wd, 0.03f);
+        float sk0 = fmaxf(spec_alb.x * sf, 0.03f), sk1 = fmaxf(spec_alb.y * sf, 0.03f), sk2 = fmaxf(spec_alb.z * sf, 0.03f);
+        float4 dc = diff_irrad_buf[pix];
+        diff_irrad_buf[pix] = make_float4(dc.x + ind_diff.x / dk0, dc.y + ind_diff.y / dk1, dc.z + ind_diff.z / dk2, dc.w);
+        float4 sc4 = spec_irrad_buf[pix];
+        spec_irrad_buf[pix] = make_float4(sc4.x + ind_spec.x / sk0, sc4.y + ind_spec.y / sk1, sc4.z + ind_spec.z / sk2, 1.0f);
+    } else {
+        f3 eff = eff_albedo_pbr(alb, spec_alb, sf);
+        float d0 = fmaxf(eff.x, 0.05f), d1 = fmaxf(eff.y, 0.05f), d2 = fmaxf(eff.z, 0.05f);
+        f3 tot = add3(ind_diff, ind_spec);
+        float4 dc = diff_irrad_buf[pix];
+        diff_irrad_buf[pix] = make_float4(dc.x + tot.x / d0, dc.y + tot.y / d1, dc.z + tot.z / d2, dc.w);
+    }
+}
+
+// =================================================================================================
+// Kernel 7A..7G: Wavefront Zero-Copy Vulkan HW RT (`VK_KHR_ray_query`) Bridge Kernels
+// =================================================================================================
+// Shared VRAM layout (VK_KHR_external_memory_win32 + cuImportExternalMemory):
+//   shared_ray_in[i]:  float4[2] = { (ox, oy, oz, tmin), (dx, dy, dz, tmax) }  (tmax <= 0 => inactive!)
+//   shared_hit_out[i]: float4[2] = { (t_hit, bary_u, bary_v, u2f(inst_slot)), (u2f(local_tri), u2f(occ), 0, 0) }
+
+__device__ TlasHit reconstruct_hit_from_hwrt(
+    f3 ro, f3 rd, float4 h0, float4 h1,
+    const float* __restrict__ tlas_instances,
+    const float* __restrict__ blas_tri_isect,
+    const float* __restrict__ blas_tri_shade
+) {
+    TlasHit best;
+    best.found = (h0.x > 0.0f);
+    best.t = h0.x;
+    best.u = h0.y;
+    best.v = h0.z;
+    if (!best.found) return best;
+
+    unsigned int islot = __float_as_uint(h0.w);
+    unsigned int local_tri = __float_as_uint(h1.x);
+    const float* inst = tlas_instances + islot * 40;
+    const float* w2o = inst + 0;
+    const float* o2w = inst + 12;
+    const float* prev_o2w = inst + 24;
+    unsigned int blas_tri_off = __float_as_uint(inst[37]);
+    unsigned int mat_ovr = __float_as_uint(inst[38]);
+    unsigned int iid = __float_as_uint(inst[39]);
+
+    unsigned int global_tri = blas_tri_off + local_tri;
+    const float4* ip = (const float4*)(blas_tri_isect + global_tri * 12);
+    float4 a0 = __ldg(&ip[0]);
+    f3 e1_l = mk3(ip[1].x, ip[1].y, ip[1].z);
+    f3 e2_l = mk3(ip[2].x, ip[2].y, ip[2].z);
+
+    best.inst_slot = islot;
+    best.inst_id = iid;
+    best.tri_idx = global_tri;
+    best.mat_id = (mat_ovr != NO_MAT_OVR) ? mat_ovr : __float_as_uint(a0.w);
+    best.pos = add3(ro, mul3(rd, best.t));
+    f3 local_p = affine_pt(w2o, best.pos);
+    best.prev_pos = affine_pt(prev_o2w, local_p);
+
+    f3 gn = affine_norm_inv(w2o, cross3(e1_l, e2_l));
+    if (dot3(gn, rd) > 0.0f) gn = mul3(gn, -1.0f);
+    best.geom_n = gn;
+
+    const float4* sp = (const float4*)(blas_tri_shade + global_tri * 20);
+    float4 s0 = __ldg(&sp[0]), s1 = __ldg(&sp[1]), s2 = __ldg(&sp[2]), s3 = __ldg(&sp[3]), s4 = __ldg(&sp[4]);
+    float w0 = 1.0f - best.u - best.v;
+    f3 sn_l = add3(mul3(mk3(s0.x, s0.y, s0.z), w0), add3(mul3(mk3(s1.x, s1.y, s1.z), best.u), mul3(mk3(s2.x, s2.y, s2.z), best.v)));
+    f3 sn = affine_norm_inv(w2o, sn_l);
+    if (dot3(sn, rd) > 0.0f) sn = mul3(sn, -1.0f);
+    best.shade_n = sn;
+
+    best.uv_u = s0.w * w0 + s2.w * best.u + s4.x * best.v;
+    best.uv_v = s1.w * w0 + s3.w * best.u + s4.y * best.v;
+    best.tang_w = norm3(affine_vec(o2w, mk3(s3.x, s3.y, s3.z)));
+    best.tang_sign = s4.z;
+    best.area = s4.w;
+    return best;
+}
+
+// 7A: Shade G-Buffer from Vulkan HW RT Primary Hit Buffer (0 SW BVH traversal!)
+extern "C" __global__ void tlas_shade_gbuffer_from_hwrt_kernel(
+    const float4* __restrict__ shared_hit_out,  // 2 float4s per pixel from Vulkan HW RT!
+    const float* __restrict__ tlas_instances,
+    const float* __restrict__ blas_tri_isect,
+    const float* __restrict__ blas_tri_shade,
+    const float* __restrict__ mats,
+    const unsigned int* __restrict__ atlas_ar,
+    const unsigned int* __restrict__ atlas_nm,
+    int num_textures,
+    const float* __restrict__ env,
+    float cx, float cy, float cz, float fx, float fy, float fz,
+    float rx, float ry, float rz, float ux, float uy, float uz,
+    float pcx, float pcy, float pcz,
+    float pfx_u, float pfy_u, float pfz_u,
+    float prx_u, float pry_u, float prz_u,
+    float pux_u, float puy_u, float puz_u,
+    float prev_inv_half_w, float prev_inv_half_h,
+    float jx, float jy, float pjx, float pjy,
+    float4* __restrict__ g_pos_t,
+    float4* __restrict__ g_norm_r,
+    float4* __restrict__ g_diff_alb,
+    float4* __restrict__ g_spec_alb,
+    float4* __restrict__ g_emit,
+    unsigned int* __restrict__ g_mat_id,
+    float2* __restrict__ g_motion,
+    int W, int H
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    int x = pix % W, y = pix / W;
+    float u = (((float)x + 0.5f + jx) / (float)W) * 2.0f - 1.0f;
+    float v = 1.0f - (((float)y + 0.5f + jy) / (float)H) * 2.0f;
+    f3 o = mk3(cx, cy, cz);
+    f3 d = norm3(add3(mk3(fx, fy, fz), add3(mul3(mk3(rx, ry, rz), u), mul3(mk3(ux, uy, uz), v))));
+
+    float4 h0 = shared_hit_out[pix * 2 + 0];
+    float4 h1 = shared_hit_out[pix * 2 + 1];
+    TlasHit hit = reconstruct_hit_from_hwrt(o, d, h0, h1, tlas_instances, blas_tri_isect, blas_tri_shade);
+    if (!hit.found) {
+        f3 sky = eval_env_sky_full(d, env);
+        g_pos_t[pix] = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
+        g_norm_r[pix] = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+        g_diff_alb[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        g_spec_alb[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        g_emit[pix] = make_float4(sky.x, sky.y, sky.z, 1.0f);
+        g_mat_id[pix] = 0xFFFFFFFFU;
+        g_motion[pix] = make_float2(0.0f, 0.0f);
+        return;
+    }
+
+    PbrMat mat = load_raw_mat(mats, hit.mat_id);
+    f3 shade_n = hit.shade_n;
+    resolve_textured_pbr(&mat, &shade_n, hit.geom_n, hit.tang_w, hit.tang_sign, hit.uv_u, hit.uv_v, d, atlas_ar, atlas_nm, num_textures);
+
+    float fog_t = env[7];
+    float t_vis = (fog_t > 1e-6f) ? expf(-fog_t * hit.t) : 1.0f;
+    g_pos_t[pix] = make_float4(hit.pos.x, hit.pos.y, hit.pos.z, hit.t);
+    g_norm_r[pix] = make_float4(shade_n.x, shade_n.y, shade_n.z, mat.rough);
+    g_diff_alb[pix] = make_float4(mat.alb.x, mat.alb.y, mat.alb.z, 1.0f - mat.spec_frac);
+    g_spec_alb[pix] = make_float4(mat.spec_alb.x, mat.spec_alb.y, mat.spec_alb.z, mat.spec_frac);
+    g_emit[pix] = make_float4(mat.emit.x * t_vis, mat.emit.y * t_vis, mat.emit.z * t_vis, t_vis);
+    g_mat_id[pix] = ((hit.inst_id & 0xFFFFU) << 16) | (hit.mat_id & 0xFFFFU);
+
+    f3 rel = sub3(hit.prev_pos, mk3(pcx, pcy, pcz));
+    float pz = dot3(rel, mk3(pfx_u, pfy_u, pfz_u));
+    if (pz > 1e-4f) {
+        float px_ndc = dot3(rel, mk3(prx_u, pry_u, prz_u)) * prev_inv_half_w / pz;
+        float py_ndc = dot3(rel, mk3(pux_u, puy_u, puz_u)) * prev_inv_half_h / pz;
+        float prev_px = (px_ndc * 0.5f + 0.5f) * (float)W - 0.5f - pjx;
+        float prev_py = (1.0f - (py_ndc * 0.5f + 0.5f)) * (float)H - 0.5f - pjy;
+        g_motion[pix] = make_float2(prev_px - (float)x, prev_py - (float)y);
+    } else {
+        g_motion[pix] = make_float2(1e6f, 1e6f);
+    }
+}
+
+// 7B: ReSTIR DI Initial RIS -> Emit Shadow Rays into shared_ray_in[W*H]
+extern "C" __global__ void tlas_restir_initial_emit_rays_kernel(
+    const float* __restrict__ emissives,
+    const float2* __restrict__ emissive_alias,
+    int num_emit, int use_alias,
+    const float* __restrict__ env,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    float4* __restrict__ res_a_mid,
+    float4* __restrict__ res_b_mid,
+    float4* __restrict__ shared_ray_in,
+    float cx, float cy, float cz,
+    int W, int H, int use_restir, int separate_sun, unsigned long long seed
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    shared_ray_in[pix * 2 + 0] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    shared_ray_in[pix * 2 + 1] = make_float4(0.0f, 1.0f, 0.0f, -1.0f);
+
+    float4 pt = g_pos_t[pix];
+    bool has_sun = (env[4] + env[5] + env[6]) > 1e-4f;
+    if (pt.w < 0.0f || (num_emit <= 0 && (!has_sun || separate_sun != 0))) {
+        res_a_mid[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        res_b_mid[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    unsigned long long rng;
+    pcg_init(seed, (unsigned long long)pix + 1ULL, &rng);
+
+    f3 pos = mk3(pt.x, pt.y, pt.z);
+    float4 nr = g_norm_r[pix];
+    f3 norm = mk3(nr.x, nr.y, nr.z);
+    float rough = nr.w;
+    f3 wo = norm3(sub3(mk3(cx, cy, cz), pos));
+    float4 da = g_diff_alb[pix], sa = g_spec_alb[pix];
+    f3 alb = mk3(da.x, da.y, da.z), spec_alb = mk3(sa.x, sa.y, sa.z);
+    float sf = sa.w;
+
+    unsigned int r_code = 0U;
+    float r_u = 0.0f, r_v = 0.0f, r_w_sum = 0.0f, r_phat = 0.0f, r_M = 0.0f;
+    float p_sun_prob = (has_sun && separate_sun == 0) ? (num_emit > 0 ? 0.35f : 1.0f) : 0.0f;
+    const int M_CAND = use_restir ? 8 : 1;
+    for (int k = 0; k < M_CAND; ++k) {
+        int ltype = (rng_f32(&rng) < p_sun_prob) ? 2 : 1;
+        int tid = 0; float cu, cv;
+        if (ltype == 1) {
+            tid = sample_emissive_o1_or_cdf(emissives, emissive_alias, num_emit, use_alias, rng_f32(&rng));
+            sample_tri_bary(rng_f32(&rng), rng_f32(&rng), &cu, &cv);
+        } else {
+            cu = rng_f32(&rng); cv = rng_f32(&rng);
+        }
+        f3 rd_c, rs_c, wi; float dist, apdf;
+        eval_light_candidate_split(pos, norm, wo, alb, spec_alb, rough, sf, ltype, tid, cu, cv, emissives, num_emit, env, &rd_c, &rs_c, &wi, &dist, &apdf);
+        float p_mix_pdf = (ltype == 2) ? (fmaxf(p_sun_prob, 1e-4f) * apdf) : (fmaxf(1.0f - p_sun_prob, 1e-4f) * apdf);
+        float phat = lum3(add3(rd_c, rs_c));
+        float w_cand = (p_mix_pdf > 1e-8f) ? (phat / p_mix_pdf) : 0.0f;
+        r_w_sum += w_cand;
+        r_M += 1.0f;
+        if (r_w_sum > 0.0f && rng_f32(&rng) * r_w_sum < w_cand) {
+            r_code = ((unsigned int)ltype << 24) | ((unsigned int)tid & 0x00FFFFFFU);
+            r_u = cu; r_v = cv; r_phat = phat;
+        }
+    }
+    float W_fin = (r_phat > 1e-8f && r_M > 0.0f) ? (r_w_sum / (r_phat * r_M)) : 0.0f;
+
+    if (W_fin > 0.0f) {
+        int lt = (int)(r_code >> 24);
+        int tid = (int)(r_code & 0x00FFFFFFU);
+        f3 rd_c, rs_c, wi; float dist, apdf;
+        eval_light_candidate_split(pos, norm, wo, alb, spec_alb, rough, sf, lt, tid, r_u, r_v, emissives, num_emit, env, &rd_c, &rs_c, &wi, &dist, &apdf);
+        f3 orig = add3(pos, mul3(norm, 4e-4f));
+        float tmax = (lt == 2) ? FLT_BIG : (dist - 6e-4f);
+        if (tmax > 2e-4f) {
+            shared_ray_in[pix * 2 + 0] = make_float4(orig.x, orig.y, orig.z, 1e-4f);
+            shared_ray_in[pix * 2 + 1] = make_float4(wi.x, wi.y, wi.z, tmax);
+        }
+    }
+    res_a_mid[pix] = make_float4(__uint_as_float(r_code), r_u, r_v, W_fin);
+    res_b_mid[pix] = make_float4(r_phat, r_M, sf, 0.0f);
+}
+
+// 7C: ReSTIR DI Initial Finish (Apply HW RT Occlusion + Temporal Reuse)
+extern "C" __global__ void tlas_restir_initial_finish_kernel(
+    const float4* __restrict__ shared_hit_out,
+    const float* __restrict__ emissives, int num_emit,
+    const float* __restrict__ env,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    const unsigned int* __restrict__ g_mat_id,
+    const float2* __restrict__ g_motion,
+    const float4* __restrict__ g_pos_t_prev,
+    const float4* __restrict__ g_norm_r_prev,
+    const unsigned int* __restrict__ g_mat_id_prev,
+    const float4* __restrict__ res_a_prev,
+    const float4* __restrict__ res_b_prev,
+    float4* __restrict__ res_a_mid,
+    float4* __restrict__ res_b_mid,
+    float cx, float cy, float cz,
+    int W, int H, int has_prev, int use_restir, unsigned long long seed
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    float4 pt = g_pos_t[pix];
+    if (pt.w < 0.0f) return;
+
+    float4 ca = res_a_mid[pix], cb = res_b_mid[pix];
+    unsigned int r_code = __float_as_uint(ca.x);
+    float r_u = ca.y, r_v = ca.z, W_fin = ca.w;
+    float r_phat = cb.x, r_M = cb.y, sf = cb.z;
+
+    unsigned int occ = __float_as_uint(shared_hit_out[pix * 2 + 1].y);
+    if (occ != 0U) {
+        W_fin = 0.0f;
+        r_phat = 0.0f;
+    }
+
+    float from_temporal = 0.0f;
+    if ((use_restir == 1 || use_restir == 2) && has_prev) {
+        unsigned long long rng;
+        pcg_init(seed ^ 0x3333AAAAULL, (unsigned long long)pix + 5ULL, &rng);
+        f3 pos = mk3(pt.x, pt.y, pt.z);
+        float4 nr = g_norm_r[pix];
+        f3 norm = mk3(nr.x, nr.y, nr.z);
+        float rough = nr.w;
+        f3 wo = norm3(sub3(mk3(cx, cy, cz), pos));
+        float4 da = g_diff_alb[pix], sa = g_spec_alb[pix];
+        f3 alb = mk3(da.x, da.y, da.z), spec_alb = mk3(sa.x, sa.y, sa.z);
+        unsigned int mid_full = g_mat_id[pix];
+
+        float2 mv = g_motion[pix];
+        int x = pix % W, y = pix / W;
+        int qx = (int)llroundf((float)x + mv.x);
+        int qy = (int)llroundf((float)y + mv.y);
+        if (qx >= 0 && qx < W && qy >= 0 && qy < H) {
+            int qpix = qy * W + qx;
+            float4 pt_q = g_pos_t_prev[qpix];
+            float4 nr_q = g_norm_r_prev[qpix];
+            if (pt_q.w > 0.0f && g_mat_id_prev[qpix] == mid_full &&
+                dot3(norm, mk3(nr_q.x, nr_q.y, nr_q.z)) > 0.88f &&
+                fabsf(pt.w - pt_q.w) / fmaxf(pt.w, 0.25f) < 0.06f) {
+                float4 pa = res_a_prev[qpix], pb = res_b_prev[qpix];
+                unsigned int p_code = __float_as_uint(pa.x);
+                float pW = pa.w, pM = fminf(pb.y, 16.0f);
+                if (pM > 0.0f) {
+                    float w_prev = 0.0f, ph_cur = 0.0f;
+                    if (pW > 0.0f && p_code != 0U) {
+                        int lt = (int)(p_code >> 24), tid = (int)(p_code & 0x00FFFFFFU);
+                        if (lt == 2 || tid < num_emit) {
+                            f3 rd_c, rs_c, wi; float dist, apdf;
+                            eval_light_candidate_split(pos, norm, wo, alb, spec_alb, rough, sf, lt, tid, pa.y, pa.z, emissives, num_emit, env, &rd_c, &rs_c, &wi, &dist, &apdf);
+                            ph_cur = lum3(add3(rd_c, rs_c));
+                            w_prev = ph_cur * pW * pM;
+                        }
+                    }
+                    float w_comb = r_phat * W_fin * r_M + w_prev;
+                    r_M += pM;
+                    if (w_comb > 0.0f && rng_f32(&rng) * w_comb < w_prev) {
+                        r_code = p_code; r_u = pa.y; r_v = pa.z; r_phat = ph_cur;
+                        from_temporal = 1.0f;
+                    }
+                    W_fin = (r_phat > 1e-8f) ? (w_comb / (r_phat * r_M)) : 0.0f;
+                }
+            }
+        }
+    }
+    res_a_mid[pix] = make_float4(__uint_as_float(r_code), r_u, r_v, W_fin);
+    res_b_mid[pix] = make_float4(r_phat, r_M, sf, from_temporal);
+}
+
+// 7D: ReSTIR DI Spatial Reuse -> Emit Spatial Shadow Ray [0..N) + 2 God-Ray Sun Rays [N..3N) into shared_ray_in!
+extern "C" __global__ void tlas_restir_spatial_emit_rays_kernel(
+    const float* __restrict__ emissives, int num_emit,
+    const float* __restrict__ env,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    const unsigned int* __restrict__ g_mat_id,
+    const float4* __restrict__ res_a_mid,
+    const float4* __restrict__ res_b_mid,
+    float4* __restrict__ res_a_out,
+    float4* __restrict__ res_b_out,
+    float4* __restrict__ shared_ray_in,  // 3 * W * H rays: [pix], [total + pix], [2*total + pix]
+    float cx, float cy, float cz,
+    int W, int H, int use_restir, unsigned long long seed
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    shared_ray_in[pix * 2 + 1] = make_float4(0.0f, 1.0f, 0.0f, -1.0f);
+    shared_ray_in[(total + pix) * 2 + 1] = make_float4(0.0f, 1.0f, 0.0f, -1.0f);
+    shared_ray_in[(2 * total + pix) * 2 + 1] = make_float4(0.0f, 1.0f, 0.0f, -1.0f);
+
+    float4 pt = g_pos_t[pix];
+    if (pt.w < 0.0f) {
+        res_a_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        res_b_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    unsigned long long rng;
+    pcg_init(seed, (unsigned long long)pix + 7919ULL, &rng);
+
+    f3 pos = mk3(pt.x, pt.y, pt.z);
+    float4 nr = g_norm_r[pix];
+    f3 norm = mk3(nr.x, nr.y, nr.z);
+    float rough = nr.w;
+    f3 wo = norm3(sub3(mk3(cx, cy, cz), pos));
+    float4 da = g_diff_alb[pix], sa = g_spec_alb[pix];
+    f3 alb = mk3(da.x, da.y, da.z), spec_alb = mk3(sa.x, sa.y, sa.z);
+    float sf = sa.w;
+    unsigned int mid_full = g_mat_id[pix];
+
+    float4 ca = res_a_mid[pix], cb = res_b_mid[pix];
+    unsigned int r_code = __float_as_uint(ca.x);
+    float r_u = ca.y, r_v = ca.z, r_W = ca.w;
+    float r_phat = cb.x, r_M = cb.y;
+    float w_sum = r_phat * r_W * r_M;
+    bool from_neighbor = (cb.w > 0.5f);
+
+    int x = pix % W, y = pix / W;
+    if (use_restir == 1 || use_restir == 3) {
+        for (int k = 0; k < 3; ++k) {
+            float ang = 6.283185307f * rng_f32(&rng);
+            float rr = 10.0f * sqrtf(rng_f32(&rng));
+            int qx = x + (int)llroundf(rr * cosf(ang));
+            int qy = y + (int)llroundf(rr * sinf(ang));
+            if (qx < 0 || qx >= W || qy < 0 || qy >= H) continue;
+            int qpix = qy * W + qx;
+            float4 pt_q = g_pos_t[qpix], nr_q = g_norm_r[qpix];
+            if (pt_q.w < 0.0f || g_mat_id[qpix] != mid_full) continue;
+            if (dot3(norm, mk3(nr_q.x, nr_q.y, nr_q.z)) < 0.88f) continue;
+            if (fabsf(pt.w - pt_q.w) / fmaxf(pt.w, 0.25f) > 0.06f) continue;
+
+            float4 na = res_a_mid[qpix], nb = res_b_mid[qpix];
+            unsigned int n_code = __float_as_uint(na.x);
+            float nW = na.w, nM = fminf(nb.y, 16.0f);
+            if (nM <= 0.0f) continue;
+            r_M += nM;
+            if (nW <= 0.0f || n_code == 0U) continue;
+            int lt = (int)(n_code >> 24), tid = (int)(n_code & 0x00FFFFFFU);
+            f3 rd_c, rs_c, wi; float dist, apdf;
+            eval_light_candidate_split(pos, norm, wo, alb, spec_alb, rough, sf, lt, tid, na.y, na.z, emissives, num_emit, env, &rd_c, &rs_c, &wi, &dist, &apdf);
+            float ph_here = lum3(add3(rd_c, rs_c));
+            float wn = ph_here * nW * nM;
+            w_sum += wn;
+            if (w_sum > 0.0f && rng_f32(&rng) * w_sum < wn) {
+                r_code = n_code; r_u = na.y; r_v = na.z; r_phat = ph_here;
+                from_neighbor = true;
+            }
+        }
+    }
+
+    float W_fin = (r_phat > 1e-8f && r_M > 0.0f) ? (w_sum / (r_phat * r_M)) : 0.0f;
+    if (W_fin > 0.0f && r_code != 0U && from_neighbor) {
+        int lt = (int)(r_code >> 24), tid = (int)(r_code & 0x00FFFFFFU);
+        f3 rd_c, rs_c, wi; float dist, apdf;
+        eval_light_candidate_split(pos, norm, wo, alb, spec_alb, rough, sf, lt, tid, r_u, r_v, emissives, num_emit, env, &rd_c, &rs_c, &wi, &dist, &apdf);
+        f3 orig = add3(pos, mul3(norm, 4e-4f));
+        float tmax = (lt == 2) ? FLT_BIG : (dist - 6e-4f);
+        if (tmax > 2e-4f) {
+            shared_ray_in[pix * 2 + 0] = make_float4(orig.x, orig.y, orig.z, 1e-4f);
+            shared_ray_in[pix * 2 + 1] = make_float4(wi.x, wi.y, wi.z, tmax);
+        }
+    }
+
+    // Emit 2 stratified volumetric sun god-ray shadow rays if sunlit fog active
+    float s0_t = -1.0f, s1_t = -1.0f;
+    float fog_t = env[7];
+    float sun_sum = env[4] + env[5] + env[6];
+    float t_max = fminf(pt.w, 28.0f);
+    if (fog_t > 1e-4f && sun_sum > 1e-4f && t_max > 0.05f) {
+        float dt = t_max * 0.5f;
+        f3 cam_o = mk3(cx, cy, cz);
+        f3 ray_d = mul3(wo, -1.0f);
+        f3 sdir = mk3(env[0], env[1], env[2]);
+        s0_t = rng_f32(&rng) * dt;
+        s1_t = (1.0f + rng_f32(&rng)) * dt;
+        f3 p0 = add3(cam_o, mul3(ray_d, s0_t));
+        f3 p1 = add3(cam_o, mul3(ray_d, s1_t));
+        shared_ray_in[(total + pix) * 2 + 0] = make_float4(p0.x, p0.y, p0.z, 1e-4f);
+        shared_ray_in[(total + pix) * 2 + 1] = make_float4(sdir.x, sdir.y, sdir.z, FLT_BIG);
+        shared_ray_in[(2 * total + pix) * 2 + 0] = make_float4(p1.x, p1.y, p1.z, 1e-4f);
+        shared_ray_in[(2 * total + pix) * 2 + 1] = make_float4(sdir.x, sdir.y, sdir.z, FLT_BIG);
+    }
+
+    res_a_out[pix] = make_float4(__uint_as_float(r_code), r_u, r_v, W_fin);
+    res_b_out[pix] = make_float4(r_phat, fminf(r_M, 20.0f), s0_t, s1_t);
+}
+
+// 7E: ReSTIR DI Spatial Finish (Apply HW RT Spatial & God-Ray Occlusions + Demodulate!)
+extern "C" __global__ void tlas_restir_spatial_finish_kernel(
+    const float4* __restrict__ shared_hit_out,
+    const float* __restrict__ emissives, int num_emit,
+    const float* __restrict__ env,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    float4* __restrict__ res_a_out,
+    float4* __restrict__ res_b_out,
+    float4* __restrict__ diff_irrad_out,
+    float4* __restrict__ spec_irrad_out,
+    const float4* __restrict__ sun_vis_in,
+    float4* __restrict__ direct_diff_out,
+    float4* __restrict__ vol_shaft_out,
+    float cx, float cy, float cz,
+    int W, int H, int dual_lobe, int gi_mode
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    float4 pt = g_pos_t[pix];
+    if (pt.w < 0.0f) {
+        diff_irrad_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        spec_irrad_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (direct_diff_out != nullptr) direct_diff_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (vol_shaft_out != nullptr) vol_shaft_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    f3 pos = mk3(pt.x, pt.y, pt.z);
+    float4 nr = g_norm_r[pix];
+    f3 norm = mk3(nr.x, nr.y, nr.z);
+    float rough = nr.w;
+    f3 wo = norm3(sub3(mk3(cx, cy, cz), pos));
+    float4 da = g_diff_alb[pix], sa = g_spec_alb[pix];
+    f3 alb = mk3(da.x, da.y, da.z), spec_alb = mk3(sa.x, sa.y, sa.z);
+    float sf = sa.w;
+
+    float4 ca = res_a_out[pix], cb = res_b_out[pix];
+    unsigned int r_code = __float_as_uint(ca.x);
+    float r_u = ca.y, r_v = ca.z, W_fin = ca.w;
+    float s0_t = cb.z, s1_t = cb.w;
+
+    f3 direct_diff = mk3(0.0f, 0.0f, 0.0f);
+    f3 direct_spec = mk3(0.0f, 0.0f, 0.0f);
+
+    if (W_fin > 0.0f && r_code != 0U) {
+        unsigned int occ = __float_as_uint(shared_hit_out[pix * 2 + 1].y);
+        if (occ != 0U) {
+            W_fin = 0.0f;
+            res_a_out[pix].w = 0.0f;
+        } else {
+            int lt = (int)(r_code >> 24), tid = (int)(r_code & 0x00FFFFFFU);
+            f3 rd_c, rs_c, wi; float dist, apdf;
+            eval_light_candidate_split(pos, norm, wo, alb, spec_alb, rough, sf, lt, tid, r_u, r_v, emissives, num_emit, env, &rd_c, &rs_c, &wi, &dist, &apdf);
+            float fog_t = env[7];
+            float t_med = (fog_t > 1e-6f && dist < 1e5f) ? expf(-fog_t * dist) : 1.0f;
+            float t_cam = (fog_t > 1e-6f) ? expf(-fog_t * pt.w) : 1.0f;
+            float sc = W_fin * t_med * t_cam;
+            direct_diff = mul3(rd_c, sc);
+            float w_mis_s = 1.0f;
+            if ((gi_mode == 2 || gi_mode == 4 || gi_mode == 5 || gi_mode == 6) && sf > 0.15f && rough < 0.48f) {
+                bool has_sun = (env[4] + env[5] + env[6]) > 1e-4f;
+                float p_sun = (has_sun && sun_vis_in == nullptr) ? (num_emit > 0 ? 0.35f : 1.0f) : 0.0f;
+                float p_mix = (lt == 2) ? (fmaxf(p_sun, 1e-4f) * apdf) : (fmaxf(1.0f - p_sun, 1e-4f) * apdf);
+                f3 h = norm3(add3(wo, wi));
+                float ndoth = fmaxf(dot3(norm, h), 0.0f);
+                float wodoth = fmaxf(dot3(wo, h), 1e-4f);
+                float alpha = fminf(fmaxf(rough * rough, 0.012f), 1.0f);
+                float pdf_sp = (ggx_d_f(ndoth, alpha * alpha) * ndoth) / fmaxf(4.0f * wodoth, 1e-6f);
+                w_mis_s = (p_mix * p_mix) / fmaxf(p_mix * p_mix + pdf_sp * pdf_sp, 1e-12f);
+            }
+            direct_spec = mul3(rs_c, sc * w_mis_s);
+        }
+    }
+
+    // Dedicated directional sun lighting + blocker penumbra distance (when sun_vis_in != nullptr)
+    float sun_blk = 0.0f;
+    if (sun_vis_in != nullptr && (env[4] + env[5] + env[6]) > 1e-4f) {
+        float4 sv = sun_vis_in[pix];
+        sun_blk = fmaxf(sv.y, 0.0f);
+        if (sv.x > 0.5f) {
+            f3 rd_s, rs_s, wi_s; float d_s, ap_s;
+            eval_light_candidate_split(pos, norm, wo, alb, spec_alb, rough, sf, 2, 0, sv.z, sv.w, emissives, num_emit, env, &rd_s, &rs_s, &wi_s, &d_s, &ap_s);
+            float fog_t = env[7];
+            float t_cam = (fog_t > 1e-6f) ? expf(-fog_t * pt.w) : 1.0f;
+            float inv_p = t_cam / fmaxf(ap_s, 1e-4f);
+            direct_diff = add3(direct_diff, mul3(rd_s, inv_p));
+            float w_mis_s = 1.0f;
+            if (sf > 0.15f && rough < 0.48f) {
+                f3 h = norm3(add3(wo, wi_s));
+                float ndoth = fmaxf(dot3(norm, h), 0.0f);
+                float wodoth = fmaxf(dot3(wo, h), 1e-4f);
+                float alpha = fminf(fmaxf(rough * rough, 0.012f), 1.0f);
+                float pdf_sp = (ggx_d_f(ndoth, alpha * alpha) * ndoth) / fmaxf(4.0f * wodoth, 1e-6f);
+                w_mis_s = (ap_s * ap_s) / fmaxf(ap_s * ap_s + pdf_sp * pdf_sp, 1e-12f);
+            }
+            direct_spec = add3(direct_spec, mul3(rs_s, inv_p * w_mis_s));
+        }
+    }
+
+    // Apply HW RT god-ray sun shaft visibility!
+    f3 godray = mk3(0.0f, 0.0f, 0.0f);
+    if (s0_t >= 0.0f) {
+        float fog_t = env[7];
+        float t_max = fminf(pt.w, 28.0f);
+        float dt = t_max * 0.5f;
+        f3 ray_d = mul3(wo, -1.0f);
+        f3 sdir = mk3(env[0], env[1], env[2]);
+        f3 srad = mk3(env[4], env[5], env[6]);
+        f3 sig_s = mk3(env[15], env[16], env[17]);
+        float g = fminf(fmaxf(env[14], 0.0f), 0.82f);
+        float phase = hg_phase(dot3(ray_d, sdir), g);
+        float sun_sa = 6.283185307f * fmaxf(1.0f - env[3], 1e-5f);
+        float coeff = phase * sun_sa * 4.5f;
+        if (__float_as_uint(shared_hit_out[(total + pix) * 2 + 1].y) == 0U) {
+            float w = expf(-fog_t * s0_t) * dt * coeff;
+            godray.x += w * sig_s.x * srad.x;
+            godray.y += w * sig_s.y * srad.y;
+            godray.z += w * sig_s.z * srad.z;
+        }
+        if (__float_as_uint(shared_hit_out[(2 * total + pix) * 2 + 1].y) == 0U) {
+            float w = expf(-fog_t * s1_t) * dt * coeff;
+            godray.x += w * sig_s.x * srad.x;
+            godray.y += w * sig_s.y * srad.y;
+            godray.z += w * sig_s.z * srad.z;
+        }
+    }
+    if (vol_shaft_out != nullptr) {
+        vol_shaft_out[pix] = make_float4(godray.x, godray.y, godray.z, 1.0f);
+    } else {
+        direct_diff = add3(direct_diff, godray);
+    }
+    res_b_out[pix].z = 0.0f; res_b_out[pix].w = 0.0f;
+
+    if (dual_lobe) {
+        float wd = 1.0f - sf;
+        float dk0 = fmaxf(alb.x * wd, 0.03f), dk1 = fmaxf(alb.y * wd, 0.03f), dk2 = fmaxf(alb.z * wd, 0.03f);
+        float sk0 = fmaxf(spec_alb.x * sf, 0.03f), sk1 = fmaxf(spec_alb.y * sf, 0.03f), sk2 = fmaxf(spec_alb.z * sf, 0.03f);
+        if (direct_diff_out != nullptr) {
+            direct_diff_out[pix] = make_float4(direct_diff.x / dk0, direct_diff.y / dk1, direct_diff.z / dk2, sun_blk);
+            diff_irrad_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+        } else {
+            diff_irrad_out[pix] = make_float4(direct_diff.x / dk0, direct_diff.y / dk1, direct_diff.z / dk2, 1.0f);
+        }
+        spec_irrad_out[pix] = make_float4(direct_spec.x / sk0, direct_spec.y / sk1, direct_spec.z / sk2, 1.0f);
+    } else {
+        f3 eff = eff_albedo_pbr(alb, spec_alb, sf);
+        float d0 = fmaxf(eff.x, 0.05f), d1 = fmaxf(eff.y, 0.05f), d2 = fmaxf(eff.z, 0.05f);
+        f3 tot = add3(direct_diff, direct_spec);
+        if (direct_diff_out != nullptr) {
+            direct_diff_out[pix] = make_float4(tot.x / d0, tot.y / d1, tot.z / d2, sun_blk);
+            diff_irrad_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+        } else {
+            diff_irrad_out[pix] = make_float4(tot.x / d0, tot.y / d1, tot.z / d2, 1.0f);
+        }
+        spec_irrad_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+// 7F: Wavefront GI Query Emit — writes 0-ray diffuse queries + emits ONLY adaptive glossy bounce rays into shared_ray_in[half_total]!
+extern "C" __global__ void tlas_gi_emit_spec_rays_kernel(
+    const float* __restrict__ env,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    float4* __restrict__ spec_irrad_buf,
+    float* __restrict__ q_diff_geom,
+    float* __restrict__ q_diff_thru,
+    float* __restrict__ q_spec_geom,
+    int*   __restrict__ q_spec_pix_map,
+    float4* __restrict__ shared_ray_in,       // half_total rays (2 float4s each)
+    float4* __restrict__ spec_ray_w_pdf,      // half_total: (spec_w.x, spec_w.y, spec_w.z, pdf_spec)
+    const float4* __restrict__ nbsrf_spec_pred_unc,
+    unsigned int* __restrict__ adaptive_stats,
+    float tau_unc, int unc_mode,
+    float cx, float cy, float cz,
+    int W, int H, int gi_mode, int dual_lobe, int frame_parity, unsigned long long seed
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    int x = pix % W, y = pix / W;
+    int half_w = (W + 1) >> 1;
+    int half_total = H * half_w;
+    bool is_cb_active = (((x + y + frame_parity) & 1) == 0);
+    int hidx = y * half_w + (x >> 1);
+
+    q_diff_geom[15 * total + pix] = 0.0f;
+    if (is_cb_active && hidx < half_total) {
+        q_spec_geom[15 * half_total + hidx] = 0.0f;
+        q_spec_pix_map[hidx] = pix;
+        shared_ray_in[hidx * 2 + 1] = make_float4(0.0f, 1.0f, 0.0f, -1.0f);
+        spec_ray_w_pdf[hidx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    float4 pt = g_pos_t[pix];
+    if (pt.w < 0.0f) return;
+
+    f3 pos = mk3(pt.x, pt.y, pt.z);
+    float4 nr = g_norm_r[pix];
+    f3 norm = mk3(nr.x, nr.y, nr.z);
+    float rough = nr.w;
+    f3 wo = norm3(sub3(mk3(cx, cy, cz), pos));
+    float4 da = g_diff_alb[pix], sa = g_spec_alb[pix];
+    f3 alb = mk3(da.x, da.y, da.z), spec_alb = mk3(sa.x, sa.y, sa.z);
+    float sf = sa.w, wd = 1.0f - sf;
+    float fog_t = env[7];
+    float t_cam = (fog_t > 1e-6f) ? expf(-fog_t * pt.w) : 1.0f;
+
+    float dk0 = fmaxf(alb.x * wd, 0.03f), dk1 = fmaxf(alb.y * wd, 0.03f), dk2 = fmaxf(alb.z * wd, 0.03f);
+    float sk0 = fmaxf(spec_alb.x * sf, 0.03f), sk1 = fmaxf(spec_alb.y * sf, 0.03f), sk2 = fmaxf(spec_alb.z * sf, 0.03f);
+
+    if (gi_mode == 0) {
+        f3 eff = eff_albedo_pbr(alb, spec_alb, sf);
+        f3 thru = dual_lobe
+            ? mk3(t_cam / dk0, t_cam / dk1, t_cam / dk2)
+            : mk3(t_cam / fmaxf(eff.x, 0.05f), t_cam / fmaxf(eff.y, 0.05f), t_cam / fmaxf(eff.z, 0.05f));
+        write_soa_q(q_diff_geom, q_diff_thru, total, pix, pos, wo, norm, eff, rough, sf, thru);
+        return;
+    }
+
+    bool is_glossy = (sf > 0.15f && rough < 0.48f);
+    if (!is_glossy) {
+        f3 eff = eff_albedo_pbr(alb, spec_alb, sf);
+        f3 thru = dual_lobe
+            ? mk3(t_cam / dk0, t_cam / dk1, t_cam / dk2)
+            : mk3(t_cam / fmaxf(eff.x, 0.05f), t_cam / fmaxf(eff.y, 0.05f), t_cam / fmaxf(eff.z, 0.05f));
+        write_soa_q(q_diff_geom, q_diff_thru, total, pix, pos, wo, norm, eff, rough, sf, thru);
+        if (dual_lobe) spec_irrad_buf[pix].w = 1.0f;
+        return;
+    }
+
+    if (wd > 0.02f) {
+        f3 diff_refl = mul3(alb, wd);
+        write_soa_q(q_diff_geom, q_diff_thru, total, pix, pos, wo, norm, diff_refl, 0.85f, 0.0f, mk3(t_cam / dk0, t_cam / dk1, t_cam / dk2));
+    }
+
+    unsigned long long rng;
+    pcg_init(seed ^ 0xA5A55A5AULL, (unsigned long long)pix + 31ULL, &rng);
+
+    if (gi_mode == 4 && nbsrf_spec_pred_unc != nullptr && rough > 0.14f) {
+        float4 pu = nbsrf_spec_pred_unc[pix];
+        bool skip_ray = (unc_mode == 2) ? (rng_f32(&rng) < tau_unc) : (pu.w < tau_unc);
+        if (skip_ray) {
+            if (adaptive_stats != nullptr) atomicAdd(&adaptive_stats[0], 1U);
+            float4 sp_cur = spec_irrad_buf[pix];
+            spec_irrad_buf[pix] = make_float4(
+                sp_cur.x + pu.x * t_cam / sk0,
+                sp_cur.y + pu.y * t_cam / sk1,
+                sp_cur.z + pu.z * t_cam / sk2,
+                1.0f
+            );
+            return;
+        }
+        if (adaptive_stats != nullptr) atomicAdd(&adaptive_stats[1], 1U);
+    } else if (gi_mode == 4 && adaptive_stats != nullptr) {
+        atomicAdd(&adaptive_stats[1], 1U);
+    }
+
+    if (!is_cb_active) {
+        spec_irrad_buf[pix].w = 0.0f;
+        return;
+    }
+
+    f3 wi, spec_w; float pdf_spec;
+    if (!sample_ggx_spec_only(spec_alb, rough, sf, norm, wo, &rng, &wi, &pdf_spec, &spec_w)) {
+        spec_irrad_buf[pix].w = 1.0f;
+        return;
+    }
+    f3 ro1 = add3(pos, mul3(norm, 5e-4f));
+    if (hidx < half_total) {
+        shared_ray_in[hidx * 2 + 0] = make_float4(ro1.x, ro1.y, ro1.z, 1e-4f);
+        shared_ray_in[hidx * 2 + 1] = make_float4(wi.x, wi.y, wi.z, FLT_BIG);
+        spec_ray_w_pdf[hidx] = make_float4(spec_w.x, spec_w.y, spec_w.z, pdf_spec);
+    }
+}
+
+// 7G: Wavefront GI Finish — consumes Vulkan HW RT Glossy Bounce Hits & shades NEE + populates bounce neural queries!
+extern "C" __global__ void tlas_gi_finish_spec_rays_kernel(
+    const float4* __restrict__ shared_ray_in,
+    const float4* __restrict__ shared_hit_out,
+    const float4* __restrict__ spec_ray_w_pdf,
+    const int*   __restrict__ q_spec_pix_map,
+    const float* __restrict__ tlas_nodes,
+    const float* __restrict__ tlas_instances,
+    const float* __restrict__ blas_nodes,
+    const float* __restrict__ blas_tri_isect,
+    const float* __restrict__ blas_tri_shade,
+    const float* __restrict__ mats,
+    const unsigned int* __restrict__ atlas_ar,
+    const unsigned int* __restrict__ atlas_nm,
+    int num_textures,
+    const float* __restrict__ emissives,
+    const float2* __restrict__ emissive_alias,
+    int num_emit, int use_alias,
+    const float* __restrict__ env,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_spec_alb,
+    float4* __restrict__ spec_irrad_buf,
+    float* __restrict__ q_spec_geom,
+    float* __restrict__ q_spec_thru,
+    int half_total, unsigned long long seed
+) {
+    int hidx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (hidx >= half_total) return;
+
+    float4 wp = spec_ray_w_pdf[hidx];
+    if (wp.w <= 0.0f) return;
+
+    int pix = q_spec_pix_map[hidx];
+    float4 pt = g_pos_t[pix];
+    float4 sa = g_spec_alb[pix];
+    f3 spec_alb = mk3(sa.x, sa.y, sa.z);
+    float sf = sa.w;
+    float sk0 = fmaxf(spec_alb.x * sf, 0.03f), sk1 = fmaxf(spec_alb.y * sf, 0.03f), sk2 = fmaxf(spec_alb.z * sf, 0.03f);
+
+    float fog_t = env[7];
+    float t_cam = (fog_t > 1e-6f) ? expf(-fog_t * pt.w) : 1.0f;
+    bool has_sun = (env[4] + env[5] + env[6]) > 1e-4f;
+    float p_sun = (has_sun && num_emit > 0) ? 0.35f : (has_sun ? 1.0f : 0.0f);
+    float sun_sa = 6.283185307f * fmaxf(1.0f - env[3], 1e-5f);
+    float p_sun_dir = (has_sun ? p_sun : 0.0f) / sun_sa;
+
+    float4 r0 = shared_ray_in[hidx * 2 + 0];
+    float4 r1 = shared_ray_in[hidx * 2 + 1];
+    f3 ro1 = mk3(r0.x, r0.y, r0.z);
+    f3 wi  = mk3(r1.x, r1.y, r1.z);
+    f3 spec_w = mk3(wp.x, wp.y, wp.z);
+    float pdf_spec = wp.w;
+
+    float4 h0 = shared_hit_out[hidx * 2 + 0];
+    float4 h1r = shared_hit_out[hidx * 2 + 1];
+    TlasHit h1 = reconstruct_hit_from_hwrt(ro1, wi, h0, h1r, tlas_instances, blas_tri_isect, blas_tri_shade);
+
+    unsigned long long rng;
+    pcg_init(seed ^ 0xBEEF5A5AULL, (unsigned long long)pix + 97ULL, &rng);
+
+    f3 add_spec = mk3(0.0f, 0.0f, 0.0f);
+    if (!h1.found) {
+        f3 sky = eval_env_sky_base(wi, env);
+        if (has_sun && dot3(wi, mk3(env[0], env[1], env[2])) >= env[3]) {
+            float w_mis = (pdf_spec * pdf_spec) / fmaxf(pdf_spec * pdf_spec + p_sun_dir * p_sun_dir, 1e-12f);
+            sky = add3(sky, mul3(mk3(env[4], env[5], env[6]), w_mis));
+        }
+        add_spec = mul3(had3(spec_w, sky), t_cam);
+    } else {
+        PbrMat m1 = load_raw_mat(mats, h1.mat_id);
+        f3 n1 = h1.shade_n;
+        resolve_textured_pbr(&m1, &n1, h1.geom_n, h1.tang_w, h1.tang_sign, h1.uv_u, h1.uv_v, wi, atlas_ar, atlas_nm, num_textures);
+        float t_b1 = (fog_t > 1e-6f) ? expf(-fog_t * h1.t) : 1.0f;
+        f3 w_tot = mul3(spec_w, t_cam * t_b1);
+
+        if (lum3(m1.emit) > 1e-5f) {
+            float cos_l = fmaxf(fabsf(dot3(h1.geom_n, wi)), 1e-5f);
+            float p_em = (1.0f - p_sun) * (h1.t * h1.t) / fmaxf((float)max(num_emit, 1) * fmaxf(h1.area, 1e-6f) * cos_l, 1e-8f);
+            float w_mis = (pdf_spec * pdf_spec) / fmaxf(pdf_spec * pdf_spec + p_em * p_em, 1e-12f);
+            add_spec = add3(add_spec, mul3(had3(w_tot, m1.emit), w_mis));
+        } else {
+            f3 wo1 = mul3(wi, -1.0f);
+            f3 nee1 = sample_nee_tlas(
+                h1.pos, n1, wo1, m1.alb, m1.spec_alb, m1.rough, m1.spec_frac, &rng,
+                tlas_nodes, tlas_instances, blas_nodes, blas_tri_isect,
+                emissives, emissive_alias, num_emit, use_alias, env
+            );
+            add_spec = add3(add_spec, had3(w_tot, nee1));
+
+            f3 eff1 = eff_albedo_pbr(m1.alb, m1.spec_alb, m1.spec_frac);
+            f3 q_th = mk3(
+                fminf(w_tot.x / sk0, 8.0f),
+                fminf(w_tot.y / sk1, 8.0f),
+                fminf(w_tot.z / sk2, 8.0f)
+            );
+            write_soa_q(q_spec_geom, q_spec_thru, half_total, hidx, h1.pos, wo1, n1, eff1, m1.rough, m1.spec_frac, q_th);
+        }
+    }
+
+    float4 sp_cur = spec_irrad_buf[pix];
+    spec_irrad_buf[pix] = make_float4(
+        sp_cur.x + add_spec.x / sk0,
+        sp_cur.y + add_spec.y / sk1,
+        sp_cur.z + add_spec.z / sk2,
+        1.0f
+    );
+}
+
+// =================================================================================================
+// 8. EXP_016: Dedicated Soft-Sun Blocker Shadow + Control-Variate CV-NBSRF (gi_mode = 6)
+// =================================================================================================
+
+extern "C" __global__ void tlas_sun_shadow_sw_kernel(
+    const float* __restrict__ tlas_nodes,
+    const float* __restrict__ tlas_instances,
+    const float* __restrict__ blas_nodes,
+    const float* __restrict__ blas_tri_isect,
+    const float* __restrict__ blas_tri_shade,
+    const float* __restrict__ env,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    float4* __restrict__ sun_vis_out,
+    int W, int H, unsigned long long seed
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    float4 pt = g_pos_t[pix];
+    float sun_sum = env[4] + env[5] + env[6];
+    if (pt.w < 0.0f || sun_sum <= 1e-4f) {
+        sun_vis_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    float4 nr = g_norm_r[pix];
+    f3 norm = mk3(nr.x, nr.y, nr.z);
+    f3 sdir = mk3(env[0], env[1], env[2]);
+    if (dot3(norm, sdir) <= 1e-5f) {
+        sun_vis_out[pix] = make_float4(0.0f, 0.05f, 0.0f, 0.0f);
+        return;
+    }
+
+    unsigned long long rng;
+    pcg_init(seed ^ 0x51175117ULL, (unsigned long long)pix + 17ULL, &rng);
+    float u1 = rng_f32(&rng), u2 = rng_f32(&rng);
+    f3 wi = sample_sun_dir(sdir, env[3], u1, u2);
+    if (dot3(norm, wi) <= 1e-5f) {
+        sun_vis_out[pix] = make_float4(0.0f, 0.05f, u1, u2);
+        return;
+    }
+    f3 orig = add3(mk3(pt.x, pt.y, pt.z), mul3(norm, 5e-4f));
+    TlasHit h = tlas_intersect_closest(orig, wi, FLT_BIG, tlas_nodes, tlas_instances, blas_nodes, blas_tri_isect, blas_tri_shade);
+    if (h.found) {
+        sun_vis_out[pix] = make_float4(0.0f, fmaxf(h.t, 0.02f), u1, u2);
+    } else {
+        sun_vis_out[pix] = make_float4(1.0f, 0.0f, u1, u2);
+    }
+}
+
+extern "C" __global__ void tlas_sun_shadow_emit_rays_kernel(
+    const float* __restrict__ env,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    float4* __restrict__ sun_vis_out,
+    float4* __restrict__ shared_ray_in,
+    int W, int H, unsigned long long seed
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    shared_ray_in[pix * 2 + 0] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    shared_ray_in[pix * 2 + 1] = make_float4(0.0f, 1.0f, 0.0f, -1.0f);
+
+    float4 pt = g_pos_t[pix];
+    float sun_sum = env[4] + env[5] + env[6];
+    if (pt.w < 0.0f || sun_sum <= 1e-4f) {
+        sun_vis_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    float4 nr = g_norm_r[pix];
+    f3 norm = mk3(nr.x, nr.y, nr.z);
+    f3 sdir = mk3(env[0], env[1], env[2]);
+    if (dot3(norm, sdir) <= 1e-5f) {
+        sun_vis_out[pix] = make_float4(0.0f, 0.05f, 0.0f, 0.0f);
+        return;
+    }
+    unsigned long long rng;
+    pcg_init(seed ^ 0x51175117ULL, (unsigned long long)pix + 17ULL, &rng);
+    float u1 = rng_f32(&rng), u2 = rng_f32(&rng);
+    f3 wi = sample_sun_dir(sdir, env[3], u1, u2);
+    sun_vis_out[pix] = make_float4(0.0f, 0.05f, u1, u2);
+    if (dot3(norm, wi) <= 1e-5f) return;
+
+    f3 orig = add3(mk3(pt.x, pt.y, pt.z), mul3(norm, 5e-4f));
+    shared_ray_in[pix * 2 + 0] = make_float4(orig.x, orig.y, orig.z, 1e-4f);
+    shared_ray_in[pix * 2 + 1] = make_float4(wi.x, wi.y, wi.z, FLT_BIG);
+}
+
+extern "C" __global__ void tlas_sun_shadow_finish_kernel(
+    const float4* __restrict__ shared_ray_in,
+    const float4* __restrict__ shared_hit_out,
+    float4* __restrict__ sun_vis_out,
+    int W, int H
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pix >= W * H) return;
+    if (shared_ray_in[pix * 2 + 1].w <= 0.0f) return;
+    float t_hit = shared_hit_out[pix * 2 + 0].x;
+    float4 sv = sun_vis_out[pix];
+    if (t_hit >= 0.0f) {
+        sun_vis_out[pix] = make_float4(0.0f, fmaxf(t_hit, 0.02f), sv.z, sv.w);
+    } else {
+        sun_vis_out[pix] = make_float4(1.0f, 0.0f, sv.z, sv.w);
+    }
+}
+
+extern "C" __global__ void tlas_trace_batch_sw_kernel(
+    const float* __restrict__ tlas_nodes,
+    const float* __restrict__ tlas_instances,
+    const float* __restrict__ blas_nodes,
+    const float* __restrict__ blas_tri_isect,
+    const float* __restrict__ blas_tri_shade,
+    const float4* __restrict__ shared_ray_in,
+    float4* __restrict__ shared_hit_out,
+    const int* __restrict__ ray_count,
+    int max_rays
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int n_act = min(*ray_count, max_rays);
+    if (idx >= n_act) return;
+
+    float4 r0 = shared_ray_in[idx * 2 + 0];
+    float4 r1 = shared_ray_in[idx * 2 + 1];
+    if (r1.w <= 0.0f) {
+        shared_hit_out[idx * 2 + 0] = make_float4(-1.0f, 0.0f, 0.0f, 0.0f);
+        shared_hit_out[idx * 2 + 1] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    TlasHit h = tlas_intersect_closest(
+        mk3(r0.x, r0.y, r0.z), mk3(r1.x, r1.y, r1.z), r1.w,
+        tlas_nodes, tlas_instances, blas_nodes, blas_tri_isect, blas_tri_shade
+    );
+    if (h.found) {
+        unsigned int blas_tri_off = __float_as_uint(tlas_instances[h.inst_slot * 40 + 37]);
+        unsigned int local_tri = (h.tri_idx >= blas_tri_off) ? (h.tri_idx - blas_tri_off) : 0U;
+        shared_hit_out[idx * 2 + 0] = make_float4(h.t, h.u, h.v, __uint_as_float(h.inst_slot));
+        shared_hit_out[idx * 2 + 1] = make_float4(__uint_as_float(local_tri), __uint_as_float(0U), 0.0f, 0.0f);
+    } else {
+        shared_hit_out[idx * 2 + 0] = make_float4(-1.0f, 0.0f, 0.0f, 0.0f);
+        shared_hit_out[idx * 2 + 1] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+__inline__ __device__ f3 cosine_sample_hemisphere(f3 n, float u1, float u2) {
+    f3 tx, bx;
+    onb_f(n, &tx, &bx);
+    float sp, cp;
+    sincosf(6.283185307f * u2, &sp, &cp);
+    float r = sqrtf(fmaxf(u1, 0.0f));
+    float z = sqrtf(fmaxf(1.0f - u1, 0.0f));
+    return norm3(add3(add3(mul3(tx, r * cp), mul3(bx, r * sp)), mul3(n, z)));
+}
+
+extern "C" __global__ void tlas_cv_emit_rays_kernel(
+    const float* __restrict__ env,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    const float4* __restrict__ nbsrf_diff_pred_unc,
+    const float4* __restrict__ nbsrf_spec_pred_unc,
+    float4* __restrict__ diff_irrad_buf,
+    float4* __restrict__ spec_irrad_buf,
+    float4* __restrict__ shared_ray_in,
+    float4* __restrict__ cv_meta_w_p,
+    float4* __restrict__ cv_lhat_pdf,
+    int*    __restrict__ cv_pix_kind,
+    int*    __restrict__ cv_count,
+    unsigned int* __restrict__ adaptive_stats,
+    float tau_unc, int unc_mode,
+    float cx, float cy, float cz,
+    int W, int H, int max_cv_rays, unsigned long long seed
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    float4 pt = g_pos_t[pix];
+    if (pt.w < 0.0f) return;
+
+    f3 pos = mk3(pt.x, pt.y, pt.z);
+    float4 nr = g_norm_r[pix];
+    f3 norm = mk3(nr.x, nr.y, nr.z);
+    float rough = nr.w;
+    f3 wo = norm3(sub3(mk3(cx, cy, cz), pos));
+    float4 da = g_diff_alb[pix], sa = g_spec_alb[pix];
+    f3 alb = mk3(da.x, da.y, da.z), spec_alb = mk3(sa.x, sa.y, sa.z);
+    float sf = sa.w, wd = 1.0f - sf;
+
+    float fog_t = env[7];
+    float t_cam = (fog_t > 1e-6f) ? expf(-fog_t * pt.w) : 1.0f;
+    float dk0 = fmaxf(alb.x * wd, 0.03f), dk1 = fmaxf(alb.y * wd, 0.03f), dk2 = fmaxf(alb.z * wd, 0.03f);
+    float sk0 = fmaxf(spec_alb.x * sf, 0.03f), sk1 = fmaxf(spec_alb.y * sf, 0.03f), sk2 = fmaxf(spec_alb.z * sf, 0.03f);
+
+    int x = pix % W, y = pix / W;
+    float crevice = 0.0f;
+    float t_xm = pt.w, t_xp = pt.w, t_ym = pt.w, t_yp = pt.w;
+    const int ox[4] = {-1, 1, 0, 0};
+    const int oy[4] = {0, 0, -1, 1};
+    for (int k = 0; k < 4; ++k) {
+        int qx = x + ox[k], qy = y + oy[k];
+        if (qx < 0 || qx >= W || qy < 0 || qy >= H) continue;
+        int qp = qy * W + qx;
+        float4 ptq = g_pos_t[qp];
+        if (ptq.w < 0.0f) { crevice = 1.0f; continue; }
+        if (k == 0) t_xm = ptq.w; else if (k == 1) t_xp = ptq.w;
+        else if (k == 2) t_ym = ptq.w; else t_yp = ptq.w;
+        float4 nrq = g_norm_r[qp];
+        float nd = fmaxf(norm.x * nrq.x + norm.y * nrq.y + norm.z * nrq.z, 0.0f);
+        crevice = fmaxf(crevice, fminf(fmaxf((1.0f - nd) - 0.35f, 0.0f) * 3.0f, 1.0f));
+    }
+    float denom_t = fmaxf(pt.w, 0.25f);
+    float lap_z = (fabsf(t_xm + t_xp - 2.0f * pt.w) + fabsf(t_ym + t_yp - 2.0f * pt.w)) / denom_t;
+    crevice = fmaxf(crevice, fminf(fmaxf(lap_z - 0.015f, 0.0f) * 20.0f, 1.0f));
+
+    unsigned long long rng;
+    pcg_init(seed ^ 0xC07B07C0ULL, (unsigned long long)pix + 59ULL, &rng);
+
+    if (wd > 0.02f) {
+        float4 pd_u = nbsrf_diff_pred_unc[pix];
+        diff_irrad_buf[pix] = make_float4((pd_u.x * t_cam) / dk0, (pd_u.y * t_cam) / dk1, (pd_u.z * t_cam) / dk2, 1.0f);
+
+        float p_d = (unc_mode == 3)
+            ? fminf(fmaxf(tau_unc, 0.16f), 1.0f)
+            : fminf(fmaxf(0.16f + 0.40f * pd_u.w + 0.45f * crevice, 0.16f), 1.0f);
+        if (rng_f32(&rng) < p_d) {
+            f3 wi_d = cosine_sample_hemisphere(norm, rng_f32(&rng), rng_f32(&rng));
+            float ndwi = fmaxf(dot3(norm, wi_d), 1e-4f);
+            float pdf_d = ndwi * 0.318309886f;
+            int slot = atomicAdd(cv_count, 1);
+            if (slot < max_cv_rays) {
+                f3 ro1 = add3(pos, mul3(norm, 5e-4f));
+                shared_ray_in[slot * 2 + 0] = make_float4(ro1.x, ro1.y, ro1.z, 1e-4f);
+                shared_ray_in[slot * 2 + 1] = make_float4(wi_d.x, wi_d.y, wi_d.z, FLT_BIG);
+                cv_meta_w_p[slot] = make_float4(alb.x * wd * t_cam, alb.y * wd * t_cam, alb.z * wd * t_cam, p_d);
+                cv_lhat_pdf[slot] = make_float4(pd_u.x * t_cam, pd_u.y * t_cam, pd_u.z * t_cam, pdf_d);
+                cv_pix_kind[slot] = (int)((unsigned int)pix | 0x80000000U);
+            }
+            if (adaptive_stats != nullptr) atomicAdd(&adaptive_stats[3], 1U);
+        } else if (adaptive_stats != nullptr) {
+            atomicAdd(&adaptive_stats[2], 1U);
+        }
+    }
+
+    if (sf > 0.15f && rough < 0.48f) {
+        float4 ps_u = nbsrf_spec_pred_unc[pix];
+        float4 sp_cur = spec_irrad_buf[pix];
+        spec_irrad_buf[pix] = make_float4(
+            sp_cur.x + (ps_u.x * t_cam) / sk0,
+            sp_cur.y + (ps_u.y * t_cam) / sk1,
+            sp_cur.z + (ps_u.z * t_cam) / sk2,
+            1.0f
+        );
+
+        float p_s = (unc_mode == 3)
+            ? fminf(fmaxf(tau_unc, 0.22f), 1.0f)
+            : ((rough < 0.26f) ? 1.0f : fminf(fmaxf(0.28f + 0.65f * ps_u.w + 0.25f * crevice, 0.28f), 1.0f));
+        if (rng_f32(&rng) < p_s) {
+            f3 wi_s, spec_w; float pdf_spec;
+            if (sample_ggx_spec_only(spec_alb, rough, sf, norm, wo, &rng, &wi_s, &pdf_spec, &spec_w)) {
+                int slot = atomicAdd(cv_count, 1);
+                if (slot < max_cv_rays) {
+                    f3 ro1 = add3(pos, mul3(norm, 5e-4f));
+                    shared_ray_in[slot * 2 + 0] = make_float4(ro1.x, ro1.y, ro1.z, 1e-4f);
+                    shared_ray_in[slot * 2 + 1] = make_float4(wi_s.x, wi_s.y, wi_s.z, FLT_BIG);
+                    cv_meta_w_p[slot] = make_float4(spec_w.x * t_cam, spec_w.y * t_cam, spec_w.z * t_cam, p_s);
+                    cv_lhat_pdf[slot] = make_float4(ps_u.x * t_cam, ps_u.y * t_cam, ps_u.z * t_cam, pdf_spec);
+                    cv_pix_kind[slot] = (int)((unsigned int)pix | 0xC0000000U);
+                }
+                if (adaptive_stats != nullptr) atomicAdd(&adaptive_stats[1], 1U);
+            }
+        } else if (adaptive_stats != nullptr) {
+            atomicAdd(&adaptive_stats[0], 1U);
+        }
+    } else {
+        spec_irrad_buf[pix].w = 1.0f;
+    }
+}
+
+extern "C" __global__ void tlas_cv_shade_hits_kernel(
+    const float4* __restrict__ shared_ray_in,
+    const float4* __restrict__ shared_hit_out,
+    const float4* __restrict__ cv_meta_w_p,
+    const float4* __restrict__ cv_lhat_pdf,
+    const int*    __restrict__ cv_pix_kind,
+    const int*    __restrict__ cv_count,
+    const float*  __restrict__ tlas_nodes,
+    const float*  __restrict__ tlas_instances,
+    const float*  __restrict__ blas_nodes,
+    const float*  __restrict__ blas_tri_isect,
+    const float*  __restrict__ blas_tri_shade,
+    const float*  __restrict__ mats,
+    const unsigned int* __restrict__ atlas_ar,
+    const unsigned int* __restrict__ atlas_nm,
+    int num_textures,
+    const float*  __restrict__ emissives,
+    const float2* __restrict__ emissive_alias,
+    int num_emit, int use_alias,
+    const float*  __restrict__ env,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    float4* __restrict__ diff_irrad_buf,
+    float4* __restrict__ spec_irrad_buf,
+    float*  __restrict__ q_cv_geom,
+    float*  __restrict__ q_cv_thru,
+    int max_cv_rays, unsigned long long seed
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int n_act = min(*cv_count, max_cv_rays);
+    if (idx >= n_act) return;
+
+    q_cv_geom[15 * max_cv_rays + idx] = 0.0f;
+    unsigned int pk = (unsigned int)cv_pix_kind[idx];
+    if ((pk & 0x80000000U) == 0U) return;
+
+    int pix = (int)(pk & 0x3FFFFFFFU);
+    bool is_spec = ((pk & 0x40000000U) != 0U);
+
+    float4 da = g_diff_alb[pix], sa = g_spec_alb[pix];
+    float sf = sa.w, wd = 1.0f - sf;
+    float k0 = is_spec ? fmaxf(sa.x * sf, 0.03f) : fmaxf(da.x * wd, 0.03f);
+    float k1 = is_spec ? fmaxf(sa.y * sf, 0.03f) : fmaxf(da.y * wd, 0.03f);
+    float k2 = is_spec ? fmaxf(sa.z * sf, 0.03f) : fmaxf(da.z * wd, 0.03f);
+
+    float4 wp = cv_meta_w_p[idx];
+    float4 lp = cv_lhat_pdf[idx];
+    f3 w_cam = mk3(wp.x, wp.y, wp.z);
+    float p_prob = fmaxf(wp.w, 0.10f);
+    f3 lhat = mk3(lp.x, lp.y, lp.z);
+    float pdf_dir = fmaxf(lp.w, 1e-6f);
+
+    float4 r0 = shared_ray_in[idx * 2 + 0];
+    float4 r1 = shared_ray_in[idx * 2 + 1];
+    f3 ro1 = mk3(r0.x, r0.y, r0.z);
+    f3 wi  = mk3(r1.x, r1.y, r1.z);
+    float4 h0 = shared_hit_out[idx * 2 + 0];
+    float4 h1r = shared_hit_out[idx * 2 + 1];
+    TlasHit h1 = reconstruct_hit_from_hwrt(ro1, wi, h0, h1r, tlas_instances, blas_tri_isect, blas_tri_shade);
+
+    float fog_t = env[7];
+    bool has_sun = (env[4] + env[5] + env[6]) > 1e-4f;
+    float p_sun = (has_sun && num_emit > 0) ? 0.35f : (has_sun ? 1.0f : 0.0f);
+    float sun_sa = 6.283185307f * fmaxf(1.0f - env[3], 1e-5f);
+    float p_sun_dir = (has_sun ? p_sun : 0.0f) / sun_sa;
+
+    unsigned long long rng;
+    pcg_init(seed ^ 0x99887766ULL, (unsigned long long)idx + 113ULL, &rng);
+
+    f3 l_known = mk3(0.0f, 0.0f, 0.0f);
+    if (!h1.found) {
+        f3 sky = eval_env_sky_base(wi, env);
+        if (has_sun && dot3(wi, mk3(env[0], env[1], env[2])) >= env[3]) {
+            float w_mis = (pdf_dir * pdf_dir) / fmaxf(pdf_dir * pdf_dir + p_sun_dir * p_sun_dir, 1e-12f);
+            sky = add3(sky, mul3(mk3(env[4], env[5], env[6]), w_mis));
+        }
+        l_known = had3(w_cam, sky);
+    } else {
+        PbrMat m1 = load_raw_mat(mats, h1.mat_id);
+        f3 n1 = h1.shade_n;
+        resolve_textured_pbr(&m1, &n1, h1.geom_n, h1.tang_w, h1.tang_sign, h1.uv_u, h1.uv_v, wi, atlas_ar, atlas_nm, num_textures);
+        float t_b1 = (fog_t > 1e-6f) ? expf(-fog_t * h1.t) : 1.0f;
+        f3 w_tot = mul3(w_cam, t_b1);
+
+        if (lum3(m1.emit) > 1e-5f) {
+            float cos_l = fmaxf(fabsf(dot3(h1.geom_n, wi)), 1e-5f);
+            float p_em = (1.0f - p_sun) * (h1.t * h1.t) / fmaxf((float)max(num_emit, 1) * fmaxf(h1.area, 1e-6f) * cos_l, 1e-8f);
+            float w_mis = (pdf_dir * pdf_dir) / fmaxf(pdf_dir * pdf_dir + p_em * p_em, 1e-12f);
+            l_known = mul3(had3(w_tot, m1.emit), w_mis);
+        } else {
+            f3 wo1 = mul3(wi, -1.0f);
+            f3 nee1 = sample_nee_tlas(
+                h1.pos, n1, wo1, m1.alb, m1.spec_alb, m1.rough, m1.spec_frac, &rng,
+                tlas_nodes, tlas_instances, blas_nodes, blas_tri_isect,
+                emissives, emissive_alias, num_emit, use_alias, env
+            );
+            l_known = had3(w_tot, nee1);
+
+            f3 eff1 = eff_albedo_pbr(m1.alb, m1.spec_alb, m1.spec_frac);
+            f3 q_th = mk3(
+                fminf(w_tot.x / (p_prob * k0), 16.0f),
+                fminf(w_tot.y / (p_prob * k1), 16.0f),
+                fminf(w_tot.z / (p_prob * k2), 16.0f)
+            );
+            write_soa_q(q_cv_geom, q_cv_thru, max_cv_rays, idx, h1.pos, wo1, n1, eff1, m1.rough, m1.spec_frac, q_th);
+        }
+    }
+
+    float inv_pk0 = 1.0f / (p_prob * k0);
+    float inv_pk1 = 1.0f / (p_prob * k1);
+    float inv_pk2 = 1.0f / (p_prob * k2);
+    float4* dst_buf = is_spec ? spec_irrad_buf : diff_irrad_buf;
+    float4 cur = dst_buf[pix];
+    dst_buf[pix] = make_float4(
+        cur.x + (l_known.x - lhat.x) * inv_pk0,
+        cur.y + (l_known.y - lhat.y) * inv_pk1,
+        cur.z + (l_known.z - lhat.z) * inv_pk2,
+        1.0f
+    );
 }

@@ -12,3 +12,5 @@ results/*/videos/*.gif
 .venv/
 target/
 *.ppm
+assets/benchmarks/*.obj
+assets/benchmarks/*.mtl

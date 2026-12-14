@@ -6,7 +6,11 @@
 //!    `VK_KHR_swapchain` live interactive viewport.
 
 pub mod hw_rt;
+#[cfg(windows)]
+pub mod hybrid_gi;
 pub mod interop_viewer;
 
 pub use hw_rt::{bench_vk_hw_rt_scene, HwRtBenchResult};
+#[cfg(windows)]
+pub use hybrid_gi::VkCudaHybridGiEngine;
 pub use interop_viewer::{run_live_swapchain_viewer, verify_cuda_vulkan_zero_copy, ZeroCopyVerifyResult};

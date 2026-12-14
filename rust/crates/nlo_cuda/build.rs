@@ -63,12 +63,20 @@ fn main() {
         "svgf",
         "tlas_trace",
         "hash_nrc_wmma",
+        "hash_nbsrf",
         "svgf_dual",
     ] {
         let cu_path = PathBuf::from("kernels").join(format!("{name}.cu"));
         println!("cargo:rerun-if-changed={}", cu_path.display());
 
         let cubin_path = out_dir.join(format!("{name}.cubin"));
+        if let (Ok(cu_m), Ok(cb_m)) = (std::fs::metadata(&cu_path), std::fs::metadata(&cubin_path)) {
+            if let (Ok(t_cu), Ok(t_cb)) = (cu_m.modified(), cb_m.modified()) {
+                if t_cb >= t_cu && cb_m.len() > 0 {
+                    continue;
+                }
+            }
+        }
         let mut cmd = Command::new(&nvcc);
         if let Some(ref cdir) = cl_dir {
             cmd.arg("-ccbin").arg(cdir);

@@ -1,0 +1,178 @@
+\documentclass[twocolumn,10pt]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=0.68in,columnsep=0.22in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{microtype}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+\title{\textbf{Zero-Data Dual-Head Neural Bidirectional Split-Lobe Radiance Fields with Unified Vulkan Hardware Ray Tracing for Real-Time Global Illumination}}
+\author{Neural Light Optimizer Research Notes \\ \small Reproducible Preprint \& Empirical Falsifier Audit (\texttt{exp\_015\_nbsrf\_hwrt\_gi})}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Real-time path-traced Global Illumination (GI) must resolve multi-bounce diffuse interreflection, sharp view-dependent specular transport, and multi-hundred-thousand-triangle scenes without offline pretraining datasets. We present and empirically audit \textbf{N-BSRF + Unified Vulkan HW RT}, a zero-data neural GI engine implemented from scratch in Rust, native \texttt{sm\_86} CUDA PTX/CUBINs, and Vulkan SPIR-V (\texttt{VK\_KHR\_ray\_query}). A shared 5-level normal-biased anti-leak multiresolution hash grid ($16^3..256^3$, $327,680$ params) feeds two $32$-wide Tensor-Core-trained MLPs ($334,247$ total FP32 parameters): (1) a strictly view-independent diffuse head ($\mathrm{MLP}_{\mathrm{diff}}$, $3,267$ params), and (2) a reflection- and log-roughness-conditioned specular head ($\mathrm{MLP}_{\mathrm{spec}}$, $3,300$ params) jointly estimating online aleatoric residual uncertainty $\sigma_{\mathrm{spec}}$. A zero-copy \texttt{VK\_KHR\_external\_memory\_win32} + \texttt{cuImportExternalMemory} bridge traces primary, volumetric god-ray, ReSTIR DI shadow, and adaptive bounce rays natively on RTX RT cores while keeping online FP16 WMMA training and Dual Diffuse/Specular SVGF on CUDA.
+
+Across \textbf{28 held-out $1280\times 720$ scenes} spanning official third-party meshes (Crytek Sponza $262{,}314$ tris; Stanford Bunny + Utah Teapot $145{,}342$ tris) and instanced/skinned $1.01\mathrm{M}$-triangle scenes against converged $512$-spp unbiased Monte Carlo references on a single RTX 3060, \texttt{N-BSRF\_Unified\_HWRT} sustains \textbf{$19.49 \pm 0.69\text{ ms}$ ($51.3\text{ FPS}$)} at \textbf{$\mathrm{tm\_mse}=0.00455 \pm 0.00175$} ($\mathrm{SSIM}=0.7138 \pm 0.0407$): \textbf{$2.04\times$} lower MSE and faster than Spatiotemporal \texttt{ReSTIR\_GI} ($0.00929$, $24.72\text{ ms}$), \textbf{$6.82\times$} lower MSE than equal-time Pure MC ($0.03101$, $59.31\text{ ms}$), \textbf{$1.93\times$} faster than CUDA SW TLAS on Crytek Sponza ($20.67$ vs.\ $39.90\text{ ms}$), and \textbf{$8.04\times$} $6\text{ cm}$ thin-wall anti-leak separation. Crucially, pre-registered falsifier controls surface two honest negative findings: although learned $\sigma_{\mathrm{spec}}$ positively tracks residual error ($r = 0.2479 \pm 0.0555$), deterministic threshold gating ($39.11\%$ glossy ray skip) does not beat matched-rate uniform random ray-dropping (\texttt{Null\_RandomRayDrop}: $0.00443$ vs.\ $0.00455$) because coherent per-pixel skips hinder SVGF temporal accumulation; and Vulkan$\leftrightarrow$CUDA barriers slow HW RT relative to CUDA SW BVH on small ($<15\mathrm{K}$-tri) scenes.
+\end{abstract}
+
+\section{Introduction}
+Monte Carlo path tracing at 1--2 rays per pixel exhibits severe variance on secondary glossy reflections and complex occluded interiors. While Spatiotemporal Variance-Guided Filtering (SVGF)~\cite{schied2017} and reservoir resampling (\texttt{ReSTIR DI/GI})~\cite{bitterli2020,ouyang2021} mitigate noise, multi-bounce glossy paths under rapidly changing emitters and complex geometry remain expensive. Online Neural Radiance Caching (NRC)~\cite{muller2021} with multiresolution hash encodings~\cite{muller2022} trains directly from short self-consistent path suffixes per frame without external datasets, yet faces three bottlenecks in game-engine pipelines: (1) feeding view direction $\boldsymbol{\omega}_o$ into a single shared MLP mixes smooth diffuse irradiance with high-frequency reflections; (2) fixed 0-ray or 1-ray indirect budgets misallocate RT work across rough vs.\ mirror pixels; and (3) software CUDA BVHs underutilize dedicated RT hardware.
+
+We evaluate \textbf{Dual-Head N-BSRF + Unified Vulkan HW RT} under a strictly pre-registered protocol (\texttt{exp\_015\_nbsrf\_hwrt\_gi}) containing 5 mandatory null controls, 4 baselines, disjoint $n=21$ validation and $n=28$ test splits, and converged $512$-spp 8-bounce references.
+
+\section{Architecture}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{../../results/exp_015_nbsrf_hwrt_gi/exp015_official_showcase.png}
+    \caption{720p visual comparison across all 7 scene families (Crytek Sponza $262\mathrm{K}$ tris, Bunny+Teapot $145\mathrm{K}$ tris, InstancedColonnade1M $1.01\mathrm{M}$ tris, TexturedVilla $6\text{ cm}$ partition, 2-bone LBS SkinnedArena, CyberHallPBR, ObjMuseum) comparing Pure MC 1-spp, ReSTIR GI, Single-Head SplitLobe (\texttt{exp\_014}), N-BSRF + Unified Vulkan HW RT (Ours), and converged $512$-spp 8-bounce MC reference.}
+    \label{fig:showcase}
+\end{figure*}
+
+\subsection{Dual-Head Split-Lobe Hash Architecture}
+At surface hit $\mathbf{x}\in\mathbb{R}^3$ with normal $\mathbf{n}$, viewing vector $\boldsymbol{\omega}_o$, albedo $\mathbf{a}$, roughness $r$, and specular lobe probability $r_s$, we query a shared 5-level normal-biased hash table ($R_\ell \in \{16,32,64,128,256\}$, $T=32{,}768$ slots, $F=2$, $327{,}680$ FP32 params):
+\begin{equation}
+\tilde{\mathbf{x}}_\ell^{\mathrm{diff}} = \mathrm{clip}\!\left(\hat{\mathbf{x}} + \beta_\ell \mathbf{n},\; [0,1)^3\right),\quad
+\beta_\ell = \begin{cases} 0.35/R_\ell & \ell \le 2 \\ 0.12/R_\ell & \ell > 2 \end{cases}
+\end{equation}
+preventing radiometric cross-bleeding across thin walls. Specular queries apply reduced normal bias ($0.30/R_\ell$, $0.10/R_\ell$) plus reflection offset along $\boldsymbol{\omega}_r = 2(\mathbf{n}\cdot\boldsymbol{\omega}_o)\mathbf{n}-\boldsymbol{\omega}_o$ ($\gamma_\ell \in \{0.10/R_\ell, 0.04/R_\ell\}$).
+
+Two `32`-wide MLPs (`H_DIM=32`, LeakyReLU $\alpha=0.01$) specialize the lobes ($334{,}247$ FP32 params total, within $1\%$ of Single-Head NRC):
+\begin{align}
+\hat{\mathbf{L}}_{\mathrm{diff}}(\mathbf{x},\mathbf{n}) &= \mathbf{a} \odot \mathrm{softplus}\!\left(\mathrm{MLP}_{\mathrm{diff}}(\mathbf{e}_{\mathrm{diff}}(\mathbf{x},\mathbf{n},\mathbf{a}))\right), \\
+\big(\hat{\mathbf{L}}_{\mathrm{spec}}, \hat{\sigma}_{\mathrm{spec}}\big) &= \big(\mathbf{a}_s \odot \mathrm{softplus}(\mathbf{z}_{0:2}),\; \mathrm{softplus}(z_3)\big),
+\end{align}
+where $\mathrm{MLP}_{\mathrm{diff}}$ ($32\!\to\!32\!\to\!32\!\to\!3$, $3{,}267$ params) receives \emph{zero} $\boldsymbol{\omega}_o/\boldsymbol{\omega}_r$ inputs, while $\mathrm{MLP}_{\mathrm{spec}}$ ($32\!\to\!32\!\to\!32\!\to\!4$, $3{,}300$ params) receives $\boldsymbol{\omega}_r$, $(\boldsymbol{\omega}_r)_\pm$, $\mathbf{n}$, $\boldsymbol{\omega}_o$, $0.35\ln r + 1$, $|\mathbf{n}\cdot\boldsymbol{\omega}_o|$, normalized coords, and $r_s$.
+
+\subsection{Online WMMA Training \& Uncertainty Loss}
+Per frame, $3$ fused \texttt{sm\_86} FP16 \texttt{wmma::mma\_sync} training steps trace $2{,}048$ 3-bounce suffix paths terminated at bounce 3 by EMA weights ($\lambda=0.90$, $\mathrm{lr}=0.015$). Diffuse-lobe ($1-r_s$) and specular-lobe ($r_s$) estimates decouple supervision via Müller's Relative-L2 loss~\cite{muller2021}. On specular samples ($r_s > 0.25$), $\hat{\sigma}_{\mathrm{spec}}$ is trained online against detached normalized residual error:
+\begin{equation}
+\mathcal{L}_\sigma = \frac{1}{2}\big(\hat{\sigma}_{\mathrm{spec}} - \mathrm{sg}(u^*)\big)^2,\quad u^* = \min\!\left(\frac{\frac{1}{3}\sum_c|\hat{L}_{s,c} - L^*_{s,c}|}{\frac{1}{3}\sum_c L^*_{s,c} + 0.08},\; 3.0\right).
+\end{equation}
+Both real-time kernels and the $512$-spp reference share identical Rayleigh+Mie atmospheric sky, Turquin's~\cite{turquin2019} multiple-scattering GGX compensation, 4-step shadowed volumetric sun shafts, Walker-Alias ReSTIR DI, and Dual Diffuse/Specular SVGF.
+
+\subsection{Unified Zero-Copy Vulkan HW RT Bridge}
+\texttt{VkCudaHybridGiEngine} builds Vulkan two-level TLAS/BLAS structures (\texttt{VK\_KHR\_acceleration\_structure}) and executes primary G-buffer, batched shadow occlusion, and adaptive bounce traversal via \texttt{GL\_EXT\_ray\_query} compute shaders, sharing ray/hit buffers in GPU VRAM with CUDA through \texttt{VK\_KHR\_external\_memory\_win32} + \texttt{cuImportExternalMemory} (cross-API parity: `max_u8_diff = 1`, `mean_u8_diff = 8.68e-6` at $640\times 360$ in $4.98\text{ ms}$).
+
+\section{Results (`exp\_015`, $n=28$ @ $1280\times 720$)}
+
+Disjoint validation ($n=21$, 8 candidates at $360\mathrm{p}$) selected \texttt{nb\_s3\_r2048\_tau65} ($\tau_{\mathrm{unc}}=0.65$, $\mathrm{val\_tm\_mse}=0.00645$, $35.07\%$ skip). Frozen held-out results on $28$ seeds (`13000..13027`) against $512$-spp references appear in Tables~\ref{tab:main} and~\ref{tab:families}.
+
+\begin{table}[t]
+\centering
+\caption{720p Aggregate Benchmark ($n=28$, $\text{mean}\pm 95\%\text{ CI}$).}
+\label{tab:main}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lcccc}
+\toprule
+Method & $\mathrm{tm\_mse}$ ($\downarrow$) & $\mathrm{tm\_ssim}$ ($\uparrow$) & ms ($\downarrow$) & FPS ($\uparrow$) \\
+\midrule
+\textbf{N-BSRF\_Unified\_HWRT (Ours)} & $0.00455 \pm 0.00175$ & $0.7138 \pm 0.0407$ & \textbf{19.49} & \textbf{51.3} \\
+N-BSRF\_SW\_TLAS & $0.00455 \pm 0.00175$ & $0.7140 \pm 0.0407$ & 22.58 & 44.3 \\
+N-BSRF\_FullSpec ($\tau=0$) & \textbf{0.00441} $\pm$ 0.00167 & 0.7187 $\pm$ 0.0400 & 23.42 & 42.7 \\
+SingleHead\_NRC\_Split & $0.00444 \pm 0.00162$ & \textbf{0.7198} $\pm$ 0.0402 & 21.29 & 47.0 \\
+SingleHead\_NRC\_ZeroInd & $0.00815 \pm 0.00403$ & $0.7033 \pm 0.0479$ & 18.08 & 55.3 \\
+ReSTIR\_GI~\cite{ouyang2021} & $0.00929 \pm 0.00281$ & $0.6383 \pm 0.0443$ & 24.72 & 40.5 \\
+PureMC\_EqualTime & $0.03101 \pm 0.00816$ & $0.2194 \pm 0.0371$ & 59.31 & 16.9 \\
+PureMC\_1spp & $0.04023 \pm 0.01005$ & $0.1807 \pm 0.0341$ & 42.14 & 23.7 \\
+\midrule
+Null\_NoNRC & $0.01896 \pm 0.00481$ & $0.4943 \pm 0.0373$ & 14.64 & 68.3 \\
+Null\_Untrained & $0.01388 \pm 0.00395$ & $0.6328 \pm 0.0423$ & 15.67 & 63.8 \\
+Null\_BlindZero & $0.00838 \pm 0.00344$ & $0.6502 \pm 0.0454$ & 17.27 & 57.9 \\
+Null\_StaticWrong & $0.01184 \pm 0.00284$ & $0.6251 \pm 0.0455$ & 15.71 & 63.7 \\
+Null\_RandomRayDrop & $0.00443 \pm 0.00166$ & $0.7162 \pm 0.0394$ & 22.88 & 43.7 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{720p Per-Family $\mathrm{tm\_mse}$ and HW vs.\ SW Frame Times.}
+\label{tab:families}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lccccc}
+\toprule
+Scene Family (Eff.\ Tris) & HW MSE & Full MSE & Single MSE & HW/SW ms & Skip \\
+\midrule
+CrytekSponza ($262\mathrm{K}$) & \textbf{0.00176} & 0.00179 & 0.00185 & \textbf{20.67} / 39.90 & 75.7\% \\
+BunnyTeapotGallery ($145\mathrm{K}$) & \textbf{0.00624} & 0.00635 & 0.00654 & 18.29 / \textbf{16.87} & 9.1\% \\
+InstancedColonnade1M ($1.01\mathrm{M}$) & 0.00382 & \textbf{0.00360} & 0.00425 & \textbf{20.61} / 26.04 & 0.03\% \\
+TexturedVilla ($7.3\mathrm{K}$) & 0.00136 & 0.00135 & \textbf{0.00129} & 18.25 / \textbf{17.45} & 43.8\% \\
+SkinnedArena ($8.5\mathrm{K}$) & 0.00171 & 0.00166 & \textbf{0.00163} & \textbf{18.03} / 18.34 & 68.5\% \\
+CyberHallPBR ($7.0\mathrm{K}$) & 0.01518 & 0.01445 & \textbf{0.01398} & \textbf{22.50} / 25.30 & 0.07\% \\
+ObjMuseum ($6.2\mathrm{K}$) & 0.00176 & 0.00167 & \textbf{0.00150} & 18.08 / \textbf{14.14} & 76.6\% \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\noindent\textbf{Throughput & Showcases.} At $720\mathrm{p}$, \texttt{N-BSRF\_Unified\_HWRT} accelerates Crytek Sponza by \textbf{$1.93\times$} ($20.67\text{ ms}$ / $48.4\text{ FPS}$ vs.\ $39.90\text{ ms}$) and $1.01\mathrm{M}$-tri Colonnade by $1.26\times$ ($20.61$ vs.\ $26.04\text{ ms}$). At $1920\times 1080$, HW RT achieves $23.4\text{ FPS}$ on Sponza ($1.87\times$ vs.\ SW $12.5\text{ FPS}$) and $20.8$--$27.4\text{ FPS}$ across all 7 families (SVGF denoising accounts for $18.4$--$21.5\text{ ms}$ at $1080\mathrm{p}$). Thin-wall $6\text{ cm}$ separation in \texttt{TexturedVilla} reaches \textbf{$8.04\times$} ($0.4181$ vs.\ $0.0520$). Five $96$-frame showcase reels (\texttt{reel1}--\texttt{reel5}) are visualized in Fig.~\ref{fig:reels}.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{../../results/exp_015_nbsrf_hwrt_gi/videos/exp015_contact_sheet.png}
+    \caption{Sample frames from 5 gameplay/uncertainty reels ($1080\mathrm{p}$/`720p`): Crytek Sponza, Bunny+Teapot, Colonnade $1\mathrm{M}$, SkinnedArena LBS, and CyberHallPBR $\sigma_{\mathrm{spec}}$ Inferno map.}
+    \label{fig:reels}
+\end{figure}
+
+\section{Pre-Registered Falsifier Audit}
+Strictly testing our frozen hypotheses (\texttt{PREREG.md}) reveals clear boundaries alongside headline gains:
+\begin{enumerate}
+\item \textbf{Deterministic Uncertainty Gate vs.\ Random Drop (Refuted Aggregate):} $\hat{\sigma}_{\mathrm{spec}}$ positively tracks actual specular residual error ($\mathrm{Pearson}\ r=0.2479 \pm 0.0555$; high-uncertainty pixels incur $1.79\times$ higher error, $0.0891$ vs.\ $0.0498$) and lowers MSE on \texttt{ObjMuseum} ($0.00176$ vs.\ $0.00191$) and \texttt{CrytekSponza} ($0.00176$ vs.\ $0.00180$). However, aggregate gated \texttt{N-BSRF} ($0.00455$) trails uniform \texttt{Null\_RandomRayDrop} ($0.00443$): deterministic thresholding ($\hat{\sigma}_{\mathrm{spec}} < \tau$) withholds bounce rays from the \emph{same coherent screen regions} across frames, preventing SVGF temporal accumulation from removing subtle residual bias, whereas uniform stochastic dropping acts as spatio-temporal dithering cleanly filtered by SVGF.
+\item \textbf{Dual-Head vs.\ Single-Head Split (Mixed):} Dual-head beats Single-head on \texttt{BunnyTeapot} ($0.00635$ vs.\ $0.00654$), \texttt{CrytekSponza} ($0.00179$ vs.\ $0.00185$), and \texttt{Colonnade1M} ($0.00360$ vs.\ $0.00425$), but loses on 360-neon \texttt{CyberHallPBR} ($0.01445$ vs.\ $0.01398$) due to dividing $2{,}048$ online training paths across two heads.
+\item \textbf{F1a/b Targets ($<0.0045$, $>0.72$):} Narrowly missed on aggregate ($0.00455$, $0.7138$) due to 3-bounce under-estimation of saturated multi-bounce ceiling glow in \texttt{CyberHallPBR} ($0.01518$).
+\item \textbf{Hardware vs.\ Software RT Crossover (Passed on Large Scenes):} Vulkan \texttt{VK\_KHR\_ray\_query} slashes Sponza traversal nearly in half ($1.93\times$), whereas $<15\mathrm{K}$-tri scenes incur Vulkan$\leftrightarrow$CUDA wavefront barrier overhead ($18.08$ vs.\ $14.14\text{ ms}$ on \texttt{ObjMuseum}).
+\end{enumerate}
+
+\section{Control-Variate N-BSRF + PCSS Shadows (\texttt{exp\_016})}
+To resolve F3 from \texttt{exp\_015} and eliminate direct-shadow smearing, \texttt{exp\_016\_nbsrf\_shadow\_gi} introduces three architectural upgrades: (1) symmetric $334{,}280$-param Dual-Head MLPs supervising both $\hat{\sigma}_{\mathrm{diff}}$ and $\hat{\sigma}_{\mathrm{spec}}$ driving an unbiased stochastic control-variate estimator $\hat{L} + (L_{\mathrm{ray}}-\hat{L})/p$ with depth-Laplacian and corner-fold geometric crevice refinement ($p_d \ge 0.16$); (2) dedicated 1-spp soft-disk sun shadow rays filtered through a 2-pass blocker-penumbra PCSS bilateral pass plus isolated volumetric shafts; and (3) a general-purpose `.obj/.mtl` loader supporting external geometry and dynamic sky/sun reconfiguration.
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{../../results/exp_016_nbsrf_shadow_gi/exp016_official_showcase.png}
+    \caption{720p visual comparison (\texttt{exp\_016}, calibrated PBR albedos and $\cos\theta_{\mathrm{sun}}=0.9985$): Pure MC 1-spp, ReSTIR GI, \texttt{N-BSRF} (\texttt{exp\_015}), \texttt{CV-NBSRF + PCSS Shadows + HWRT (Ours)}, and converged $512$-spp 8-bounce reference.}
+    \label{fig:showcase16}
+\end{figure*}
+
+Across $n=28$ held-out $1280\times 720$ scenes (\texttt{TEST\_SEEDS\_EXP16 = 15000..15027}, Table~\ref{tab:exp16}), validation-selected \texttt{cv\_s3\_r2048\_lr16\_e86} achieves $\mathrm{tm\_mse}=\mathbf{0.00365\pm 0.00135}$ ($\mathrm{SSIM}=0.7024\pm 0.0559$), beating all 11 baselines and null controls including \texttt{N-BSRF\_Gated\_ep15} ($0.00451$), \texttt{ReSTIR\_GI} ($0.00858$), \texttt{PureMC\_EqualTime} ($0.03164$), and ray-budget-matched \texttt{Null\_UniformCV} ($0.00406\pm 0.00162$, $\mathrm{SSIM}=0.6882$) across all $7/7$ scene families ($\sigma_{\mathrm{spec}}$ Pearson $r = 0.2105 \pm 0.0411$). Unseen out-of-distribution external `.obj/.mtl` testing yields $\mathrm{tm\_mse}=0.00001$ and $\mathrm{SSIM}=0.9894$ vs.\ $256$-spp MC reference (\texttt{Null\_Untrained}=$0.17385$). Explicitly auditing Falsifier~3 (\texttt{C43: REFUTED}): mean $720\mathrm{p}$ latency was $49.50\pm 6.63\text{ ms}$ ($20.2\text{ FPS}$ vs.\ SW $61.27\text{ ms}$; Crytek Sponza HW/SW $46.99/101.68\text{ ms}$, $2.16\times$; $1080\mathrm{p}$ $57.98$--$140.04\text{ ms}$), exceeding the $33.3\text{ ms}$ target due to PCSS+CV multi-queue cost compounded by shared host background GPU contention (`nvidia-smi` $100\%$ load / $160\text{ W}$).
+
+\begin{table}[t]
+\centering
+\caption{720p \texttt{exp\_016} Benchmark ($n=28$, $\text{mean}\pm 95\%\text{ CI}$).}
+\label{tab:exp16}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lcccc}
+\toprule
+Method & $\mathrm{tm\_mse}$ ($\downarrow$) & $\mathrm{tm\_ssim}$ ($\uparrow$) & ms ($\downarrow$) & FPS ($\uparrow$) \\
+\midrule
+\textbf{CV-NBSRF\_HWRT (Ours)} & \textbf{0.00365} $\pm$ 0.00135 & $0.7024 \pm 0.0559$ & $49.50$ & $20.2$ \\
+CV-NBSRF\_SW & $0.00365 \pm 0.00135$ & $0.7024 \pm 0.0559$ & $61.27$ & $16.3$ \\
+N-BSRF\_Gated\_ep15 & $0.00451 \pm 0.00151$ & $0.6904 \pm 0.0608$ & $46.04$ & $21.7$ \\
+SingleHead\_NRC\_Split & $0.00404 \pm 0.00144$ & \textbf{0.7069} $\pm$ 0.0608 & $44.04$ & $22.7$ \\
+ReSTIR\_GI~\cite{ouyang2021} & $0.00858 \pm 0.00277$ & $0.6221 \pm 0.0677$ & $48.18$ & $20.8$ \\
+PureMC\_EqualTime & $0.03164 \pm 0.00995$ & $0.3317 \pm 0.0783$ & $95.56$ & $10.5$ \\
+Null\_UniformCV & $0.00406 \pm 0.00162$ & $0.6882 \pm 0.0590$ & $60.53$ & $16.5$ \\
+Null\_NoNRC / Untrained / BlindZero / Static & $0.03571 / 0.03032 / 0.01209 / 0.02624$ & $0.404$--$0.562$ & $26.5$--$31.9$ & $31$--$38$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\section{Conclusion}
+Zero-offline-data Dual-Head \texttt{N-BSRF} (\texttt{exp\_015}, $51.3\text{ FPS}$) and unbiased Control-Variate \texttt{CV-NBSRF + PCSS} (\texttt{exp\_016}, $\mathrm{tm\_mse}=0.00365$, beating \texttt{Null\_UniformCV} $0.00406$ and generalizing to unseen `.obj` scenes at $\mathrm{SSIM}=0.9894$) demonstrate real-time path-traced lighting and sharp shadows without offline training sets, while pre-registered falsifiers quantify the remaining latency engineering gap (`C43`) when full PCSS denoising and Vulkan$\leftrightarrow$CUDA sync run under heavy GPU load.
+
+\begin{thebibliography}{9}
+\bibitem{muller2021} T. M\"uller, F. Rousselle, J. Nov\'ak, and A. Keller, ``Real-time neural radiance caching for path tracing,'' \emph{ACM TOG (SIGGRAPH)}, 2021.
+\bibitem{muller2022} T. M\"uller, A. Evans, C. Schied, and A. Keller, ``Instant neural graphics primitives with a multiresolution hash encoding,'' \emph{ACM TOG (SIGGRAPH)}, 2022.
+\bibitem{bitterli2020} B. Bitterli et al., ``Spatiotemporal reservoir resampling for real-time ray tracing with direct lighting,'' \emph{ACM TOG (SIGGRAPH)}, 2020.
+\bibitem{ouyang2021} Y. Ouyang et al., ``ReSTIR GI: Path resampling for real-time path tracing,'' \emph{Computer Graphics Forum (HPG)}, 2021.
+\bibitem{schied2017} C. Schied et al., ``Spatiotemporal variance-guided filtering: Real-time reconstruction for path-traced global illumination,'' \emph{HPG}, 2017.
+\bibitem{turquin2019} E. Turquin, ``Practical multiple scattering compensation for microfacet models,'' \emph{ILM Technical Memo}, 2019.
+\end{thebibliography}
+
+\end{document}

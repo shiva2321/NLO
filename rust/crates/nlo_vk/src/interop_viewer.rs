@@ -580,10 +580,13 @@ impl LiveViewerApp {
             let mname = match self.cfg.gi_mode {
                 0 => "ZeroInd",
                 1 => "Hyb1B",
-                _ => "SplitLobe",
+                2 => "SplitLobe",
+                3 => "ReSTIR_GI",
+                4 => "NbsrfAdaptive",
+                _ => "NbsrfFullSpec",
             };
             w.set_title(&format!(
-                "NLO AAA Neural GI [Zero-Copy CUDA->Vulkan] | {} | {} | {:.1} FPS ({:.1} ms) | 1/2/3 Mode | Space Pause | WASD Move",
+                "NLO Neural GI [Zero-Copy CUDA->Vulkan] | {} | {} | {:.1} FPS ({:.1} ms) | 1-6 Mode | Space Pause | WASD Move",
                 self.scene.family.name(), mname, self.fps_ema, res.total_ms
             ));
         }
@@ -722,6 +725,9 @@ impl ApplicationHandler for LiveViewerApp {
                     KeyCode::Digit1 if down => self.cfg.gi_mode = 0,
                     KeyCode::Digit2 if down => self.cfg.gi_mode = 1,
                     KeyCode::Digit3 if down => self.cfg.gi_mode = 2,
+                    KeyCode::Digit4 if down => self.cfg.gi_mode = 3,
+                    KeyCode::Digit5 if down => self.cfg.gi_mode = 4,
+                    KeyCode::Digit6 if down => self.cfg.gi_mode = 5,
                     _ => {}
                 }
             }

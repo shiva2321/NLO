@@ -1,0 +1,157 @@
+{
+  "_meta": {
+    "exp_id": "exp_016_nbsrf_shadow_gi_tuning",
+    "git_commit": "a0b67479acf94deae6eab99eec369fba0206d8de",
+    "git_dirty": true,
+    "seeds": [
+      14000,
+      14001,
+      14002,
+      14003,
+      14004,
+      14005,
+      14006,
+      14007,
+      14008,
+      14009,
+      14010,
+      14011,
+      14012,
+      14013,
+      14014,
+      14015,
+      14016,
+      14017,
+      14018,
+      14019,
+      14020
+    ],
+    "config": {
+      "resolution": [
+        640,
+        360
+      ],
+      "ref_spp": 128,
+      "n_frames": 16,
+      "families": [
+        "CrytekSponza",
+        "BunnyTeapotGallery",
+        "InstancedColonnade1M",
+        "TexturedVilla",
+        "SkinnedArena",
+        "CyberHallPBR",
+        "ObjMuseum"
+      ],
+      "num_candidates": 8
+    },
+    "command": "d:\\Neural_fluids\\scripts\\tune_exp016_shadow.py",
+    "timestamp_utc": "2026-12-14T19:44:14+00:00",
+    "python": "3.12.10"
+  },
+  "elapsed_s": 81.00009580000187,
+  "configs_tried": [
+    {
+      "name": "cv_s2_r1536_lr12_e90",
+      "train_steps": 2,
+      "train_rays": 1536,
+      "lr": 0.012,
+      "ema_decay": 0.9,
+      "val_mean_tm_mse": 0.006973505089646178,
+      "val_std_tm_mse": 0.006783225762725502,
+      "val_mean_tm_ssim": 0.575385588146055,
+      "val_mean_ms_360p": 13.357611904761907,
+      "val_diff_trace_frac": 0.4624371605907382
+    },
+    {
+      "name": "cv_s2_r2048_lr12_e92",
+      "train_steps": 2,
+      "train_rays": 2048,
+      "lr": 0.012,
+      "ema_decay": 0.92,
+      "val_mean_tm_mse": 0.007539099330306062,
+      "val_std_tm_mse": 0.007224061389605478,
+      "val_mean_tm_ssim": 0.5721508939585183,
+      "val_mean_ms_360p": 20.233351785714284,
+      "val_diff_trace_frac": 0.4574272031657197
+    },
+    {
+      "name": "cv_s2_r2048_lr15_e90",
+      "train_steps": 2,
+      "train_rays": 2048,
+      "lr": 0.015,
+      "ema_decay": 0.9,
+      "val_mean_tm_mse": 0.006714069303379299,
+      "val_std_tm_mse": 0.006477593335285647,
+      "val_mean_tm_ssim": 0.5785444134905395,
+      "val_mean_ms_360p": 18.476733333333332,
+      "val_diff_trace_frac": 0.4589639039641406
+    },
+    {
+      "name": "cv_s2_r2048_lr18_e88",
+      "train_steps": 2,
+      "train_rays": 2048,
+      "lr": 0.018,
+      "ema_decay": 0.88,
+      "val_mean_tm_mse": 0.006267516061824431,
+      "val_std_tm_mse": 0.006102017051211061,
+      "val_mean_tm_ssim": 0.5825548791455256,
+      "val_mean_ms_360p": 17.042733333333334,
+      "val_diff_trace_frac": 0.45860726267217766
+    },
+    {
+      "name": "cv_s2_r3072_lr15_e88",
+      "train_steps": 2,
+      "train_rays": 3072,
+      "lr": 0.015,
+      "ema_decay": 0.88,
+      "val_mean_tm_mse": 0.006361640118692194,
+      "val_std_tm_mse": 0.006171510328246857,
+      "val_mean_tm_ssim": 0.5814194697401931,
+      "val_mean_ms_360p": 21.04881964285714,
+      "val_diff_trace_frac": 0.4647567258927334
+    },
+    {
+      "name": "cv_s3_r2048_lr12_e90",
+      "train_steps": 3,
+      "train_rays": 2048,
+      "lr": 0.012,
+      "ema_decay": 0.9,
+      "val_mean_tm_mse": 0.005962472122473205,
+      "val_std_tm_mse": 0.005754313427905279,
+      "val_mean_tm_ssim": 0.5856017765085322,
+      "val_mean_ms_360p": 15.09390595238095,
+      "val_diff_trace_frac": 0.47266903384276565
+    },
+    {
+      "name": "cv_s3_r2048_lr16_e86",
+      "train_steps": 3,
+      "train_rays": 2048,
+      "lr": 0.016,
+      "ema_decay": 0.86,
+      "val_mean_tm_mse": 0.005780511702484114,
+      "val_std_tm_mse": 0.005690982543676624,
+      "val_mean_tm_ssim": 0.5878535923374093,
+      "val_mean_ms_360p": 22.47905654761905,
+      "val_diff_trace_frac": 0.48116030322583103
+    },
+    {
+      "name": "cv_s3_r2560_lr15_e88",
+      "train_steps": 3,
+      "train_rays": 2560,
+      "lr": 0.015,
+      "ema_decay": 0.88,
+      "val_mean_tm_mse": 0.00581320522487272,
+      "val_std_tm_mse": 0.005677278100129225,
+      "val_mean_tm_ssim": 0.5877152230602939,
+      "val_mean_ms_360p": 18.707491666666666,
+      "val_diff_trace_frac": 0.47733345282643536
+    }
+  ],
+  "selected_config": {
+    "name": "cv_s3_r2048_lr16_e86",
+    "train_steps": 3,
+    "train_rays": 2048,
+    "lr": 0.016,
+    "ema_decay": 0.86
+  }
+}

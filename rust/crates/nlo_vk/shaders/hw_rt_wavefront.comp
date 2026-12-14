@@ -1,0 +1,96 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0, set = 0) uniform accelerationStructureEXT topLevelAS;
+
+layout(std430, binding = 1, set = 0) readonly buffer RayInBuf {
+    vec4 ray_in[];   // 2 vec4s per ray: [i*2] = (ox, oy, oz, tmin), [i*2+1] = (dx, dy, dz, tmax)
+};
+
+layout(std430, binding = 2, set = 0) writeonly buffer HitOutBuf {
+    vec4 hit_out[];  // 2 vec4s per ray: [i*2] = (t, u, v, u2f(inst_slot)), [i*2+1] = (u2f(local_tri), u2f(occ), 0, 0)
+};
+
+layout(push_constant) uniform Push {
+    vec4 cam_pos_w;     // xyz = cam_pos, w = width
+    vec4 cam_fwd_h;     // xyz = fwd, w = height
+    vec4 cam_right_jx;  // xyz = right_scaled, w = jitter_x
+    vec4 cam_up_jy;     // xyz = up_scaled, w = jitter_y
+    uvec4 params;       // x = mode (0=primary, 1=closest, 2=occlusion), y = ray_count
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint count = pc.params.y;
+    if (idx >= count) return;
+
+    uint mode = pc.params.x;
+
+    if (mode == 2u) {
+        // Batched hardware occlusion shadow rays (TerminateOnFirstHit!)
+        vec4 r0 = ray_in[idx * 2u + 0u];
+        vec4 r1 = ray_in[idx * 2u + 1u];
+        if (r1.w <= 0.0) {
+            hit_out[idx * 2u + 1u] = vec4(0.0, uintBitsToFloat(0u), 0.0, 0.0);
+            return;
+        }
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(
+            rq, topLevelAS,
+            gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+            0xFF, r0.xyz, max(r0.w, 1e-5), r1.xyz, r1.w
+        );
+        while (rayQueryProceedEXT(rq)) {}
+        uint occ = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) ? 1u : 0u;
+        hit_out[idx * 2u + 1u] = vec4(0.0, uintBitsToFloat(occ), 0.0, 0.0);
+        return;
+    }
+
+    vec3 ro;
+    vec3 rd;
+    float tmin;
+    float tmax;
+
+    if (mode == 0u) {
+        uint W = uint(pc.cam_pos_w.w);
+        uint H = uint(pc.cam_fwd_h.w);
+        uint x = idx % W;
+        uint y = idx / W;
+        float u = ((float(x) + 0.5 + pc.cam_right_jx.w) / float(W)) * 2.0 - 1.0;
+        float v = 1.0 - ((float(y) + 0.5 + pc.cam_up_jy.w) / float(H)) * 2.0;
+        ro = pc.cam_pos_w.xyz;
+        rd = normalize(pc.cam_fwd_h.xyz + pc.cam_right_jx.xyz * u + pc.cam_up_jy.xyz * v);
+        tmin = 1e-4;
+        tmax = 1e20;
+    } else {
+        vec4 r0 = ray_in[idx * 2u + 0u];
+        vec4 r1 = ray_in[idx * 2u + 1u];
+        if (r1.w <= 0.0) {
+            hit_out[idx * 2u + 0u] = vec4(-1.0, 0.0, 0.0, 0.0);
+            hit_out[idx * 2u + 1u] = vec4(0.0);
+            return;
+        }
+        ro = r0.xyz;
+        tmin = max(r0.w, 1e-5);
+        rd = r1.xyz;
+        tmax = r1.w;
+    }
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, 0xFF, ro, tmin, rd, tmax);
+    while (rayQueryProceedEXT(rq)) {}
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        float t = rayQueryGetIntersectionTEXT(rq, true);
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        uint inst_slot = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
+        uint local_tri = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+        hit_out[idx * 2u + 0u] = vec4(t, bary.x, bary.y, uintBitsToFloat(inst_slot));
+        hit_out[idx * 2u + 1u] = vec4(uintBitsToFloat(local_tri), uintBitsToFloat(0u), 0.0, 0.0);
+    } else {
+        hit_out[idx * 2u + 0u] = vec4(-1.0, 0.0, 0.0, 0.0);
+        hit_out[idx * 2u + 1u] = vec4(0.0);
+    }
+}

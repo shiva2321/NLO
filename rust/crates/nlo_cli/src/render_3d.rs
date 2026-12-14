@@ -496,7 +496,7 @@ pub fn run_cli_aaa(
     let mut ws = CudaAaaGiWorkspace::new(&cu, &kernels, &sc, width, height, 42).unwrap();
 
     let mut cfg = AaaGiConfig::default();
-    cfg.gi_mode = gi_mode.min(2);
+    cfg.gi_mode = gi_mode.min(5);
     cfg.profile_stages = true;
 
     let mut last = None;
@@ -515,7 +515,14 @@ pub fn run_cli_aaa(
         let tm = |v: f32| { let x = v.max(0.0) as f64; x / (1.0 + x) };
         a.iter().zip(b.iter()).map(|(&x, &y)| (tm(x) - tm(y)).powi(2)).sum::<f64>() / a.len().max(1) as f64
     };
-    let tag = match cfg.gi_mode { 0 => "ZeroInd", 1 => "Hyb1B", _ => "SplitLobe" };
+    let tag = match cfg.gi_mode {
+        0 => "ZeroInd",
+        1 => "Hyb1B",
+        2 => "SplitLobe",
+        3 => "ReSTIR_GI",
+        4 => "NbsrfAdaptive",
+        _ => "NbsrfFullSpec",
+    };
     println!(
         "[CUDA AAA {scene_name} | {} eff tris ({} uniq) / {} emits | {width}x{height} {tag}] tmMSE={:.5} ({:.2} ms/f, {:.1} FPS | gbuf={:.2} restir={:.2} train={:.2} eval={:.2} svgf={:.2}) vs PureMC1={:.5} ({mc1_ms:.2} ms) | Ref128={ref_ms:.0}ms",
         ws.effective_instanced_tris, ws.unique_blas_tris, ws.num_emissives,

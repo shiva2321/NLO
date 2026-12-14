@@ -2,10 +2,15 @@
 
 from .scenes import (
     AAA_FAMILIES,
+    EXP15_FAMILIES,
     GAME_FAMILIES,
     TEST_SEEDS_AAA,
+    TEST_SEEDS_EXP15,
+    TEST_SEEDS_EXP16,
     TEST_SEEDS_GAME,
     VAL_SEEDS_AAA,
+    VAL_SEEDS_EXP15,
+    VAL_SEEDS_EXP16,
     VAL_SEEDS_GAME,
     AaaRenderConfig,
     GameRenderConfig,
@@ -20,10 +25,15 @@ from .scenes import (
 
 __all__ = [
     "AAA_FAMILIES",
+    "EXP15_FAMILIES",
     "GAME_FAMILIES",
     "TEST_SEEDS_AAA",
+    "TEST_SEEDS_EXP15",
+    "TEST_SEEDS_EXP16",
     "TEST_SEEDS_GAME",
     "VAL_SEEDS_AAA",
+    "VAL_SEEDS_EXP15",
+    "VAL_SEEDS_EXP16",
     "VAL_SEEDS_GAME",
     "AaaRenderConfig",
     "GameRenderConfig",

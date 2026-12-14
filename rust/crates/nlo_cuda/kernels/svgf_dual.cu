@@ -186,8 +186,8 @@ extern "C" __global__ void svgf_dual_temporal_kernel(
             acc_hd += w * diff_hist_prev[qpix];
             sum_wd += w;
 
-            // Stricter specular history acceptance on smooth mirrors/puddles
-            if (dual_lobe && ndot > ((rough < 0.20f) ? 0.95f : 0.90f) && fabsf(rough - nr_q.w) < 0.08f) {
+            // Stricter specular history acceptance on near-mirrors, curved-mesh tolerance on satin metals
+            if (dual_lobe && ndot > ((rough < 0.12f) ? 0.94f : 0.86f) && fabsf(rough - nr_q.w) < 0.08f) {
                 float4 sp = spec_prev[qpix];
                 float2 smp = spec_mom_prev[qpix];
                 acc_s.x += w * sp.x; acc_s.y += w * sp.y; acc_s.z += w * sp.z;
@@ -393,8 +393,8 @@ extern "C" __global__ void svgf_spec_atrous_kernel(
     unsigned int mid_c = g_mat_id[pix];
     float lc = luma4(c);
 
-    // Narrower edge-stopping scaled by roughness so semi-glossy reflections stay crisp!
-    float r_scale = fminf(fmaxf((rough - 0.08f) / 0.45f, 0.15f), 1.0f);
+    // Narrower edge-stopping scaled by roughness so semi-glossy reflections stay crisp while suppressing 1-spp fireflies!
+    float r_scale = fminf(fmaxf((rough - 0.06f) / 0.42f, 0.24f), 1.0f);
     float sigma_l = (2.2f * sqrtf(fmaxf(c.w, 1e-6f)) + 0.025f) * r_scale;
     float sigma_z = fmaxf(0.025f * pt.w * (float)step_size, 0.015f);
     float n_pow = 160.0f / fmaxf(rough, 0.12f);
@@ -434,7 +434,113 @@ extern "C" __global__ void svgf_spec_atrous_kernel(
     spec_out[pix] = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc_v / fmaxf(w2sum, 1e-6f));
 }
 
-// Pass 4: Dual PBR Albedo Remodulation + Atmospheric Fog In-Scattering -> Linear RGB (+ optional RGBA8 sRGB for Zero-Copy Vulkan!)
+// Pass 3C: PCSS Blocker-Penumbra-Aware Direct Shadow À-Trous Filter (keeps contact shadows sharp, smooths soft penumbras!)
+// Input/output `.w` carries sun blocker distance `t_blk` (> 0 when in sun shadow -> larger blur radius!).
+extern "C" __global__ void svgf_direct_shadow_atrous_kernel(
+    const float4* __restrict__ direct_in,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    const unsigned int* __restrict__ g_mat_id,
+    float4* __restrict__ direct_out,
+    int W, int H, int step_size
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    float4 pt = g_pos_t[pix];
+    float4 c = direct_in[pix];
+    if (pt.w < 0.0f) {
+        direct_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    int x = pix % W, y = pix / W;
+    float4 nr = g_norm_r[pix];
+    unsigned int mid_c = g_mat_id[pix];
+    float lc = luma4(c);
+    float t_blk = c.w;
+
+    // Penumbra scale from blocker distance: contact shadow (< 0.45m) keeps tight 1-px edge; far penumbra smooths softly!
+    float pen = fminf(fmaxf(t_blk / 3.5f, 0.18f), 1.0f);
+    // Notice when unoccluded (t_blk <= 0) but adjacent to soft penumbra, allow luma-stopping neighbor influence
+    float kw1 = (t_blk > 0.01f) ? (0.35f + 0.35f * pen) : 0.45f;
+    float sigma_l = fmaxf(0.18f * lc + 0.06f, 0.06f);
+    float sigma_z = fmaxf(0.025f * pt.w * (float)step_size, 0.015f);
+
+    const float kw[2] = {1.0f, kw1};
+    float3 acc = make_float3(c.x, c.y, c.z);
+    float wsum = 1.0f;
+    float max_blk = t_blk;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        int py = y + dy * step_size;
+        if (py < 0 || py >= H) continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int px = x + dx * step_size;
+            if (px < 0 || px >= W) continue;
+            int q = py * W + px;
+            float4 ptq = g_pos_t[q];
+            if (ptq.w < 0.0f) continue;
+            float4 nrq = g_norm_r[q];
+            float nd = fmaxf(nr.x * nrq.x + nr.y * nrq.y + nr.z * nrq.z, 0.0f);
+            float wn = powf(nd, 128.0f);
+            float wz = expf(-fabsf(pt.w - ptq.w) / sigma_z);
+            float wm = (g_mat_id[q] == mid_c) ? 1.0f : 0.15f;
+            float4 iq = direct_in[q];
+            float wl = expf(-fabsf(lc - luma4(iq)) / sigma_l);
+            float w = kw[abs(dx)] * kw[abs(dy)] * wn * wz * wm * wl;
+            acc.x += w * iq.x; acc.y += w * iq.y; acc.z += w * iq.z;
+            max_blk = fmaxf(max_blk, iq.w);
+            wsum += w;
+        }
+    }
+    float inv = 1.0f / fmaxf(wsum, 1e-6f);
+    direct_out[pix] = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, max_blk * 0.85f);
+}
+
+// Pass 3D: Clean Depth-Aware Volumetric Sun Shaft Filter (no albedo division artifacts!)
+extern "C" __global__ void svgf_vol_smooth_kernel(
+    const float4* __restrict__ vol_in,
+    const float4* __restrict__ g_pos_t,
+    float4* __restrict__ vol_out,
+    int W, int H, int step_size
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+    float4 pt = g_pos_t[pix];
+    float4 c = vol_in[pix];
+    if (pt.w < 0.0f) {
+        vol_out[pix] = c;
+        return;
+    }
+    int x = pix % W, y = pix / W;
+    float sigma_z = fmaxf(0.08f * pt.w * (float)step_size, 0.05f);
+    float3 acc = make_float3(c.x, c.y, c.z);
+    float wsum = 1.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int py = y + dy * step_size;
+        if (py < 0 || py >= H) continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int px = x + dx * step_size;
+            if (px < 0 || px >= W) continue;
+            int q = py * W + px;
+            float4 ptq = g_pos_t[q];
+            if (ptq.w < 0.0f) continue;
+            float wz = expf(-fabsf(pt.w - ptq.w) / sigma_z);
+            float4 vq = vol_in[q];
+            acc.x += wz * vq.x; acc.y += wz * vq.y; acc.z += wz * vq.z;
+            wsum += wz;
+        }
+    }
+    float inv = 1.0f / fmaxf(wsum, 1e-6f);
+    vol_out[pix] = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, 1.0f);
+}
+
+// Pass 4: Dual PBR Albedo Remodulation + Optional Direct Shadow / Volumetric Add -> Linear RGB (+ ACES RGBA8)
 __inline__ __device__ float aces_tm(float x) {
     x = fmaxf(x, 0.0f);
     return fminf(fmaxf((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.0f), 1.0f);
@@ -456,7 +562,9 @@ extern "C" __global__ void svgf_dual_composite_kernel(
     const float*  __restrict__ env,
     float* __restrict__ out_rgb,            // W*H*3 linear HDR RGB
     unsigned int* __restrict__ out_rgba8,   // optional (nullptr to skip): packed sRGB RGBA8 for zero-copy Vulkan!
-    int W, int H, int dual_lobe, float exposure
+    int W, int H, int dual_lobe, float exposure,
+    const float4* __restrict__ direct_diff_denoised, // optional (nullptr in modes 0..5)
+    const float4* __restrict__ vol_denoised          // optional (nullptr in modes 0..5)
 ) {
     int pix = blockIdx.x * blockDim.x + threadIdx.x;
     int total = W * H;
@@ -470,36 +578,37 @@ extern "C" __global__ void svgf_dual_composite_kernel(
         float4 da = g_diff_alb[pix];
         float4 sa = g_spec_alb[pix];
         float4 di = diff_denoised[pix];
+        float4 dd = (direct_diff_denoised != nullptr) ? direct_diff_denoised[pix] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (dual_lobe) {
             float wd = da.w;
             float sf = sa.w;
             float dk0 = fmaxf(da.x * wd, 0.03f), dk1 = fmaxf(da.y * wd, 0.03f), dk2 = fmaxf(da.z * wd, 0.03f);
             float sk0 = fmaxf(sa.x * sf, 0.03f), sk1 = fmaxf(sa.y * sf, 0.03f), sk2 = fmaxf(sa.z * sf, 0.03f);
             float4 si = spec_denoised[pix];
-            r += di.x * dk0 + si.x * sk0;
-            g += di.y * dk1 + si.y * sk1;
-            b += di.z * dk2 + si.z * sk2;
+            // Clamp indirect + direct after SVGF to ensure CV signed residuals never leave negative color!
+            float d0 = fmaxf(di.x + dd.x, 0.0f);
+            float d1 = fmaxf(di.y + dd.y, 0.0f);
+            float d2 = fmaxf(di.z + dd.z, 0.0f);
+            float s0 = fmaxf(si.x, 0.0f);
+            float s1 = fmaxf(si.y, 0.0f);
+            float s2 = fmaxf(si.z, 0.0f);
+            r += d0 * dk0 + s0 * sk0;
+            g += d1 * dk1 + s1 * sk1;
+            b += d2 * dk2 + s2 * sk2;
         } else {
             float wd = da.w, sf = sa.w;
             float e0 = fmaxf(wd * da.x + sf * sa.x, 0.05f);
             float e1 = fmaxf(wd * da.y + sf * sa.y, 0.05f);
             float e2 = fmaxf(wd * da.z + sf * sa.z, 0.05f);
-            r += di.x * e0;
-            g += di.y * e1;
-            b += di.z * e2;
+            r += fmaxf(di.x + dd.x, 0.0f) * e0;
+            g += fmaxf(di.y + dd.y, 0.0f) * e1;
+            b += fmaxf(di.z + dd.z, 0.0f) * e2;
         }
-        // Subtle volumetric fog single in-scattering from sky/sun ambient
-        float fog_t = env[7];
-        if (fog_t > 1e-6f) {
-            float inscat = 1.0f - em.w; // 1 - exp(-fog_t * t)
-            float3 sky_amb = make_float3(
-                0.5f * (env[8] + env[11]) + 0.04f * env[4],
-                0.5f * (env[9] + env[12]) + 0.04f * env[5],
-                0.5f * (env[10] + env[13]) + 0.04f * env[6]
-            );
-            r += inscat * (env[15] * sky_amb.x + 0.02f);
-            g += inscat * (env[16] * sky_amb.y + 0.02f);
-            b += inscat * (env[17] * sky_amb.z + 0.02f);
+        if (vol_denoised != nullptr) {
+            float4 vv = vol_denoised[pix];
+            r += fmaxf(vv.x, 0.0f);
+            g += fmaxf(vv.y, 0.0f);
+            b += fmaxf(vv.z, 0.0f);
         }
     }
 

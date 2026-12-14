@@ -25,19 +25,21 @@ fn find_glslc() -> PathBuf {
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let glslc = find_glslc();
-    let src = PathBuf::from("shaders/hw_rt_bench.comp");
-    println!("cargo:rerun-if-changed={}", src.display());
-    let spv = out_dir.join("hw_rt_bench.spv");
+    for name in ["hw_rt_bench", "hw_rt_wavefront"] {
+        let src = PathBuf::from(format!("shaders/{name}.comp"));
+        println!("cargo:rerun-if-changed={}", src.display());
+        let spv = out_dir.join(format!("{name}.spv"));
 
-    let status = Command::new(&glslc)
-        .arg("--target-env=vulkan1.3")
-        .arg("-O")
-        .arg("-o")
-        .arg(&spv)
-        .arg(&src)
-        .status()
-        .unwrap_or_else(|e| panic!("Failed invoking glslc ({glslc:?}): {e}"));
-    if !status.success() {
-        panic!("glslc SPIR-V compile failed for {} (exit={status})", src.display());
+        let status = Command::new(&glslc)
+            .arg("--target-env=vulkan1.3")
+            .arg("-O")
+            .arg("-o")
+            .arg(&spv)
+            .arg(&src)
+            .status()
+            .unwrap_or_else(|e| panic!("Failed invoking glslc ({glslc:?}): {e}"));
+        if !status.success() {
+            panic!("glslc SPIR-V compile failed for {} (exit={status})", src.display());
+        }
     }
 }

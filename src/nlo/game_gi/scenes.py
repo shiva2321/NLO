@@ -19,12 +19,26 @@ AAA_FAMILIES: Tuple[str, ...] = (
 VAL_SEEDS_AAA: List[int] = list(range(10000, 10025))   # 25 disjoint validation seeds (5 per family)
 TEST_SEEDS_AAA: List[int] = list(range(11000, 11025))  # 25 disjoint held-out test seeds (5 per family)
 
+EXP15_FAMILIES: Tuple[str, ...] = (
+    "CrytekSponza",
+    "BunnyTeapotGallery",
+    "InstancedColonnade1M",
+    "TexturedVilla",
+    "SkinnedArena",
+    "CyberHallPBR",
+    "ObjMuseum",
+)
+VAL_SEEDS_EXP15: List[int] = list(range(12000, 12021))   # 21 disjoint validation seeds (3 per family)
+TEST_SEEDS_EXP15: List[int] = list(range(13000, 13028))  # 28 disjoint held-out test seeds (4 per family)
+VAL_SEEDS_EXP16: List[int] = list(range(14000, 14021))   # 21 disjoint validation seeds (3 per family)
+TEST_SEEDS_EXP16: List[int] = list(range(15000, 15028))  # 28 disjoint held-out test seeds (4 per family)
+
 
 @dataclass
 class AaaRenderConfig:
     """Configuration for `RustAaaGiEngine.render_frame`."""
 
-    gi_mode: int = 2  # 0: ZeroInd, 1: Hyb1B, 2: SplitLobe (0 diffuse rays + half-res glossy rays)
+    gi_mode: int = 2  # 0: ZeroInd, 1: Hyb1B, 2: SplitLobe, 3: ReSTIR_GI, 4: NbsrfAdaptive, 5: NbsrfFullSpec, 6: CvNbsrfPcss
     use_restir: bool = True
     restir_mode: int = 1
     use_alias_table: bool = True
@@ -41,6 +55,9 @@ class AaaRenderConfig:
     jitter_aa: bool = True
     profile_stages: bool = True
     exposure: float = 1.0
+    tau_unc: float = 0.35
+    unc_mode: int = 0
+    use_hwrt: bool = False
 
     def as_kwargs(self) -> Dict[str, object]:
         return {
@@ -61,6 +78,9 @@ class AaaRenderConfig:
             "jitter_aa": bool(self.jitter_aa),
             "profile_stages": bool(self.profile_stages),
             "exposure": float(self.exposure),
+            "tau_unc": float(self.tau_unc),
+            "unc_mode": int(self.unc_mode),
+            "use_hwrt": bool(self.use_hwrt),
         }
 
 

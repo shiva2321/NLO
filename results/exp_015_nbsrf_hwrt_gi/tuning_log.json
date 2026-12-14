@@ -1,0 +1,166 @@
+{
+  "_meta": {
+    "exp_id": "exp_015_nbsrf_hwrt_gi_tuning",
+    "git_commit": "a0b67479acf94deae6eab99eec369fba0206d8de",
+    "git_dirty": true,
+    "seeds": [
+      12000,
+      12001,
+      12002,
+      12003,
+      12004,
+      12005,
+      12006,
+      12007,
+      12008,
+      12009,
+      12010,
+      12011,
+      12012,
+      12013,
+      12014,
+      12015,
+      12016,
+      12017,
+      12018,
+      12019,
+      12020
+    ],
+    "config": {
+      "resolution": [
+        640,
+        360
+      ],
+      "ref_spp": 128,
+      "n_frames": 16,
+      "families": [
+        "CrytekSponza",
+        "BunnyTeapotGallery",
+        "InstancedColonnade1M",
+        "TexturedVilla",
+        "SkinnedArena",
+        "CyberHallPBR",
+        "ObjMuseum"
+      ],
+      "num_candidates": 8
+    },
+    "command": "d:\\Neural_fluids\\scripts\\tune_exp015_nbsrf.py",
+    "timestamp_utc": "2026-12-14T18:35:17+00:00",
+    "python": "3.12.10"
+  },
+  "elapsed_s": 51.863638000009814,
+  "configs_tried": [
+    {
+      "name": "nb_s2_r2048_tau00",
+      "train_steps": 2,
+      "train_rays": 2048,
+      "lr": 0.015,
+      "ema_decay": 0.9,
+      "tau_unc": 0.0,
+      "val_mean_tm_mse": 0.007230765267474739,
+      "val_std_tm_mse": 0.0070476236496254665,
+      "val_mean_tm_ssim": 0.561271214617957,
+      "val_mean_ms_360p": 7.753399404761904,
+      "val_glossy_skip_frac": 0.0
+    },
+    {
+      "name": "nb_s2_r2048_tau55",
+      "train_steps": 2,
+      "train_rays": 2048,
+      "lr": 0.015,
+      "ema_decay": 0.9,
+      "tau_unc": 0.55,
+      "val_mean_tm_mse": 0.007465339411901965,
+      "val_std_tm_mse": 0.007354404846215175,
+      "val_mean_tm_ssim": 0.5561103303993015,
+      "val_mean_ms_360p": 6.988497619047619,
+      "val_glossy_skip_frac": 0.1780629566900201
+    },
+    {
+      "name": "nb_s2_r2048_tau75",
+      "train_steps": 2,
+      "train_rays": 2048,
+      "lr": 0.015,
+      "ema_decay": 0.9,
+      "tau_unc": 0.75,
+      "val_mean_tm_mse": 0.007594694479426557,
+      "val_std_tm_mse": 0.007405934759701547,
+      "val_mean_tm_ssim": 0.5538117021977618,
+      "val_mean_ms_360p": 6.880944047619049,
+      "val_glossy_skip_frac": 0.5010854155325679
+    },
+    {
+      "name": "nb_s2_r2048_tau95",
+      "train_steps": 2,
+      "train_rays": 2048,
+      "lr": 0.015,
+      "ema_decay": 0.9,
+      "tau_unc": 0.95,
+      "val_mean_tm_mse": 0.007622448009528201,
+      "val_std_tm_mse": 0.007425286913361416,
+      "val_mean_tm_ssim": 0.5514310975650084,
+      "val_mean_ms_360p": 6.730322023809523,
+      "val_glossy_skip_frac": 0.6248228224394053
+    },
+    {
+      "name": "nb_s3_r2048_tau65",
+      "train_steps": 3,
+      "train_rays": 2048,
+      "lr": 0.015,
+      "ema_decay": 0.9,
+      "tau_unc": 0.65,
+      "val_mean_tm_mse": 0.006447463971766358,
+      "val_std_tm_mse": 0.006426171525476979,
+      "val_mean_tm_ssim": 0.5657229590888713,
+      "val_mean_ms_360p": 7.978656547619049,
+      "val_glossy_skip_frac": 0.3507150771092416
+    },
+    {
+      "name": "nb_s3_r2048_tau85",
+      "train_steps": 3,
+      "train_rays": 2048,
+      "lr": 0.015,
+      "ema_decay": 0.9,
+      "tau_unc": 0.85,
+      "val_mean_tm_mse": 0.006473507322069486,
+      "val_std_tm_mse": 0.006427094668056934,
+      "val_mean_tm_ssim": 0.5635444490295295,
+      "val_mean_ms_360p": 7.731246428571429,
+      "val_glossy_skip_frac": 0.5504737735252586
+    },
+    {
+      "name": "nb_s2_r1536_lr18",
+      "train_steps": 2,
+      "train_rays": 1536,
+      "lr": 0.018,
+      "ema_decay": 0.88,
+      "tau_unc": 0.7,
+      "val_mean_tm_mse": 0.006970934205634635,
+      "val_std_tm_mse": 0.006819329623398238,
+      "val_mean_tm_ssim": 0.5574531197358297,
+      "val_mean_ms_360p": 7.183860119047618,
+      "val_glossy_skip_frac": 0.4243444798015888
+    },
+    {
+      "name": "nb_s2_r2048_lr12",
+      "train_steps": 2,
+      "train_rays": 2048,
+      "lr": 0.012,
+      "ema_decay": 0.92,
+      "tau_unc": 0.7,
+      "val_mean_tm_mse": 0.008932437162942963,
+      "val_std_tm_mse": 0.00834948020119765,
+      "val_mean_tm_ssim": 0.5449513189960583,
+      "val_mean_ms_360p": 7.281126785714284,
+      "val_glossy_skip_frac": 0.4935348182550331
+    }
+  ],
+  "selected_config": {
+    "name": "nb_s3_r2048_tau65",
+    "train_steps": 3,
+    "train_rays": 2048,
+    "lr": 0.015,
+    "ema_decay": 0.9,
+    "tau_unc": 0.65
+  }
+}

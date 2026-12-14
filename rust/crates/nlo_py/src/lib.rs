@@ -1454,6 +1454,38 @@ pub struct RustAaaGiEngine {
     base_scene: Option<nlo_core::tlas_bvh::TlasScene>,
     cur_scene: Option<nlo_core::tlas_bvh::TlasScene>,
     ws: Option<nlo_cuda::cuda_aaa_gi::CudaAaaGiWorkspace>,
+    #[cfg(windows)]
+    hwrt: Option<nlo_vk::VkCudaHybridGiEngine>,
+}
+
+impl RustAaaGiEngine {
+    fn install_scene(
+        &mut self,
+        sc: nlo_core::tlas_bvh::TlasScene,
+        width: usize,
+        height: usize,
+        seed: u64,
+        use_vk_hw_rt: bool,
+    ) -> PyResult<()> {
+        #[cfg(windows)]
+        {
+            self.hwrt = None;
+        }
+        let ws = nlo_cuda::cuda_aaa_gi::CudaAaaGiWorkspace::new(&self.eng, &self.kernels, &sc, width, height, seed)
+            .map_err(|e| PyRuntimeError::new_err(format!("AAA workspace init failed: {e:?}")))?;
+        #[cfg(windows)]
+        if use_vk_hw_rt {
+            let h = nlo_vk::VkCudaHybridGiEngine::new(&sc, width, height, seed)
+                .map_err(PyRuntimeError::new_err)?;
+            self.hwrt = Some(h);
+        }
+        #[cfg(not(windows))]
+        let _ = use_vk_hw_rt;
+        self.base_scene = Some(sc.clone());
+        self.cur_scene = Some(sc);
+        self.ws = Some(ws);
+        Ok(())
+    }
 }
 
 #[pymethods]
@@ -1471,23 +1503,27 @@ impl RustAaaGiEngine {
             base_scene: None,
             cur_scene: None,
             ws: None,
+            #[cfg(windows)]
+            hwrt: None,
         })
     }
 
-    #[pyo3(signature = (family_name, seed=42, width=1280, height=720))]
-    pub fn set_preset(&mut self, family_name: &str, seed: u64, width: usize, height: usize) -> PyResult<()> {
+    #[pyo3(signature = (family_name, seed=42, width=1280, height=720, use_vk_hw_rt=false))]
+    pub fn set_preset(
+        &mut self,
+        family_name: &str,
+        seed: u64,
+        width: usize,
+        height: usize,
+        use_vk_hw_rt: bool,
+    ) -> PyResult<()> {
         let fam = nlo_core::tlas_bvh::AaaSceneFamily::from_name(family_name)
             .ok_or_else(|| PyRuntimeError::new_err(format!("Unknown AAA scene family: {family_name}")))?;
         let sc = nlo_core::tlas_bvh::TlasScene::generate(fam, seed);
-        let ws = nlo_cuda::cuda_aaa_gi::CudaAaaGiWorkspace::new(&self.eng, &self.kernels, &sc, width, height, seed)
-            .map_err(|e| PyRuntimeError::new_err(format!("AAA workspace init failed: {e:?}")))?;
-        self.base_scene = Some(sc.clone());
-        self.cur_scene = Some(sc);
-        self.ws = Some(ws);
-        Ok(())
+        self.install_scene(sc, width, height, seed, use_vk_hw_rt)
     }
 
-    #[pyo3(signature = (obj_text, mtl_text=None, width=1280, height=720, seed=42))]
+    #[pyo3(signature = (obj_text, mtl_text=None, width=1280, height=720, seed=42, use_vk_hw_rt=false))]
     pub fn load_obj_str(
         &mut self,
         obj_text: &str,
@@ -1495,22 +1531,74 @@ impl RustAaaGiEngine {
         width: usize,
         height: usize,
         seed: u64,
+        use_vk_hw_rt: bool,
     ) -> PyResult<()> {
         let sc = nlo_core::tlas_bvh::TlasScene::from_obj_str(obj_text, mtl_text);
-        let ws = nlo_cuda::cuda_aaa_gi::CudaAaaGiWorkspace::new(&self.eng, &self.kernels, &sc, width, height, seed)
-            .map_err(|e| PyRuntimeError::new_err(format!("AAA workspace init failed: {e:?}")))?;
-        self.base_scene = Some(sc.clone());
-        self.cur_scene = Some(sc);
-        self.ws = Some(ws);
+        self.install_scene(sc, width, height, seed, use_vk_hw_rt)
+    }
+
+    #[pyo3(signature = (path, width=1280, height=720, seed=42, use_vk_hw_rt=true))]
+    pub fn load_obj_file(
+        &mut self,
+        path: &str,
+        width: usize,
+        height: usize,
+        seed: u64,
+        use_vk_hw_rt: bool,
+    ) -> PyResult<()> {
+        let sc = nlo_core::tlas_bvh::TlasScene::from_obj_file(std::path::Path::new(path))
+            .map_err(PyRuntimeError::new_err)?;
+        self.install_scene(sc, width, height, seed, use_vk_hw_rt)
+    }
+
+    #[pyo3(signature = (sun_dir, sun_rad, sun_cos_half=0.9985, sky_horizon=None, sky_zenith=None, fog_sigma_t=-1.0))]
+    pub fn set_env_sun(
+        &mut self,
+        sun_dir: [f32; 3],
+        sun_rad: [f32; 3],
+        sun_cos_half: f32,
+        sky_horizon: Option<[f32; 3]>,
+        sky_zenith: Option<[f32; 3]>,
+        fog_sigma_t: f32,
+    ) -> PyResult<()> {
+        let cur = self.cur_scene.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA scene loaded"))?;
+        cur.env.sun_dir = nlo_core::tlas_bvh::v3_norm(sun_dir);
+        cur.env.sun_rad = sun_rad;
+        cur.env.sun_cos_half = sun_cos_half.clamp(0.95, 0.9999);
+        if let Some(sh) = sky_horizon {
+            cur.env.sky_horizon = sh;
+        }
+        if let Some(sz) = sky_zenith {
+            cur.env.sky_zenith = sz;
+        }
+        if fog_sigma_t >= 0.0 {
+            cur.env.fog_sigma_t = fog_sigma_t;
+        }
+        if let Some(base) = self.base_scene.as_mut() {
+            base.env = cur.env;
+        }
+        if let Some(ws) = self.ws.as_mut() {
+            ws.upload_dynamic_scene(&self.eng, cur)
+                .map_err(|e| PyRuntimeError::new_err(format!("Dynamic env upload failed: {e:?}")))?;
+        }
+        #[cfg(windows)]
+        if let Some(hw) = self.hwrt.as_mut() {
+            hw.update_dynamic_scene(cur).map_err(PyRuntimeError::new_err)?;
+        }
         Ok(())
     }
 
     pub fn animate_scene(&mut self, time_s: f32) -> PyResult<()> {
         let sc = self.cur_scene.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA scene loaded"))?;
-        let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
         sc.animate(time_s);
-        ws.upload_dynamic_scene(&self.eng, sc)
-            .map_err(|e| PyRuntimeError::new_err(format!("Dynamic TLAS/LBS upload failed: {e:?}")))?;
+        if let Some(ws) = self.ws.as_mut() {
+            ws.upload_dynamic_scene(&self.eng, sc)
+                .map_err(|e| PyRuntimeError::new_err(format!("Dynamic TLAS/LBS upload failed: {e:?}")))?;
+        }
+        #[cfg(windows)]
+        if let Some(hw) = self.hwrt.as_mut() {
+            hw.update_dynamic_scene(sc).map_err(PyRuntimeError::new_err)?;
+        }
         Ok(())
     }
 
@@ -1525,7 +1613,6 @@ impl RustAaaGiEngine {
     ) -> PyResult<()> {
         let base = self.base_scene.as_ref().ok_or_else(|| PyRuntimeError::new_err("No AAA scene loaded"))?;
         let cur = self.cur_scene.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA scene loaded"))?;
-        let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
         for (cm, bm) in cur.materials.iter_mut().zip(base.materials.iter()) {
             if bm.emit[0] + bm.emit[1] + bm.emit[2] > 1e-5 {
                 cm.emit = [
@@ -1546,8 +1633,14 @@ impl RustAaaGiEngine {
         if fog_density >= 0.0 {
             cur.env.fog_sigma_t = fog_density;
         }
-        ws.upload_dynamic_scene(&self.eng, cur)
-            .map_err(|e| PyRuntimeError::new_err(format!("Dynamic lighting upload failed: {e:?}")))?;
+        if let Some(ws) = self.ws.as_mut() {
+            ws.upload_dynamic_scene(&self.eng, cur)
+                .map_err(|e| PyRuntimeError::new_err(format!("Dynamic lighting upload failed: {e:?}")))?;
+        }
+        #[cfg(windows)]
+        if let Some(hw) = self.hwrt.as_mut() {
+            hw.update_dynamic_scene(cur).map_err(PyRuntimeError::new_err)?;
+        }
         Ok(())
     }
 
@@ -1576,15 +1669,43 @@ impl RustAaaGiEngine {
         if let Some(ws) = self.ws.as_mut() {
             ws.reset_temporal();
         }
+        #[cfg(windows)]
+        if let Some(hw) = self.hwrt.as_mut() {
+            hw.reset_temporal();
+        }
     }
 
     #[pyo3(signature = (seed=42))]
     pub fn reset_cache(&mut self, seed: u64) -> PyResult<()> {
-        let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
-        ws.reset_cache(&self.eng, &self.kernels, seed)
-            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
-        ws.reset_temporal();
+        if let Some(ws) = self.ws.as_mut() {
+            ws.reset_cache(&self.eng, &self.kernels, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            ws.reset_temporal();
+        }
+        #[cfg(windows)]
+        if let Some(hw) = self.hwrt.as_mut() {
+            hw.reset_cache(seed).map_err(PyRuntimeError::new_err)?;
+            hw.reset_temporal();
+        }
         Ok(())
+    }
+
+    pub fn read_uncertainty_map<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f32>>> {
+        #[cfg(windows)]
+        if let Some(hw) = self.hwrt.as_ref() {
+            let v = hw.read_uncertainty_map().map_err(PyRuntimeError::new_err)?;
+            return v
+                .into_pyarray(py)
+                .reshape([hw.height, hw.width, 4])
+                .map_err(|e| PyRuntimeError::new_err(format!("reshape unc failed: {e}")));
+        }
+        let ws = self.ws.as_ref().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+        let v = ws
+            .read_uncertainty_map(&self.eng)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        v.into_pyarray(py)
+            .reshape([ws.height, ws.width, 4])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape unc failed: {e}")))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1593,7 +1714,8 @@ impl RustAaaGiEngine {
         gi_mode=2, use_restir=true, restir_mode=1, use_alias_table=true,
         use_fp16_wmma=true, dual_lobe=true, use_svgf=true, use_nrc=true,
         train_steps=2, train_rays=2048, lr=0.015, ema_decay=0.90, max_hash_levels=5,
-        blind_zero=false, jitter_aa=true, profile_stages=true, exposure=1.0, seed=1
+        blind_zero=false, jitter_aa=true, profile_stages=true, exposure=1.0, seed=1,
+        tau_unc=0.35, unc_mode=0, use_hwrt=false
     ))]
     pub fn render_frame<'py>(
         &mut self,
@@ -1620,8 +1742,10 @@ impl RustAaaGiEngine {
         profile_stages: bool,
         exposure: f32,
         seed: u64,
+        tau_unc: f32,
+        unc_mode: usize,
+        use_hwrt: bool,
     ) -> PyResult<(Bound<'py, PyArray3<f32>>, Bound<'py, PyDict>)> {
-        let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
         let cam = McCamera3D { pos: cam_pos, look_at, up, fov_deg };
         let cfg = nlo_cuda::cuda_aaa_gi::AaaGiConfig {
             gi_mode,
@@ -1641,10 +1765,28 @@ impl RustAaaGiEngine {
             jitter_aa,
             profile_stages,
             exposure,
+            tau_unc,
+            unc_mode,
         };
-        let res = ws
-            .render_frame(&self.eng, &self.kernels, &cam, cfg, seed)
-            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        #[cfg(windows)]
+        let res = if use_hwrt {
+            let hw = self.hwrt.as_mut().ok_or_else(|| {
+                PyRuntimeError::new_err("Vulkan HW RT not initialized; call set_preset(..., use_vk_hw_rt=True)")
+            })?;
+            hw.render_frame_hwrt(&cam, cfg, seed, 0, true)
+                .map_err(PyRuntimeError::new_err)?
+        } else {
+            let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+            ws.render_frame(&self.eng, &self.kernels, &cam, cfg, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?
+        };
+        #[cfg(not(windows))]
+        let res = {
+            let _ = use_hwrt;
+            let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+            ws.render_frame(&self.eng, &self.kernels, &cam, cfg, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?
+        };
         let arr = res
             .hdr
             .into_pyarray(py)
@@ -1657,6 +1799,10 @@ impl RustAaaGiEngine {
         d.set_item("nrc_eval_ms", res.nrc_eval_ms)?;
         d.set_item("svgf_ms", res.svgf_ms)?;
         d.set_item("total_ms", res.total_ms)?;
+        d.set_item("glossy_rays_skipped", res.glossy_rays_skipped)?;
+        d.set_item("glossy_rays_traced", res.glossy_rays_traced)?;
+        d.set_item("diffuse_rays_skipped", res.diffuse_rays_skipped)?;
+        d.set_item("diffuse_rays_traced", res.diffuse_rays_traced)?;
         Ok((arr, d))
     }
 

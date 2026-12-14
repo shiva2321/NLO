@@ -117,9 +117,9 @@ def test_interactive_studio_headless_rust_and_pytorch():
             app.studio_mode_var.set("AAA PBR + 1M-Tri TLAS + Split-Lobe WMMA GI")
             app._on_studio_mode_change()
             app.aaa_family_var.set("InstancedColonnade1M")
-            app.aaa_mode_var.set("SplitLobe")
+            app.aaa_mode_var.set("NbsrfAdaptive")
             img_a, hud_a = app.step_once_image()
-            assert img_a.shape == (512, 512, 3) and "SplitLobe" in hud_a and "InstancedColonnade1M" in hud_a
+            assert img_a.shape == (512, 512, 3) and "NbsrfAdaptive" in hud_a and "InstancedColonnade1M" in hud_a
             assert app.aaa_hdr is not None and app.aaa_hdr.shape == (360, 640, 3) and np.all(np.isfinite(app.aaa_hdr))
     finally:
         app.root.destroy()
