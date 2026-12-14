@@ -9,6 +9,93 @@ GAME_FAMILIES: Tuple[str, ...] = ("ArchVilla", "Colonnade", "NeonCorridor")
 VAL_SEEDS_GAME: List[int] = list(range(9000, 9021))   # 21 disjoint validation seeds (7 per family)
 TEST_SEEDS_GAME: List[int] = list(range(9500, 9524))  # 24 disjoint held-out test seeds (8 per family)
 
+AAA_FAMILIES: Tuple[str, ...] = (
+    "TexturedVilla",
+    "InstancedColonnade1M",
+    "SkinnedArena",
+    "CyberHallPBR",
+    "ObjMuseum",
+)
+VAL_SEEDS_AAA: List[int] = list(range(10000, 10025))   # 25 disjoint validation seeds (5 per family)
+TEST_SEEDS_AAA: List[int] = list(range(11000, 11025))  # 25 disjoint held-out test seeds (5 per family)
+
+
+@dataclass
+class AaaRenderConfig:
+    """Configuration for `RustAaaGiEngine.render_frame`."""
+
+    gi_mode: int = 2  # 0: ZeroInd, 1: Hyb1B, 2: SplitLobe (0 diffuse rays + half-res glossy rays)
+    use_restir: bool = True
+    restir_mode: int = 1
+    use_alias_table: bool = True
+    use_fp16_wmma: bool = True
+    dual_lobe: bool = True
+    use_svgf: bool = True
+    use_nrc: bool = True
+    train_steps: int = 2
+    train_rays: int = 2048
+    lr: float = 0.015
+    ema_decay: float = 0.90
+    max_hash_levels: int = 5
+    blind_zero: bool = False
+    jitter_aa: bool = True
+    profile_stages: bool = True
+    exposure: float = 1.0
+
+    def as_kwargs(self) -> Dict[str, object]:
+        return {
+            "gi_mode": int(self.gi_mode),
+            "use_restir": bool(self.use_restir),
+            "restir_mode": int(self.restir_mode),
+            "use_alias_table": bool(self.use_alias_table),
+            "use_fp16_wmma": bool(self.use_fp16_wmma),
+            "dual_lobe": bool(self.dual_lobe),
+            "use_svgf": bool(self.use_svgf),
+            "use_nrc": bool(self.use_nrc),
+            "train_steps": int(self.train_steps),
+            "train_rays": int(self.train_rays),
+            "lr": float(self.lr),
+            "ema_decay": float(self.ema_decay),
+            "max_hash_levels": int(self.max_hash_levels),
+            "blind_zero": bool(self.blind_zero),
+            "jitter_aa": bool(self.jitter_aa),
+            "profile_stages": bool(self.profile_stages),
+            "exposure": float(self.exposure),
+        }
+
+
+def tm_hdr(hdr: np.ndarray) -> np.ndarray:
+    x = np.maximum(np.asarray(hdr, dtype=np.float64), 0.0)
+    return x / (1.0 + x)
+
+
+def tm_mse(pred: np.ndarray, target: np.ndarray) -> float:
+    d = tm_hdr(pred) - tm_hdr(target)
+    return float(np.mean(d * d))
+
+
+def tm_ssim(pred: np.ndarray, target: np.ndarray) -> float:
+    """Fast 8x8 block SSIM on Reinhard-tonemapped luminance [0, 1]."""
+    p = tm_hdr(pred)
+    t = tm_hdr(target)
+    yp = 0.2126 * p[..., 0] + 0.7152 * p[..., 1] + 0.0722 * p[..., 2]
+    yt = 0.2126 * t[..., 0] + 0.7152 * t[..., 1] + 0.0722 * t[..., 2]
+    h, w = yp.shape
+    bh, bw = h // 8, w // 8
+    yp_b = yp[: bh * 8, : bw * 8].reshape(bh, 8, bw, 8).transpose(0, 2, 1, 3).reshape(-1, 64)
+    yt_b = yt[: bh * 8, : bw * 8].reshape(bh, 8, bw, 8).transpose(0, 2, 1, 3).reshape(-1, 64)
+    mu_p = yp_b.mean(axis=1)
+    mu_t = yt_b.mean(axis=1)
+    dp = yp_b - mu_p[:, None]
+    dt = yt_b - mu_t[:, None]
+    var_p = np.mean(dp * dp, axis=1)
+    var_t = np.mean(dt * dt, axis=1)
+    cov = np.mean(dp * dt, axis=1)
+    c1, c2 = 0.01**2, 0.03**2
+    num = (2.0 * mu_p * mu_t + c1) * (2.0 * cov + c2)
+    den = (mu_p * mu_p + mu_t * mu_t + c1) * (var_p + var_t + c2)
+    return float(np.mean(num / np.maximum(den, 1e-12)))
+
 
 @dataclass
 class GameRenderConfig:

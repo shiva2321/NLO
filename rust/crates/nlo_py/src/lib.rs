@@ -1447,6 +1447,294 @@ impl RustGameGiEngine {
     }
 }
 
+#[pyclass(unsendable)]
+pub struct RustAaaGiEngine {
+    eng: CudaEngine,
+    kernels: nlo_cuda::cuda_aaa_gi::CudaAaaGiKernels,
+    base_scene: Option<nlo_core::tlas_bvh::TlasScene>,
+    cur_scene: Option<nlo_core::tlas_bvh::TlasScene>,
+    ws: Option<nlo_cuda::cuda_aaa_gi::CudaAaaGiWorkspace>,
+}
+
+#[pymethods]
+impl RustAaaGiEngine {
+    #[new]
+    #[pyo3(signature = (device_ordinal=0))]
+    pub fn new(device_ordinal: usize) -> PyResult<Self> {
+        let eng = CudaEngine::new(device_ordinal)
+            .map_err(|e| PyRuntimeError::new_err(format!("CUDA init failed: {e:?}")))?;
+        let kernels = nlo_cuda::cuda_aaa_gi::CudaAaaGiKernels::new(&eng)
+            .map_err(|e| PyRuntimeError::new_err(format!("AAA GI kernels init failed: {e:?}")))?;
+        Ok(Self {
+            eng,
+            kernels,
+            base_scene: None,
+            cur_scene: None,
+            ws: None,
+        })
+    }
+
+    #[pyo3(signature = (family_name, seed=42, width=1280, height=720))]
+    pub fn set_preset(&mut self, family_name: &str, seed: u64, width: usize, height: usize) -> PyResult<()> {
+        let fam = nlo_core::tlas_bvh::AaaSceneFamily::from_name(family_name)
+            .ok_or_else(|| PyRuntimeError::new_err(format!("Unknown AAA scene family: {family_name}")))?;
+        let sc = nlo_core::tlas_bvh::TlasScene::generate(fam, seed);
+        let ws = nlo_cuda::cuda_aaa_gi::CudaAaaGiWorkspace::new(&self.eng, &self.kernels, &sc, width, height, seed)
+            .map_err(|e| PyRuntimeError::new_err(format!("AAA workspace init failed: {e:?}")))?;
+        self.base_scene = Some(sc.clone());
+        self.cur_scene = Some(sc);
+        self.ws = Some(ws);
+        Ok(())
+    }
+
+    #[pyo3(signature = (obj_text, mtl_text=None, width=1280, height=720, seed=42))]
+    pub fn load_obj_str(
+        &mut self,
+        obj_text: &str,
+        mtl_text: Option<&str>,
+        width: usize,
+        height: usize,
+        seed: u64,
+    ) -> PyResult<()> {
+        let sc = nlo_core::tlas_bvh::TlasScene::from_obj_str(obj_text, mtl_text);
+        let ws = nlo_cuda::cuda_aaa_gi::CudaAaaGiWorkspace::new(&self.eng, &self.kernels, &sc, width, height, seed)
+            .map_err(|e| PyRuntimeError::new_err(format!("AAA workspace init failed: {e:?}")))?;
+        self.base_scene = Some(sc.clone());
+        self.cur_scene = Some(sc);
+        self.ws = Some(ws);
+        Ok(())
+    }
+
+    pub fn animate_scene(&mut self, time_s: f32) -> PyResult<()> {
+        let sc = self.cur_scene.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA scene loaded"))?;
+        let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+        sc.animate(time_s);
+        ws.upload_dynamic_scene(&self.eng, sc)
+            .map_err(|e| PyRuntimeError::new_err(format!("Dynamic TLAS/LBS upload failed: {e:?}")))?;
+        Ok(())
+    }
+
+    #[pyo3(signature = (light_scale=1.0, sun_scale=1.0, fog_density=-1.0, color_tint=[1.0, 1.0, 1.0], sun_dir=None))]
+    pub fn update_lighting(
+        &mut self,
+        light_scale: f32,
+        sun_scale: f32,
+        fog_density: f32,
+        color_tint: [f32; 3],
+        sun_dir: Option<[f32; 3]>,
+    ) -> PyResult<()> {
+        let base = self.base_scene.as_ref().ok_or_else(|| PyRuntimeError::new_err("No AAA scene loaded"))?;
+        let cur = self.cur_scene.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA scene loaded"))?;
+        let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+        for (cm, bm) in cur.materials.iter_mut().zip(base.materials.iter()) {
+            if bm.emit[0] + bm.emit[1] + bm.emit[2] > 1e-5 {
+                cm.emit = [
+                    bm.emit[0] * light_scale * color_tint[0],
+                    bm.emit[1] * light_scale * color_tint[1],
+                    bm.emit[2] * light_scale * color_tint[2],
+                ];
+            }
+        }
+        cur.env.sun_rad = [
+            base.env.sun_rad[0] * sun_scale * color_tint[0],
+            base.env.sun_rad[1] * sun_scale * color_tint[1],
+            base.env.sun_rad[2] * sun_scale * color_tint[2],
+        ];
+        if let Some(sd) = sun_dir {
+            cur.env.sun_dir = nlo_core::tlas_bvh::v3_norm(sd);
+        }
+        if fog_density >= 0.0 {
+            cur.env.fog_sigma_t = fog_density;
+        }
+        ws.upload_dynamic_scene(&self.eng, cur)
+            .map_err(|e| PyRuntimeError::new_err(format!("Dynamic lighting upload failed: {e:?}")))?;
+        Ok(())
+    }
+
+    pub fn default_camera(&self) -> PyResult<([f32; 3], [f32; 3], f32)> {
+        let sc = self.cur_scene.as_ref().ok_or_else(|| PyRuntimeError::new_err("No AAA scene loaded"))?;
+        Ok((sc.default_cam_pos, sc.default_cam_look, sc.default_fov_deg))
+    }
+
+    pub fn effective_tri_count(&self) -> usize {
+        self.cur_scene.as_ref().map(|s| s.effective_instanced_tris()).unwrap_or(0)
+    }
+
+    pub fn unique_tri_count(&self) -> usize {
+        self.cur_scene.as_ref().map(|s| s.unique_blas_tris()).unwrap_or(0)
+    }
+
+    pub fn instance_count(&self) -> usize {
+        self.cur_scene.as_ref().map(|s| s.instances.len()).unwrap_or(0)
+    }
+
+    pub fn emissive_count(&self) -> usize {
+        self.ws.as_ref().map(|w| w.num_emissives).unwrap_or(0)
+    }
+
+    pub fn reset_temporal(&mut self) {
+        if let Some(ws) = self.ws.as_mut() {
+            ws.reset_temporal();
+        }
+    }
+
+    #[pyo3(signature = (seed=42))]
+    pub fn reset_cache(&mut self, seed: u64) -> PyResult<()> {
+        let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+        ws.reset_cache(&self.eng, &self.kernels, seed)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        ws.reset_temporal();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        cam_pos, look_at, up=[0.0, 1.0, 0.0], fov_deg=55.0,
+        gi_mode=2, use_restir=true, restir_mode=1, use_alias_table=true,
+        use_fp16_wmma=true, dual_lobe=true, use_svgf=true, use_nrc=true,
+        train_steps=2, train_rays=2048, lr=0.015, ema_decay=0.90, max_hash_levels=5,
+        blind_zero=false, jitter_aa=true, profile_stages=true, exposure=1.0, seed=1
+    ))]
+    pub fn render_frame<'py>(
+        &mut self,
+        py: Python<'py>,
+        cam_pos: [f32; 3],
+        look_at: [f32; 3],
+        up: [f32; 3],
+        fov_deg: f32,
+        gi_mode: usize,
+        use_restir: bool,
+        restir_mode: usize,
+        use_alias_table: bool,
+        use_fp16_wmma: bool,
+        dual_lobe: bool,
+        use_svgf: bool,
+        use_nrc: bool,
+        train_steps: usize,
+        train_rays: usize,
+        lr: f32,
+        ema_decay: f32,
+        max_hash_levels: usize,
+        blind_zero: bool,
+        jitter_aa: bool,
+        profile_stages: bool,
+        exposure: f32,
+        seed: u64,
+    ) -> PyResult<(Bound<'py, PyArray3<f32>>, Bound<'py, PyDict>)> {
+        let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+        let cam = McCamera3D { pos: cam_pos, look_at, up, fov_deg };
+        let cfg = nlo_cuda::cuda_aaa_gi::AaaGiConfig {
+            gi_mode,
+            use_restir,
+            restir_mode,
+            use_alias_table,
+            use_fp16_wmma,
+            dual_lobe,
+            use_svgf,
+            use_nrc,
+            train_steps,
+            train_rays,
+            lr,
+            ema_decay,
+            max_hash_levels,
+            blind_zero,
+            jitter_aa,
+            profile_stages,
+            exposure,
+        };
+        let res = ws
+            .render_frame(&self.eng, &self.kernels, &cam, cfg, seed)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        let arr = res
+            .hdr
+            .into_pyarray(py)
+            .reshape([res.height, res.width, 3])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape hdr failed: {e}")))?;
+        let d = PyDict::new(py);
+        d.set_item("gbuf_ms", res.gbuf_ms)?;
+        d.set_item("restir_ms", res.restir_ms)?;
+        d.set_item("nrc_train_ms", res.nrc_train_ms)?;
+        d.set_item("nrc_eval_ms", res.nrc_eval_ms)?;
+        d.set_item("svgf_ms", res.svgf_ms)?;
+        d.set_item("total_ms", res.total_ms)?;
+        Ok((arr, d))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (cam_pos, look_at, up=[0.0, 1.0, 0.0], fov_deg=55.0, spp=16, max_bounces=8, use_alias_table=true, seed=1))]
+    pub fn render_pure_mc<'py>(
+        &mut self,
+        py: Python<'py>,
+        cam_pos: [f32; 3],
+        look_at: [f32; 3],
+        up: [f32; 3],
+        fov_deg: f32,
+        spp: usize,
+        max_bounces: usize,
+        use_alias_table: bool,
+        seed: u64,
+    ) -> PyResult<(Bound<'py, PyArray3<f32>>, f64)> {
+        let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+        let cam = McCamera3D { pos: cam_pos, look_at, up, fov_deg };
+        let (hdr, ms) = ws
+            .render_pure_mc(&self.eng, &self.kernels, &cam, spp, max_bounces, use_alias_table, seed)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        let arr = hdr
+            .into_pyarray(py)
+            .reshape([ws.height, ws.width, 3])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape pure_mc hdr failed: {e}")))?;
+        Ok((arr, ms))
+    }
+
+    #[pyo3(signature = (iters=10))]
+    pub fn bench_vk_hw_rt<'py>(&mut self, py: Python<'py>, iters: usize) -> PyResult<Bound<'py, PyDict>> {
+        let sc = self.cur_scene.as_ref().ok_or_else(|| PyRuntimeError::new_err("No AAA scene loaded"))?;
+        let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+        let cam = McCamera3D {
+            pos: sc.default_cam_pos,
+            look_at: sc.default_cam_look,
+            up: [0.0, 1.0, 0.0],
+            fov_deg: sc.default_fov_deg,
+        };
+        let hw = nlo_vk::bench_vk_hw_rt_scene(sc, &cam, ws.width, ws.height, iters)
+            .map_err(PyRuntimeError::new_err)?;
+        let sw_ms = ws
+            .bench_tlas_primary_shadow_ms(&self.eng, &self.kernels, &cam, iters)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        let d = PyDict::new(py);
+        d.set_item("gpu_name", hw.gpu_name)?;
+        d.set_item("width", hw.width)?;
+        d.set_item("height", hw.height)?;
+        d.set_item("num_blases", hw.num_blases)?;
+        d.set_item("num_instances", hw.num_instances)?;
+        d.set_item("unique_tris", hw.unique_tris)?;
+        d.set_item("effective_instanced_tris", hw.effective_instanced_tris)?;
+        d.set_item("as_build_ms", hw.as_build_ms)?;
+        d.set_item("primary_only_gpu_ms", hw.primary_only_gpu_ms)?;
+        d.set_item("primary_plus_shadow_gpu_ms", hw.primary_plus_shadow_gpu_ms)?;
+        d.set_item("primary_plus_shadow_wall_ms", hw.primary_plus_shadow_wall_ms)?;
+        d.set_item("cuda_sw_tlas_ms", sw_ms)?;
+        d.set_item("hw_vs_sw_speedup", sw_ms / hw.primary_plus_shadow_gpu_ms.max(1e-4))?;
+        d.set_item("hit_fraction", hw.hit_fraction)?;
+        Ok(d)
+    }
+
+    pub fn verify_vk_zero_copy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let sc = self.cur_scene.as_ref().ok_or_else(|| PyRuntimeError::new_err("No AAA scene loaded"))?;
+        let ws = self.ws.as_ref().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+        let res = nlo_vk::verify_cuda_vulkan_zero_copy(sc, ws.width, ws.height)
+            .map_err(PyRuntimeError::new_err)?;
+        let d = PyDict::new(py);
+        d.set_item("width", res.width)?;
+        d.set_item("height", res.height)?;
+        d.set_item("render_ms", res.render_ms)?;
+        d.set_item("max_channel_diff_u8", res.max_channel_diff_u8)?;
+        d.set_item("mean_channel_diff_u8", res.mean_channel_diff_u8)?;
+        d.set_item("non_zero_pixels", res.non_zero_pixels)?;
+        Ok(d)
+    }
+}
+
 #[pymodule]
 fn nlo_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = optimize_lamp_powers_3d_cpu;
@@ -1456,5 +1744,6 @@ fn nlo_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustCudaSolver3D>()?;
     m.add_class::<RustMcNrcSolver3D>()?;
     m.add_class::<RustGameGiEngine>()?;
+    m.add_class::<RustAaaGiEngine>()?;
     Ok(())
 }

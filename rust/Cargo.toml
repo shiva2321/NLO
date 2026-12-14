@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/nlo_core",
     "crates/nlo_cuda",
+    "crates/nlo_vk",
     "crates/nlo_cli",
 ]
 exclude = [

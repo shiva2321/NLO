@@ -1,0 +1,20 @@
+[package]
+name = "nlo_vk"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust Vulkan VK_KHR_ray_query Hardware RT Cores benchmark & zero-copy CUDA-Vulkan Swapchain Viewer"
+
+[dependencies]
+ash = "0.38"
+ash-window = "0.13"
+winit = "0.30"
+raw-window-handle = "0.6"
+cudarc = { version = "0.19", default-features = false, features = [
+    "std",
+    "driver",
+    "nvrtc",
+    "cuda-13030",
+    "dynamic-loading",
+] }
+nlo_core = { path = "../nlo_core" }
+nlo_cuda = { path = "../nlo_cuda" }

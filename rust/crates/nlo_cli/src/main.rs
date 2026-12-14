@@ -141,6 +141,25 @@ fn write_image(path: &Path, hdr: &[f32], w: usize, h: usize, exposure: f32) -> s
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--vk-live") {
+        let scene = args.get(2).map(|s| s.as_str()).unwrap_or("SkinnedArena");
+        let width: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1280);
+        let height: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(720);
+        let gi_mode: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(2);
+        println!("=== Neural Light Optimizer Zero-Copy CUDA->Vulkan Live Swapchain Viewer ===");
+        render_3d::run_cli_vk_live(scene, width, height, gi_mode);
+        return;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--aaa") {
+        let scene = args.get(2).map(|s| s.as_str()).unwrap_or("InstancedColonnade1M");
+        let width: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1280);
+        let height: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(720);
+        let gi_mode: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(2);
+        let out_png = args.get(6).map(|s| s.as_str());
+        println!("=== Neural Light Optimizer AAA TLAS/PBR/WMMA/SplitLobe + Vulkan HW RT CLI ===");
+        render_3d::run_cli_aaa(scene, width, height, gi_mode, out_png, write_png_rgb24);
+        return;
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--game") {
         let scene = args.get(2).map(|s| s.as_str()).unwrap_or("ArchVilla");
         let width: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1280);

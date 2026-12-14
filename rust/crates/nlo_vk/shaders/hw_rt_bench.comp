@@ -1,0 +1,64 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0, set = 0) uniform accelerationStructureEXT topLevelAS;
+
+layout(std430, binding = 1, set = 0) writeonly buffer OutBuf {
+    vec4 hit_data[]; // (hit_t, shadow_vis, inst_id, prim_id)
+};
+
+layout(push_constant) uniform Push {
+    vec4 cam_pos_w;     // xyz = cam_pos, w = width
+    vec4 cam_fwd_h;     // xyz = fwd, w = height
+    vec4 cam_right_sh;  // xyz = right_scaled, w = trace_shadow (1 or 0)
+    vec4 cam_up_pad;    // xyz = up_scaled, w = 0
+    vec4 sun_dir_pad;   // xyz = unit light/sun dir, w = 0
+} pc;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint W = uint(pc.cam_pos_w.w);
+    uint H = uint(pc.cam_fwd_h.w);
+    if (x >= W || y >= H) return;
+
+    float u = ((float(x) + 0.5) / float(W)) * 2.0 - 1.0;
+    float v = 1.0 - ((float(y) + 0.5) / float(H)) * 2.0;
+    vec3 ro = pc.cam_pos_w.xyz;
+    vec3 rd = normalize(pc.cam_fwd_h.xyz + pc.cam_right_sh.xyz * u + pc.cam_up_pad.xyz * v);
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, topLevelAS, gl_RayFlagsOpaqueEXT, 0xFF,
+        ro, 1e-4, rd, 1e6
+    );
+    while (rayQueryProceedEXT(rq)) {}
+
+    uint pix = y * W + x;
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        float t = rayQueryGetIntersectionTEXT(rq, true);
+        int inst_id = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        int prim_id = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        float vis = 1.0;
+
+        if (pc.cam_right_sh.w > 0.5) {
+            vec3 hit_p = ro + rd * t;
+            vec3 sdir = normalize(pc.sun_dir_pad.xyz);
+            rayQueryEXT sq;
+            rayQueryInitializeEXT(
+                sq, topLevelAS,
+                gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                0xFF, hit_p + sdir * 2e-3, 1e-4, sdir, 1e5
+            );
+            while (rayQueryProceedEXT(sq)) {}
+            if (rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                vis = 0.0;
+            }
+        }
+        hit_data[pix] = vec4(t, vis, float(inst_id), float(prim_id));
+    } else {
+        hit_data[pix] = vec4(-1.0, 0.0, -1.0, -1.0);
+    }
+}

@@ -470,3 +470,89 @@ pub fn run_cli_game(
         println!("Wrote 3-panel PureMC_1spp / GameGI_{tag} / Ref128 comparison PNG to {path}");
     }
 }
+
+pub fn run_cli_aaa(
+    scene_name: &str,
+    width: usize,
+    height: usize,
+    gi_mode: usize,
+    out_png: Option<&str>,
+    write_png_fn: fn(&Path, usize, usize, &[u8]) -> std::io::Result<()>,
+) {
+    use nlo_core::tlas_bvh::{AaaSceneFamily, TlasScene};
+    use nlo_cuda::cuda_aaa_gi::{AaaGiConfig, CudaAaaGiKernels, CudaAaaGiWorkspace};
+
+    let fam = AaaSceneFamily::from_name(scene_name).unwrap_or(AaaSceneFamily::InstancedColonnade1M);
+    let mut sc = TlasScene::generate(fam, 11000);
+    let cam = McCamera3D {
+        pos: sc.default_cam_pos,
+        look_at: sc.default_cam_look,
+        up: [0.0, 1.0, 0.0],
+        fov_deg: sc.default_fov_deg,
+    };
+
+    let cu = CudaEngine::new(0).expect("CUDA GPU required for nlo_cli --aaa");
+    let kernels = CudaAaaGiKernels::new(&cu).unwrap();
+    let mut ws = CudaAaaGiWorkspace::new(&cu, &kernels, &sc, width, height, 42).unwrap();
+
+    let mut cfg = AaaGiConfig::default();
+    cfg.gi_mode = gi_mode.min(2);
+    cfg.profile_stages = true;
+
+    let mut last = None;
+    for f in 0..20 {
+        if fam == AaaSceneFamily::SkinnedArena {
+            sc.animate(f as f32 * 0.05);
+            ws.upload_dynamic_scene(&cu, &sc).unwrap();
+        }
+        last = Some(ws.render_frame_ex(&cu, &kernels, &cam, cfg, 7000 + f, 0, f == 19).unwrap());
+    }
+    let r = last.unwrap();
+    let (mc1, mc1_ms) = ws.render_pure_mc(&cu, &kernels, &cam, 1, 6, true, 777).unwrap();
+    let (ref_hdr, ref_ms) = ws.render_pure_mc(&cu, &kernels, &cam, 128, 6, true, 9999).unwrap();
+
+    let mse_tm = |a: &[f32], b: &[f32]| -> f64 {
+        let tm = |v: f32| { let x = v.max(0.0) as f64; x / (1.0 + x) };
+        a.iter().zip(b.iter()).map(|(&x, &y)| (tm(x) - tm(y)).powi(2)).sum::<f64>() / a.len().max(1) as f64
+    };
+    let tag = match cfg.gi_mode { 0 => "ZeroInd", 1 => "Hyb1B", _ => "SplitLobe" };
+    println!(
+        "[CUDA AAA {scene_name} | {} eff tris ({} uniq) / {} emits | {width}x{height} {tag}] tmMSE={:.5} ({:.2} ms/f, {:.1} FPS | gbuf={:.2} restir={:.2} train={:.2} eval={:.2} svgf={:.2}) vs PureMC1={:.5} ({mc1_ms:.2} ms) | Ref128={ref_ms:.0}ms",
+        ws.effective_instanced_tris, ws.unique_blas_tris, ws.num_emissives,
+        mse_tm(&r.hdr, &ref_hdr), r.total_ms, 1000.0 / r.total_ms.max(0.1),
+        r.gbuf_ms, r.restir_ms, r.nrc_train_ms, r.nrc_eval_ms, r.svgf_ms, mse_tm(&mc1, &ref_hdr),
+    );
+
+    if let Ok(hw) = nlo_vk::bench_vk_hw_rt_scene(&sc, &cam, width, height, 8) {
+        println!(
+            "[Vulkan HW RT {} | {} eff tris] AS_build={:.2}ms | HW_prim={:.2}ms | HW_prim+shadow={:.2}ms",
+            hw.gpu_name, hw.effective_instanced_tris, hw.as_build_ms, hw.primary_only_gpu_ms, hw.primary_plus_shadow_gpu_ms
+        );
+    }
+
+    if let Some(path) = out_png {
+        let full_w = width * 3;
+        let mut rgb = vec![0u8; full_w * height * 3];
+        for (pi, phdr) in [&mc1, &r.hdr, &ref_hdr].iter().enumerate() {
+            for y in 0..height {
+                for x in 0..width {
+                    let sidx = (y * width + x) * 3;
+                    let didx = (y * full_w + pi * width + x) * 3;
+                    let col = tonemap_aces(phdr[sidx], phdr[sidx + 1], phdr[sidx + 2], 1.0);
+                    rgb[didx] = col[0];
+                    rgb[didx + 1] = col[1];
+                    rgb[didx + 2] = col[2];
+                }
+            }
+        }
+        write_png_fn(Path::new(path), full_w, height, &rgb).expect("AAA PNG write failed");
+        println!("Wrote 3-panel PureMC_1spp / AAA_{tag} / Ref128 PNG to {path}");
+    }
+}
+
+pub fn run_cli_vk_live(scene_name: &str, width: usize, height: usize, gi_mode: usize) {
+    use nlo_core::tlas_bvh::{AaaSceneFamily, TlasScene};
+    let fam = AaaSceneFamily::from_name(scene_name).unwrap_or(AaaSceneFamily::SkinnedArena);
+    let sc = TlasScene::generate(fam, 11000);
+    nlo_vk::run_live_swapchain_viewer(sc, width, height, gi_mode).expect("Vulkan live viewer failed");
+}

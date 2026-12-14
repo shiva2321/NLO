@@ -1,0 +1,129 @@
+{
+  "_meta": {
+    "exp_id": "exp_014_aaa_neural_gi_tuning",
+    "git_commit": "4b07393efcf675ab0edeb1acbc18a0856e31a078",
+    "git_dirty": true,
+    "seeds": [
+      10000,
+      10001,
+      10002,
+      10003,
+      10004,
+      10005,
+      10006,
+      10007,
+      10008,
+      10009,
+      10010,
+      10011,
+      10012,
+      10013,
+      10014,
+      10015,
+      10016,
+      10017,
+      10018,
+      10019,
+      10020,
+      10021,
+      10022,
+      10023,
+      10024
+    ],
+    "config": {
+      "resolution": [
+        640,
+        360
+      ],
+      "ref_spp": 128,
+      "n_frames": 16,
+      "families": [
+        "TexturedVilla",
+        "InstancedColonnade1M",
+        "SkinnedArena",
+        "CyberHallPBR",
+        "ObjMuseum"
+      ],
+      "num_candidates": 6
+    },
+    "command": "d:\\Neural_fluids\\scripts\\tune_exp014_aaa.py",
+    "timestamp_utc": "2026-12-14T17:12:16+00:00",
+    "python": "3.12.10"
+  },
+  "elapsed_s": 31.199094700001297,
+  "configs_tried": [
+    {
+      "name": "cfg_a_base",
+      "train_steps": 2,
+      "train_rays": 2048,
+      "lr": 0.015,
+      "ema_decay": 0.9,
+      "val_mean_tm_mse": 0.007007711339177324,
+      "val_std_tm_mse": 0.00782094593548165,
+      "val_mean_tm_ssim": 0.5835944652201797,
+      "val_mean_ms_360p": 8.347218499999999
+    },
+    {
+      "name": "cfg_b_fast1",
+      "train_steps": 1,
+      "train_rays": 2048,
+      "lr": 0.018,
+      "ema_decay": 0.88,
+      "val_mean_tm_mse": 0.008591668550747215,
+      "val_std_tm_mse": 0.009228669249623166,
+      "val_mean_tm_ssim": 0.5727573553122258,
+      "val_mean_ms_360p": 7.789325
+    },
+    {
+      "name": "cfg_c_rays1536",
+      "train_steps": 2,
+      "train_rays": 1536,
+      "lr": 0.015,
+      "ema_decay": 0.9,
+      "val_mean_tm_mse": 0.007024655732774123,
+      "val_std_tm_mse": 0.007836268416206724,
+      "val_mean_tm_ssim": 0.5830988605774232,
+      "val_mean_ms_360p": 7.1418525000000015
+    },
+    {
+      "name": "cfg_d_lr20",
+      "train_steps": 2,
+      "train_rays": 2048,
+      "lr": 0.02,
+      "ema_decay": 0.88,
+      "val_mean_tm_mse": 0.006873785718701195,
+      "val_std_tm_mse": 0.007350902153960093,
+      "val_mean_tm_ssim": 0.5844193285608318,
+      "val_mean_ms_360p": 6.7673975
+    },
+    {
+      "name": "cfg_e_ema94",
+      "train_steps": 2,
+      "train_rays": 2048,
+      "lr": 0.015,
+      "ema_decay": 0.94,
+      "val_mean_tm_mse": 0.008280237835411963,
+      "val_std_tm_mse": 0.00889162722211784,
+      "val_mean_tm_ssim": 0.5764209778492861,
+      "val_mean_ms_360p": 6.614885500000001
+    },
+    {
+      "name": "cfg_f_steps3",
+      "train_steps": 3,
+      "train_rays": 2048,
+      "lr": 0.015,
+      "ema_decay": 0.9,
+      "val_mean_tm_mse": 0.0066061476741940675,
+      "val_std_tm_mse": 0.007095816104681746,
+      "val_mean_tm_ssim": 0.5877519905077248,
+      "val_mean_ms_360p": 7.500797500000001
+    }
+  ],
+  "selected_config": {
+    "name": "cfg_f_steps3",
+    "train_steps": 3,
+    "train_rays": 2048,
+    "lr": 0.015,
+    "ema_decay": 0.9
+  }
+}

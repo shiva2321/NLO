@@ -61,6 +61,9 @@ fn main() {
         "bvh_trace",
         "hash_nrc",
         "svgf",
+        "tlas_trace",
+        "hash_nrc_wmma",
+        "svgf_dual",
     ] {
         let cu_path = PathBuf::from("kernels").join(format!("{name}.cu"));
         println!("cargo:rerun-if-changed={}", cu_path.display());

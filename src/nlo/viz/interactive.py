@@ -13,7 +13,7 @@ import torch
 from PIL import Image, ImageTk
 
 from nlo.inverse.lighting_opt import _compose_scene_with_lamps, optimize_lamp_powers
-from nlo.game_gi import GAME_FAMILIES, aces_tonemap
+from nlo.game_gi import AAA_FAMILIES, GAME_FAMILIES, AaaRenderConfig, aces_tonemap
 from nlo.mc import McCameraConfig, McSceneArrays, hdr_to_srgb_uint8, preset_mc_scene
 from nlo.model.fast_v3 import FastLightOptimizerV3, solve_v3_iterative
 from nlo.model.ufno_fgmres import SpectralLightPreconditioner, solve_fgmres, solve_gmres
@@ -36,6 +36,7 @@ STUDIO_MODES = (
     "3D Volumetric + InvOpt",
     "3D Continuous MC + Online NRC",
     "Game-Scale BVH GI (HD + SVGF + ReSTIR)",
+    "AAA PBR + 1M-Tri TLAS + Split-Lobe WMMA GI",
 )
 MC_PRESET_NAMES = ("Cornell Continuous + Fog", "Cornell Specular + Indirect Cove")
 
@@ -275,6 +276,14 @@ class InteractiveLightApp:
         self.game_light_scale: float = 1.0
         self.game_cam_base: tuple[np.ndarray, np.ndarray, float] | None = None
 
+        # AAA TLAS/BLAS + PBR + Skinned LBS + FP16 WMMA Split-Lobe GI state (lazy init)
+        self.aaa_gi = None
+        self.aaa_hdr: np.ndarray | None = None
+        self.aaa_scene_key: str | None = None
+        self.aaa_light_scale: float = 1.0
+        self.aaa_cam_base: tuple[np.ndarray, np.ndarray, float] | None = None
+        self.aaa_sim_t: float = 0.0
+
         default_solver = "U-FNO + FGMRES (90K)" if self.ufno_model is not None else "NLO V3 (65K)"
 
         self.root = tk.Tk()
@@ -411,6 +420,17 @@ class InteractiveLightApp:
         ttk.Checkbutton(g_togs, text="1-Bounce Hyb", variable=self.game_hyb_var).pack(side=tk.LEFT)
         ttk.Checkbutton(g_togs, text="ReSTIR", variable=self.game_restir_var).pack(side=tk.LEFT, padx=4)
         ttk.Checkbutton(g_togs, text="SVGF", variable=self.game_svgf_var).pack(side=tk.LEFT)
+
+        ttk.Separator(ctrl, orient="horizontal").pack(fill="x", pady=4)
+        ttk.Label(ctrl, text="AAA PBR + 1M-Tri TLAS + WMMA GI", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        a_row = ttk.Frame(ctrl)
+        a_row.pack(fill="x", pady=2)
+        self.aaa_family_var = tk.StringVar(value=AAA_FAMILIES[0])
+        a_cb = ttk.Combobox(a_row, textvariable=self.aaa_family_var, values=list(AAA_FAMILIES), state="readonly")
+        a_cb.pack(side=tk.LEFT, fill="x", expand=True, padx=(0, 4))
+        self.aaa_mode_var = tk.StringVar(value="SplitLobe")
+        am_cb = ttk.Combobox(a_row, textvariable=self.aaa_mode_var, values=["ZeroInd", "SplitLobe", "Hyb1B"], width=10, state="readonly")
+        am_cb.pack(side=tk.LEFT)
 
         self.hud_var = tk.StringVar(value="Initializing...")
         ttk.Label(ctrl, textvariable=self.hud_var, font=("Consolas", 9), justify="left").pack(anchor="w", pady=(4, 0))
@@ -898,6 +918,68 @@ class InteractiveLightApp:
                 f"Scene  : {fam} ({self.game_gi.tri_count()} tris, pwr={lscale:.2f}x) @ {gw}x{gh}\n"
                 f"Flags  : NRC={'ON' if nrc_on else 'OFF'} ReSTIR={'ON' if self.game_restir_var.get() else 'OFF'} SVGF={'ON' if self.game_svgf_var.get() else 'OFF'}\n"
                 f"GPU    : {gstats['total_ms']:.2f} ms | Frame: {dt_ms:.1f} ms ({fps:.1f} FPS)"
+            )
+            return np.asarray(img, dtype=np.uint8), hud
+
+        if smode == "AAA PBR + 1M-Tri TLAS + Split-Lobe WMMA GI":
+            fam = self.aaa_family_var.get()
+            lscale = float(self.mc_light_var.get())
+            aw, ah = 640, 360
+            if self.aaa_gi is None and nlo_rs is not None and hasattr(nlo_rs, "RustAaaGiEngine") and self.device.type == "cuda":
+                self.aaa_gi = nlo_rs.RustAaaGiEngine(0)
+            if self.aaa_gi is None:
+                return np.zeros((self.canvas_size, self.canvas_size, 3), dtype=np.uint8), "CUDA AAA GI unavailable"
+            if self.aaa_scene_key != fam:
+                self.aaa_gi.set_preset(fam, seed=11000, width=aw, height=ah)
+                bpos, blook, bfov = self.aaa_gi.default_camera()
+                self.aaa_cam_base = (np.asarray(bpos, dtype=np.float32), np.asarray(blook, dtype=np.float32), float(bfov))
+                self.aaa_scene_key = fam
+                self.aaa_light_scale = -1.0
+                self.aaa_sim_t = 0.0
+            if abs(self.aaa_light_scale - lscale) > 1e-4:
+                self.aaa_gi.update_lighting(light_scale=lscale, sun_scale=lscale)
+                self.aaa_light_scale = lscale
+            if fam in ("SkinnedArena", "TexturedVilla", "ObjMuseum"):
+                self.aaa_sim_t += 0.04
+                self.aaa_gi.animate_scene(self.aaa_sim_t)
+
+            bpos, blook, bfov = self.aaa_cam_base
+            rel = bpos - blook
+            dist = float(np.linalg.norm(rel))
+            base_yaw = math.atan2(float(rel[0]), float(rel[2]))
+            base_pitch = math.asin(max(-0.95, min(0.95, float(rel[1]) / max(dist, 1e-4))))
+            yaw = base_yaw + math.radians(float(self.yaw_var.get()))
+            pitch = max(-1.2, min(1.2, base_pitch + math.radians(float(self.pitch_var.get()))))
+            cam_pos = [
+                float(blook[0]) + dist * math.cos(pitch) * math.sin(yaw),
+                float(blook[1]) + dist * math.sin(pitch),
+                float(blook[2]) + dist * math.cos(pitch) * math.cos(yaw),
+            ]
+            self.frame_idx += 1
+            mode_str = self.aaa_mode_var.get()
+            gi_mode = 0 if mode_str == "ZeroInd" else (1 if mode_str == "Hyb1B" else 2)
+            nrc_on = self.mc_nrc_on_var.get()
+            osteps = min(4, max(1, int(self.mc_steps_var.get()))) if nrc_on else 0
+            acfg = AaaRenderConfig(
+                gi_mode=gi_mode,
+                use_restir=bool(self.game_restir_var.get()),
+                use_svgf=bool(self.game_svgf_var.get()),
+                use_nrc=nrc_on,
+                train_steps=osteps,
+                profile_stages=False,
+            )
+            hdr, astats = self.aaa_gi.render_frame(
+                cam_pos, blook.tolist(), fov_deg=bfov, seed=8000 + self.frame_idx, **acfg.as_kwargs(),
+            )
+            self.aaa_hdr = hdr
+            rgb_a = aces_tonemap(hdr, exposure=exp)
+            img = Image.fromarray(rgb_a, mode="RGB").resize((self.canvas_size, self.canvas_size), Image.Resampling.BILINEAR)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            fps = 1000.0 / max(dt_ms, 0.1)
+            hud = (
+                f"Mode   : AAA TLAS+PBR+WMMA+DualSVGF ({mode_str})\n"
+                f"Scene  : {fam} ({self.aaa_gi.effective_tri_count():,} eff tris) @ {aw}x{ah}\n"
+                f"GPU    : {astats['total_ms']:.2f} ms | Frame: {dt_ms:.1f} ms ({fps:.1f} FPS)"
             )
             return np.asarray(img, dtype=np.uint8), hud
 

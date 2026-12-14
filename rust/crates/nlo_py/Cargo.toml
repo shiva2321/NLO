@@ -13,3 +13,4 @@ pyo3 = { version = "0.24", features = ["extension-module"] }
 numpy = "0.24"
 nlo_core = { path = "../nlo_core" }
 nlo_cuda = { path = "../nlo_cuda" }
+nlo_vk = { path = "../nlo_vk" }
