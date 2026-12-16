@@ -1188,9 +1188,9 @@ impl VkCudaHybridGiEngine {
             }
         }
 
-        // 2. Dedicated Soft-Sun Blocker Shadow (gi_mode == 6|7|8|9|10) + ReSTIR DI + Volumetric God-Rays on Hardware RT Cores!
+        // 2. Dedicated Soft-Sun Blocker Shadow (gi_mode == 6|7|8|9|10|11) + ReSTIR DI + Volumetric God-Rays on Hardware RT Cores!
         let t1 = Instant::now();
-        if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+        if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
             self.cu_ws
                 .hwrt_sun_shadow_emit(&self.cu_eng, &self.cu_kernels, cfg, seed, ray_ptr)
                 .map_err(|e| format!("hwrt_sun_shadow_emit: {e:?}"))?;

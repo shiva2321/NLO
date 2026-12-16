@@ -1079,6 +1079,7 @@ pub enum AaaSceneFamily {
     ObjMuseum = 4,
     CrytekSponza = 5,
     BunnyTeapotGallery = 6,
+    BotanicalAtrium = 7,
 }
 
 impl AaaSceneFamily {
@@ -1095,6 +1096,7 @@ impl AaaSceneFamily {
             "bunnyteapotgallery" | "bunny_teapot_gallery" | "bunnyteapot" | "bunny" | "teapot" => {
                 Some(Self::BunnyTeapotGallery)
             }
+            "botanicalatrium" | "botanical_atrium" | "atrium" => Some(Self::BotanicalAtrium),
             _ => None,
         }
     }
@@ -1108,6 +1110,7 @@ impl AaaSceneFamily {
             Self::ObjMuseum => "ObjMuseum",
             Self::CrytekSponza => "CrytekSponza",
             Self::BunnyTeapotGallery => "BunnyTeapotGallery",
+            Self::BotanicalAtrium => "BotanicalAtrium",
         }
     }
 }
@@ -2244,7 +2247,132 @@ impl TlasScene {
                 crate::benchmarks_obj::build_bunny_teapot_gallery(seed)
                     .expect("Stanford Bunny / Utah Teapot assets missing; run scripts/download_benchmarks.py")
             }
+            AaaSceneFamily::BotanicalAtrium => Self::build_botanical_atrium(seed),
         }
+    }
+
+    /// Scene 7 (`exp_023` never-tuned held-out family): `BotanicalAtrium`
+    /// Multi-level sunlit conservatory with louvered skylight slats, recessed under-mezzanine
+    /// terracotta/verdigris planter cavities, wet reflective slate pool strip, brushed brass sculpture,
+    /// and swinging warm brazier lantern stressing indirect color bleeding, specular reflections, and shadows.
+    fn build_botanical_atrium(seed: u64) -> Self {
+        let mut rng = SimpleRng::new(seed ^ 0xA781_0007);
+        let atlas = PbrTextureAtlas::default_atlas();
+        let sun_az = 0.42 + rng.range(-0.28, 0.28);
+        let sun_el = 0.84 + rng.range(-0.12, 0.14);
+        let mut env = env_daylight();
+        env.sun_dir = v3_norm([sun_az.sin() * sun_el.cos(), sun_el.sin(), sun_az.cos() * sun_el.cos()]);
+        env.sun_rad = [225.0, 185.0, 138.0];
+        env.sun_cos_half = 0.9982;
+        env.sky_horizon = [0.42, 0.56, 0.72];
+        env.sky_zenith = [0.10, 0.24, 0.54];
+        env.fog_sigma_t = 0.0055;
+        env.fog_sigma_s = [0.0042, 0.0045, 0.0046];
+
+        let materials = vec![
+            AaaMaterial::textured(TEX_CARVED_LIMESTONE, [0.68, 0.64, 0.58], 1.1, 0.88, 0.90, 0.10), // 0 travertine atrium floor
+            AaaMaterial::textured(TEX_TERRACOTTA_BRICK, [0.76, 0.44, 0.32], 1.0, 0.96, 1.05, 0.06), // 1 terracotta planters
+            AaaMaterial::diffuse([0.22, 0.54, 0.38]),                                                  // 2 verdigris botanical foliage/slats
+            AaaMaterial::metallic_textured(TEX_CARBON_HEX, [0.24, 0.27, 0.31], 1.0, 0.72, 0.85, 0.92), // 3 structural dark steel beams
+            AaaMaterial::textured(TEX_WET_OBSIDIAN_TILE, [0.84, 0.88, 0.90], 1.0, 0.55, 0.45, 0.78), // 4 shallow reflecting pool slate
+            AaaMaterial::metallic_textured(TEX_BRUSHED_BRASS, [0.94, 0.78, 0.48], 1.3, 0.72, 0.90, 0.82), // 5 brass ring/fixture
+            AaaMaterial::glossy_metal([0.92, 0.95, 0.98], 0.035, 0.95),                             // 6 crisp mirror orb
+            AaaMaterial::emissive([22.0, 13.5, 5.2]),                                               // 7 warm tungsten hanging brazier
+            AaaMaterial::emissive([5.5, 13.0, 20.0]),                                               // 8 cool under-mezzanine grow cove
+        ];
+
+        let mut shell_tris = Vec::new();
+        // Main conservatory floor + sunken reflecting pool inlay
+        push_box_uv(&mut shell_tris, [-7.5, -0.25, -10.5], [7.5, 0.0, 7.5], 0, 0.35);
+        push_box_uv(&mut shell_tris, [-1.45, 0.002, -6.8], [1.45, 0.028, 1.2], 4, 0.60);
+        // Back curved-bay wall + side stone bays
+        push_box_uv(&mut shell_tris, [-7.5, 0.0, -10.5], [7.5, 7.2, -10.1], 0, 0.45);
+        push_box_uv(&mut shell_tris, [-7.5, 0.0, -10.5], [-7.1, 7.2, 7.5], 0, 0.45);
+        push_box_uv(&mut shell_tris, [7.1, 0.0, -10.5], [7.5, 7.2, 7.5], 0, 0.45);
+        // Perimeter mezzanine catwalks (creating deep shadowed indirect-only under-mezzanine bays)
+        push_box_uv(&mut shell_tris, [-7.1, 3.25, -10.1], [-2.95, 3.55, 4.5], 3, 0.55);
+        push_box_uv(&mut shell_tris, [2.95, 3.25, -10.1], [7.1, 3.55, 4.5], 3, 0.55);
+        push_box_uv(&mut shell_tris, [-7.1, 3.25, -10.1], [7.1, 3.55, -6.6], 3, 0.55);
+        // Under-mezzanine cool grow-light coves tucked inside left & right alcoves
+        push_box_uv(&mut shell_tris, [-6.95, 3.12, -5.2], [-6.55, 3.24, -1.8], 8, 1.0);
+        push_box_uv(&mut shell_tris, [6.55, 3.12, -5.2], [6.95, 3.24, -1.8], 8, 1.0);
+        // Side roof wings + louvered center skylight slats casting striped sun shafts
+        push_box_uv(&mut shell_tris, [-7.5, 7.0, -10.5], [-2.6, 7.35, 7.5], 3, 0.45);
+        push_box_uv(&mut shell_tris, [2.6, 7.0, -10.5], [7.5, 7.35, 7.5], 3, 0.45);
+        let louver_shift = rng.range(-0.22, 0.22);
+        for k in 0..9 {
+            let z = -8.6 + k as f32 * 1.65 + louver_shift;
+            push_box_uv(&mut shell_tris, [-2.75, 6.82, z - 0.12], [2.75, 7.16, z + 0.12], 3, 0.65);
+        }
+        // Stepped terracotta + foliage planter beds along sides
+        for side in [-1.0f32, 1.0f32] {
+            let x0 = if side < 0.0 { -5.1 } else { 2.25 };
+            let x1 = if side < 0.0 { -2.25 } else { 5.1 };
+            push_box_uv(&mut shell_tris, [x0, 0.0, -5.6], [x1, 0.62, -1.2], 1, 0.75);
+            push_box_uv(&mut shell_tris, [x0 + 0.22, 0.62, -5.3], [x1 - 0.22, 1.08, -1.5], 2, 1.0);
+        }
+        let blas_shell = BlasMesh::build("atrium_shell", shell_tris);
+
+        let mut col_tris = Vec::new();
+        push_fluted_column(&mut col_tris, 0.24, 6.95, 20, 8, 10, 3);
+        let blas_col = BlasMesh::build("atrium_col", col_tris);
+
+        let mut orb_tris = Vec::new();
+        push_uv_sphere(&mut orb_tris, [0.0, 0.0, 0.0], 0.56, 22, 34, 6);
+        let blas_orb = BlasMesh::build("atrium_orb", orb_tris);
+
+        let mut knot_tris = Vec::new();
+        push_torus_knot_mesh(&mut knot_tris, 0.46, 0.11, 44, 18, 5);
+        let blas_knot = BlasMesh::build("atrium_knot", knot_tris);
+
+        let mut lantern_tris = Vec::new();
+        push_box_uv(&mut lantern_tris, [-0.30, -0.14, -0.30], [0.30, 0.14, 0.30], 7, 1.0);
+        let blas_lantern = BlasMesh::build("atrium_lantern", lantern_tris);
+
+        let blases = vec![blas_shell, blas_col, blas_orb, blas_knot, blas_lantern];
+        let mut instances = Vec::new();
+        let mut iid = 0u32;
+        instances.push(TlasInstance::new(0, affine_identity(), NO_MAT_OVERRIDE, iid));
+        iid += 1;
+
+        for bay in 0..4 {
+            let z = -6.8 + bay as f32 * 3.2;
+            for sx in [-2.85f32, 2.85f32] {
+                instances.push(TlasInstance::new(1, affine_trs([sx, 0.0, z], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+                iid += 1;
+            }
+        }
+
+        // Mirror orb perched on front edge of wet pool + seed-varied brushed brass sculpture & kinetic prop
+        let ox = rng.range(-0.35, 0.35);
+        instances.push(TlasInstance::new(2, affine_trs([ox, 0.59, -2.3], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+        iid += 1;
+        let knot_idx = instances.len();
+        instances.push(TlasInstance::new(3, affine_trs([-1.15, 1.55, -4.4], 0.3, 0.2, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+        iid += 1;
+        // Swinging hanging warm tungsten lantern (dynamic luminaire)
+        let lamp_idx = instances.len();
+        instances.push(TlasInstance::new(4, affine_trs([0.85, 3.85, -3.2], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+
+        let mut scene = Self {
+            family: AaaSceneFamily::BotanicalAtrium,
+            blases,
+            instances,
+            materials,
+            atlas,
+            env,
+            default_cam_pos: [-0.30, 2.15, 5.15],
+            default_cam_look: [0.05, 1.45, -4.5],
+            default_fov_deg: 56.0,
+            skinned_blas_id: None,
+            hero_instance_id: None,
+            dynamic_light_instances: vec![lamp_idx],
+            dynamic_prop_instances: vec![knot_idx],
+        };
+        let t0 = rng.range(0.0, 6.28);
+        scene.animate(t0);
+        scene.snapshot_prev_transforms();
+        scene
     }
 
     /// Scene 0: `TexturedVilla` — PBR marble/brick/oak/brass architectural villa + 6cm thin wall + wet obsidian mirror strip.
@@ -3011,5 +3139,17 @@ mod tests {
             }
         }
         assert_eq!(hits, 15);
+    }
+
+    #[test]
+    fn botanical_atrium_builds_and_traces_accurately() {
+        let atrium = TlasScene::generate(AaaSceneFamily::BotanicalAtrium, 28000);
+        assert_eq!(atrium.family, AaaSceneFamily::BotanicalAtrium);
+        assert!(atrium.effective_instanced_tris() > 5000);
+        let packed = atrium.pack_gpu();
+        assert!(packed.num_emissives >= 4);
+        let fwd = v3_norm(v3_sub(atrium.default_cam_look, atrium.default_cam_pos));
+        let hit = intersect_packed_tlas_cpu(&packed, atrium.default_cam_pos, fwd);
+        assert!(hit.is_some(), "BotanicalAtrium center ray should hit geometry");
     }
 }

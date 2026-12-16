@@ -24,6 +24,7 @@ const HASH_NBSRF_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_n
 const HASH_NBSRF_V3_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_nbsrf_v3.cubin"));
 const HASH_NBSRF_V4_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_nbsrf_v4.cubin"));
 const HASH_NBSRF_V5_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_nbsrf_v5.cubin"));
+const HASH_NRC_MULLER_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_nrc_muller.cubin"));
 const SVGF_DUAL_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/svgf_dual.cubin"));
 
 const QUERY_STRIDE: usize = 16;
@@ -104,6 +105,13 @@ const V5_GUIDE_B2_OFF: usize = 192;
 pub const V5_TOTAL_PARAMS: usize = V5_GUIDE_BASE + 196; // 801328
 const V5_F16_WEIGHTS: usize = 3 * 2 * (V5_H_DIM * V5_H_DIM); // 13824 halfs
 
+// Faithful Müller et al. (2021) 4x64 Area-Spread NRC layout (gi_mode = 11)
+const MULLER_GRID_PARAMS: usize = HASH_LEVELS * HASH_SIZE * F_DIM; // 327680
+const MULLER_H_DIM: usize = 64;
+const MULLER_MLP_PARAMS: usize = 4 * (MULLER_H_DIM * MULLER_H_DIM + MULLER_H_DIM) + 3 * MULLER_H_DIM + 3; // 16835
+pub const MULLER_TOTAL_PARAMS: usize = MULLER_GRID_PARAMS + MULLER_MLP_PARAMS; // 344515
+const MULLER_F16_WEIGHTS: usize = 4 * MULLER_H_DIM * MULLER_H_DIM; // 16384 halfs
+
 #[derive(Clone, Copy, Debug)]
 pub struct AaaGiConfig {
     /// `0`: ZeroInd, `1`: Hyb1B, `2`: SplitLobe, `3`: ReSTIR GI, `4`: NbsrfAdaptive, `5`: NbsrfFullSpec, `6`: CV-NBSRF + PCSS Shadows, `7`: N-BSRF 3.0 Neural-First, `8`: N-BSRF 4.0 Self-Reliant, `9`: N-BSRF 3.5 Hybrid, `10`: N-BSRF 5.0 Neural-First.
@@ -157,7 +165,7 @@ impl Default for AaaGiConfig {
             exposure: 1.0,
             tau_unc: 0.35,
             unc_mode: 0,
-            use_shadow_head: true,
+            use_shadow_head: false,
         }
     }
 }
@@ -188,6 +196,7 @@ pub struct CudaAaaGiKernels {
     _mod_v3: Arc<CudaModule>,
     _mod_v4: Arc<CudaModule>,
     _mod_v5: Arc<CudaModule>,
+    _mod_muller: Arc<CudaModule>,
     _mod_svgf: Arc<CudaModule>,
     fn_gbuffer: CudaFunction,
     fn_restir_init: CudaFunction,
@@ -250,6 +259,16 @@ pub struct CudaAaaGiKernels {
     fn_v5_eval_cv_bounce: CudaFunction,
     fn_v5_train_head_wmma: CudaFunction,
     fn_v5_adamw_ema: CudaFunction,
+    // Müller et al. (2021) 4x64 Area-Spread NRC Baseline (gi_mode = 11)
+    fn_collect_train_muller: CudaFunction,
+    fn_muller_gi_emit_b1: CudaFunction,
+    fn_muller_gi_finish_b1: CudaFunction,
+    fn_muller_sync_f16: CudaFunction,
+    fn_muller_eval_wmma: CudaFunction,
+    fn_muller_eval_tail: CudaFunction,
+    fn_muller_backup_targets: CudaFunction,
+    fn_muller_train_wmma: CudaFunction,
+    fn_muller_adamw_ema: CudaFunction,
     // Single-Head NRC (WMMA + FP32)
     fn_sync_f16: CudaFunction,
     fn_eval_wmma: CudaFunction,
@@ -290,6 +309,7 @@ impl CudaAaaGiKernels {
         let mod_v3 = eng.ctx.load_module(Ptx::from_binary(HASH_NBSRF_V3_CUBIN.to_vec()))?;
         let mod_v4 = eng.ctx.load_module(Ptx::from_binary(HASH_NBSRF_V4_CUBIN.to_vec()))?;
         let mod_v5 = eng.ctx.load_module(Ptx::from_binary(HASH_NBSRF_V5_CUBIN.to_vec()))?;
+        let mod_muller = eng.ctx.load_module(Ptx::from_binary(HASH_NRC_MULLER_CUBIN.to_vec()))?;
         let mod_svgf = eng.ctx.load_module(Ptx::from_binary(SVGF_DUAL_CUBIN.to_vec()))?;
         Ok(Self {
             fn_gbuffer: mod_tlas.load_function("tlas_gbuffer_kernel")?,
@@ -348,6 +368,15 @@ impl CudaAaaGiKernels {
             fn_v5_eval_cv_bounce: mod_v5.load_function("hash_nbsrf_v5_eval_cv_bounce_kernel")?,
             fn_v5_train_head_wmma: mod_v5.load_function("hash_nbsrf_v5_train_head_wmma_kernel")?,
             fn_v5_adamw_ema: mod_v5.load_function("hash_nbsrf_v5_adamw_ema_step_kernel")?,
+            fn_collect_train_muller: mod_tlas.load_function("tlas_collect_muller_train_kernel")?,
+            fn_muller_gi_emit_b1: mod_tlas.load_function("tlas_muller_gi_emit_b1_kernel")?,
+            fn_muller_gi_finish_b1: mod_tlas.load_function("tlas_muller_gi_finish_b1_kernel")?,
+            fn_muller_sync_f16: mod_muller.load_function("hash_muller_sync_fp16_kernel")?,
+            fn_muller_eval_wmma: mod_muller.load_function("hash_muller_eval_wmma_kernel")?,
+            fn_muller_eval_tail: mod_muller.load_function("hash_muller_eval_tail_kernel")?,
+            fn_muller_backup_targets: mod_muller.load_function("hash_muller_backup_targets_kernel")?,
+            fn_muller_train_wmma: mod_muller.load_function("hash_muller_train_wmma_kernel")?,
+            fn_muller_adamw_ema: mod_muller.load_function("hash_muller_adamw_ema_step_kernel")?,
             fn_sync_f16: mod_wmma.load_function("hash_nrc_sync_fp16_weights_kernel")?,
             fn_eval_wmma: mod_wmma.load_function("hash_nrc_eval_wmma_kernel")?,
             fn_eval_fp32: mod_wmma.load_function("hash_nrc_eval_fp32_kernel")?,
@@ -381,6 +410,7 @@ impl CudaAaaGiKernels {
             _mod_v3: mod_v3,
             _mod_v4: mod_v4,
             _mod_v5: mod_v5,
+            _mod_muller: mod_muller,
             _mod_svgf: mod_svgf,
         })
     }
@@ -609,6 +639,36 @@ fn init_nbsrf_v5_params(seed: u64) -> Vec<f32> {
     p
 }
 
+fn init_muller_params(seed: u64) -> Vec<f32> {
+    let mut p = vec![0.0f32; MULLER_TOTAL_PARAMS];
+    let mut st = seed.wrapping_add(0x4D55_4C4C_6364_6539);
+    let mut next_u = || -> f32 {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((st >> 32) as u32 & 0x00FFFFFF) as f32 / 16777216.0 - 0.5
+    };
+    for i in 0..MULLER_GRID_PARAMS {
+        p[i] = next_u() * 2e-3;
+    }
+    let scale_h = (2.0f32 / MULLER_H_DIM as f32).sqrt();
+    let mlp_off = MULLER_GRID_PARAMS;
+    let layer_stride = MULLER_H_DIM * MULLER_H_DIM + MULLER_H_DIM;
+    for l in 0..4 {
+        let lo = mlp_off + l * layer_stride;
+        for i in 0..(MULLER_H_DIM * MULLER_H_DIM) {
+            p[lo + i] = next_u() * 2.0 * scale_h;
+        }
+    }
+    let w4_off = mlp_off + 4 * layer_stride;
+    for i in 0..(3 * MULLER_H_DIM) {
+        p[w4_off + i] = next_u() * 0.15;
+    }
+    let b4_off = w4_off + 3 * MULLER_H_DIM;
+    for c in 0..3 {
+        p[b4_off + c] = -2.2;
+    }
+    p
+}
+
 #[inline]
 fn cam_basis(cam: &McCamera3D, w: usize, h: usize) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3], f32, f32) {
     let fx = cam.look_at[0] - cam.pos[0];
@@ -794,6 +854,20 @@ pub struct CudaAaaGiWorkspace {
     d_v5_guide_pred: CudaSlice<f32>,
     d_v5_tail_aux: CudaSlice<f32>,
 
+    // Faithful Müller et al. (2021) 4x64 Area-Spread NRC Baseline (gi_mode = 11)
+    pub muller_adam_step: usize,
+    d_muller_params: CudaSlice<f32>,
+    d_muller_params_ema: CudaSlice<f32>,
+    d_muller_f16_t: CudaSlice<u16>,
+    d_muller_f16_nt: CudaSlice<u16>,
+    d_muller_ema_f16_t: CudaSlice<u16>,
+    d_muller_ema_f16_nt: CudaSlice<u16>,
+    d_muller_m: CudaSlice<f32>,
+    d_muller_v: CudaSlice<f32>,
+    d_muller_grads: CudaSlice<f32>,
+    d_muller_q_count: CudaSlice<i32>,
+    d_muller_q_pix_kind: CudaSlice<i32>,
+
     // EXP_016/017: Dedicated Sun Blocker + Temporal Sun/Direct History + PCSS Direct Filter + CV-NBSRF Queues
     d_sun_vis: CudaSlice<f32>,
     d_sun_hist: [CudaSlice<f32>; 2],
@@ -899,6 +973,14 @@ impl CudaAaaGiWorkspace {
         let mut d_v5_ema_f16_t = st.alloc_zeros::<u16>(V5_F16_WEIGHTS)?;
         let mut d_v5_ema_f16_nt = st.alloc_zeros::<u16>(V5_F16_WEIGHTS)?;
 
+        let init_muller = init_muller_params(seed);
+        let d_muller_params = st.clone_htod(&init_muller)?;
+        let d_muller_params_ema = st.clone_htod(&init_muller)?;
+        let mut d_muller_f16_t = st.alloc_zeros::<u16>(MULLER_F16_WEIGHTS)?;
+        let mut d_muller_f16_nt = st.alloc_zeros::<u16>(MULLER_F16_WEIGHTS)?;
+        let mut d_muller_ema_f16_t = st.alloc_zeros::<u16>(MULLER_F16_WEIGHTS)?;
+        let mut d_muller_ema_f16_nt = st.alloc_zeros::<u16>(MULLER_F16_WEIGHTS)?;
+
         // Sync initial FP16 transposed weights for WMMA immediately
         let cfg_f16 = LaunchConfig {
             grid_dim: (div_ceil(MLP_F16_WEIGHTS, 256), 1, 1),
@@ -953,6 +1035,17 @@ impl CudaAaaGiWorkspace {
             let mut b9 = st.launch_builder(&kernels.fn_v5_sync_f16);
             b9.arg(&d_v5_params_ema).arg(&mut d_v5_ema_f16_t).arg(&mut d_v5_ema_f16_nt);
             b9.launch(cfg_v5_f16)?;
+            let cfg_muller_f16 = LaunchConfig {
+                grid_dim: (div_ceil(MULLER_F16_WEIGHTS, 256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut bm1 = st.launch_builder(&kernels.fn_muller_sync_f16);
+            bm1.arg(&d_muller_params).arg(&mut d_muller_f16_t).arg(&mut d_muller_f16_nt);
+            bm1.launch(cfg_muller_f16)?;
+            let mut bm2 = st.launch_builder(&kernels.fn_muller_sync_f16);
+            bm2.arg(&d_muller_params_ema).arg(&mut d_muller_ema_f16_t).arg(&mut d_muller_ema_f16_nt);
+            bm2.launch(cfg_muller_f16)?;
         }
 
         let max_train_rays = 4096usize;
@@ -1108,6 +1201,19 @@ impl CudaAaaGiWorkspace {
             d_v5_guide_pred: st.alloc_zeros::<f32>(total * 4)?,
             d_v5_tail_aux: st.alloc_zeros::<f32>(max_train_rays * 2)?,
 
+            muller_adam_step: 0,
+            d_muller_params,
+            d_muller_params_ema,
+            d_muller_f16_t,
+            d_muller_f16_nt,
+            d_muller_ema_f16_t,
+            d_muller_ema_f16_nt,
+            d_muller_m: st.alloc_zeros::<f32>(MULLER_TOTAL_PARAMS)?,
+            d_muller_v: st.alloc_zeros::<f32>(MULLER_TOTAL_PARAMS)?,
+            d_muller_grads: st.alloc_zeros::<f32>(MULLER_TOTAL_PARAMS)?,
+            d_muller_q_count: st.alloc_zeros::<i32>(1)?,
+            d_muller_q_pix_kind: st.alloc_zeros::<i32>(total * 2)?,
+
             d_sun_vis: st.alloc_zeros::<f32>(total * 4)?,
             d_sun_hist: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
             d_sun_filtered: st.alloc_zeros::<f32>(total * 4)?,
@@ -1223,6 +1329,13 @@ impl CudaAaaGiWorkspace {
         st.memset_zeros(&mut self.d_v5_v)?;
         self.v5_adam_step = 0;
 
+        let init_muller = init_muller_params(seed);
+        st.memcpy_htod(&init_muller, &mut self.d_muller_params)?;
+        st.memcpy_htod(&init_muller, &mut self.d_muller_params_ema)?;
+        st.memset_zeros(&mut self.d_muller_m)?;
+        st.memset_zeros(&mut self.d_muller_v)?;
+        self.muller_adam_step = 0;
+
         let cfg_f16 = LaunchConfig {
             grid_dim: (div_ceil(MLP_F16_WEIGHTS, 256), 1, 1),
             block_dim: (256, 1, 1),
@@ -1276,6 +1389,17 @@ impl CudaAaaGiWorkspace {
             let mut b9 = st.launch_builder(&kernels.fn_v5_sync_f16);
             b9.arg(&self.d_v5_params_ema).arg(&mut self.d_v5_ema_f16_t).arg(&mut self.d_v5_ema_f16_nt);
             b9.launch(cfg_v5_f16)?;
+            let cfg_muller_f16 = LaunchConfig {
+                grid_dim: (div_ceil(MULLER_F16_WEIGHTS, 256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut bm1 = st.launch_builder(&kernels.fn_muller_sync_f16);
+            bm1.arg(&self.d_muller_params).arg(&mut self.d_muller_f16_t).arg(&mut self.d_muller_f16_nt);
+            bm1.launch(cfg_muller_f16)?;
+            let mut bm2 = st.launch_builder(&kernels.fn_muller_sync_f16);
+            bm2.arg(&self.d_muller_params_ema).arg(&mut self.d_muller_ema_f16_t).arg(&mut self.d_muller_ema_f16_nt);
+            bm2.launch(cfg_muller_f16)?;
         }
         Ok(())
     }
@@ -1306,6 +1430,7 @@ impl CudaAaaGiWorkspace {
         let max_lvls_v3_i = cfg.max_hash_levels.clamp(1, HASH_LEVELS) as i32;
         let ntex_i = self.num_textures as i32;
         let use_v5 = cfg.gi_mode == 10;
+        let use_muller = cfg.gi_mode == 11;
         let use_v4 = cfg.gi_mode == 8;
         let use_v3 = cfg.gi_mode == 7 || cfg.gi_mode == 9;
         let use_nbsrf = cfg.gi_mode == 4 || cfg.gi_mode == 5 || cfg.gi_mode == 6;
@@ -1359,6 +1484,8 @@ impl CudaAaaGiWorkspace {
                 ^ ((step as u64).wrapping_mul(0x94D049BB133111EB));
             let cur_step = if use_v5 {
                 self.v5_adam_step
+            } else if use_muller {
+                self.muller_adam_step
             } else if use_v4 {
                 self.v4_adam_step
             } else if use_v3 {
@@ -1368,7 +1495,7 @@ impl CudaAaaGiWorkspace {
             } else {
                 self.adam_step
             };
-            let use_tail_i = if use_v4 || use_v5 {
+            let use_tail_i = if use_v4 || use_v5 || use_muller {
                 if cur_step >= 2 { 1i32 } else { 0i32 }
             } else if cur_step >= 4 {
                 1i32
@@ -1668,6 +1795,106 @@ impl CudaAaaGiWorkspace {
                     let mut bs2 = st.launch_builder(&kernels.fn_v4_sync_f16);
                     bs2.arg(&self.d_v4_params_ema).arg(&mut self.d_v4_ema_f16_t).arg(&mut self.d_v4_ema_f16_nt);
                     bs2.launch(cfg_v4_f16)?;
+                    continue;
+                } else if use_muller {
+                    let mut bc = st.launch_builder(&kernels.fn_collect_train_muller);
+                    bc.arg(&self.d_tlas_nodes)
+                        .arg(&self.d_tlas_instances)
+                        .arg(&self.d_blas_nodes)
+                        .arg(&self.d_blas_tri_isect)
+                        .arg(&self.d_blas_tri_shade)
+                        .arg(&self.d_mats)
+                        .arg(&self.d_atlas_ar)
+                        .arg(&self.d_atlas_nm)
+                        .arg(&ntex_i)
+                        .arg(&self.d_emissives)
+                        .arg(&self.d_emissive_alias)
+                        .arg(&nem_i).arg(&use_alias_i)
+                        .arg(&self.d_env)
+                        .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                        .arg(&f_v[0]).arg(&f_v[1]).arg(&f_v[2])
+                        .arg(&r_v[0]).arg(&r_v[1]).arg(&r_v[2])
+                        .arg(&u_v[0]).arg(&u_v[1]).arg(&u_v[2])
+                        .arg(&mut self.d_step_geom)
+                        .arg(&mut self.d_step_dw)
+                        .arg(&mut self.d_tail_geom)
+                        .arg(&m_rays_i).arg(&s_tr);
+                    bc.launch(cfg_rays)?;
+
+                    st.memset_zeros(&mut self.d_muller_grads)?;
+                    if use_tail_i != 0 {
+                        let cfg_muller_tail = LaunchConfig {
+                            grid_dim: (div_ceil(m_rays, 128), 1, 1),
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut bt = st.launch_builder(&kernels.fn_muller_eval_tail);
+                        bt.arg(&self.d_tail_geom)
+                            .arg(&self.d_muller_params_ema)
+                            .arg(&self.d_muller_ema_f16_t)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_tail_raw3)
+                            .arg(&m_rays_i).arg(&blind_i).arg(&max_lvls_i);
+                        bt.launch(cfg_muller_tail)?;
+                    }
+                    let mut bb = st.launch_builder(&kernels.fn_muller_backup_targets);
+                    bb.arg(&self.d_step_geom)
+                        .arg(&self.d_step_dw)
+                        .arg(&self.d_tail_geom)
+                        .arg(&self.d_tail_raw3)
+                        .arg(&mut self.d_tr_geom)
+                        .arg(&mut self.d_tr_tgt)
+                        .arg(&mut self.d_tr_count)
+                        .arg(&m_rays_i).arg(&max_rows_i).arg(&use_tail_i);
+                    bb.launch(cfg_rays)?;
+
+                    let cfg_muller_wmma = LaunchConfig {
+                        grid_dim: (div_ceil(m_rays * MAX_TRAIN_DEPTH, 32), 1, 1),
+                        block_dim: (64, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut bf = st.launch_builder(&kernels.fn_muller_train_wmma);
+                    bf.arg(&self.d_tr_geom)
+                        .arg(&self.d_tr_tgt)
+                        .arg(&self.d_tr_count)
+                        .arg(&self.d_muller_params)
+                        .arg(&self.d_muller_f16_t)
+                        .arg(&self.d_muller_f16_nt)
+                        .arg(&self.d_world_box)
+                        .arg(&mut self.d_muller_grads)
+                        .arg(&mut self.d_loss_acc)
+                        .arg(&max_rows_i).arg(&blind_i).arg(&max_lvls_i);
+                    bf.launch(cfg_muller_wmma)?;
+
+                    self.muller_adam_step += 1;
+                    let step_i = self.muller_adam_step as i32;
+                    let lr_grid = cfg.lr * 1.4f32;
+                    let lr_mlp = cfg.lr;
+                    let cfg_m_adam = LaunchConfig {
+                        grid_dim: (div_ceil(MULLER_TOTAL_PARAMS, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut ba = st.launch_builder(&kernels.fn_muller_adamw_ema);
+                    ba.arg(&mut self.d_muller_params)
+                        .arg(&mut self.d_muller_params_ema)
+                        .arg(&mut self.d_muller_m)
+                        .arg(&mut self.d_muller_v)
+                        .arg(&self.d_muller_grads)
+                        .arg(&lr_grid).arg(&lr_mlp).arg(&cfg.ema_decay).arg(&step_i);
+                    ba.launch(cfg_m_adam)?;
+
+                    let cfg_m_f16 = LaunchConfig {
+                        grid_dim: (div_ceil(MULLER_F16_WEIGHTS, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut bm1 = st.launch_builder(&kernels.fn_muller_sync_f16);
+                    bm1.arg(&self.d_muller_params).arg(&mut self.d_muller_f16_t).arg(&mut self.d_muller_f16_nt);
+                    bm1.launch(cfg_m_f16)?;
+                    let mut bm2 = st.launch_builder(&kernels.fn_muller_sync_f16);
+                    bm2.arg(&self.d_muller_params_ema).arg(&mut self.d_muller_ema_f16_t).arg(&mut self.d_muller_ema_f16_nt);
+                    bm2.launch(cfg_m_f16)?;
                     continue;
                 }
 
@@ -2206,7 +2433,7 @@ impl CudaAaaGiWorkspace {
         let gi_mode_i = cfg.gi_mode as i32;
         let w_i = w as i32;
         let h_i = h as i32;
-        let separate_sun_i = if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 { 1i32 } else { 0i32 };
+        let separate_sun_i = if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 { 1i32 } else { 0i32 };
         let use_shad_i = if cfg.use_shadow_head { 1i32 } else { 0i32 };
         let frame_idx_i = self.frame_idx as i32;
         let null_ptr: u64 = 0;
@@ -2214,7 +2441,7 @@ impl CudaAaaGiWorkspace {
             let s1 = seed ^ ((self.frame_idx as u64).wrapping_mul(0x9E3779B97F4A7C15));
             let s2 = s1.wrapping_add(0xBF58476D1CE4E5B9);
             unsafe {
-                if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+                if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
                     if cfg.gi_mode == 8 {
                         st.memset_zeros(&mut self.d_shad_stats)?;
                         let mut bs = st.launch_builder(&kernels.fn_v4_sun_sw);
@@ -2325,7 +2552,7 @@ impl CudaAaaGiWorkspace {
                     .arg(&mut self.d_res_b[cur])
                     .arg(&mut self.d_diff_raw)
                     .arg(&mut self.d_spec_raw);
-                if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+                if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
                     b2.arg(&self.d_sun_filtered).arg(&mut self.d_direct_diff).arg(&mut self.d_vol_shaft);
                 } else {
                     b2.arg(&null_ptr).arg(&null_ptr).arg(&null_ptr);
@@ -2355,12 +2582,106 @@ impl CudaAaaGiWorkspace {
         let total_i = total as i32;
         let half_i = self.half_total as i32;
 
-        if cfg.gi_mode == 4 || cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+        if cfg.gi_mode == 4 || cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
             st.memset_zeros(&mut self.d_adaptive_stats)?;
         }
 
         unsafe {
-            if cfg.gi_mode == 10 {
+            if cfg.gi_mode == 11 {
+                st.memset_zeros(&mut self.d_cv_count)?;
+                st.memset_zeros(&mut self.d_muller_q_count)?;
+                let max_cv_i = self.max_cv_rays as i32;
+                let frame_idx_i = self.frame_idx as i32;
+                let use_nrc_i = if cfg.use_nrc { 1i32 } else { 0i32 };
+                let mut bem = st.launch_builder(&kernels.fn_muller_gi_emit_b1);
+                bem.arg(&self.d_env)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&mut self.d_diff_raw)
+                    .arg(&mut self.d_spec_raw)
+                    .arg(&mut self.d_spec_hit_t)
+                    .arg(&mut self.d_sw_ray_in)
+                    .arg(&mut self.d_cv_meta_w_p)
+                    .arg(&mut self.d_cv_lhat_pdf)
+                    .arg(&mut self.d_cv_pix_kind)
+                    .arg(&mut self.d_cv_count)
+                    .arg(&mut self.d_adaptive_stats)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&frame_idx_i).arg(&s_gi);
+                bem.launch(grid_pix)?;
+
+                let b1_n = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as usize;
+                if b1_n > 0 {
+                    let grid_b1 = LaunchConfig {
+                        grid_dim: (div_ceil(b1_n, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut bt = st.launch_builder(&kernels.fn_trace_batch_sw);
+                    bt.arg(&self.d_tlas_nodes)
+                        .arg(&self.d_tlas_instances)
+                        .arg(&self.d_blas_nodes)
+                        .arg(&self.d_blas_tri_isect)
+                        .arg(&self.d_blas_tri_shade)
+                        .arg(&self.d_sw_ray_in)
+                        .arg(&mut self.d_sw_hit_out)
+                        .arg(&self.d_cv_count)
+                        .arg(&max_cv_i);
+                    bt.launch(grid_b1)?;
+
+                    let mut bfin = st.launch_builder(&kernels.fn_muller_gi_finish_b1);
+                    bfin.arg(&self.d_sw_ray_in)
+                        .arg(&self.d_sw_hit_out)
+                        .arg(&self.d_cv_meta_w_p)
+                        .arg(&self.d_cv_lhat_pdf)
+                        .arg(&self.d_cv_pix_kind)
+                        .arg(&self.d_cv_count)
+                        .arg(&self.d_tlas_nodes)
+                        .arg(&self.d_tlas_instances)
+                        .arg(&self.d_blas_nodes)
+                        .arg(&self.d_blas_tri_isect)
+                        .arg(&self.d_blas_tri_shade)
+                        .arg(&self.d_mats)
+                        .arg(&self.d_atlas_ar)
+                        .arg(&self.d_atlas_nm)
+                        .arg(&ntex_i)
+                        .arg(&self.d_emissives)
+                        .arg(&self.d_emissive_alias)
+                        .arg(&nem_i).arg(&use_alias_i)
+                        .arg(&self.d_env)
+                        .arg(&mut self.d_diff_raw)
+                        .arg(&mut self.d_spec_raw)
+                        .arg(&mut self.d_spec_hit_t)
+                        .arg(&mut self.d_q_cv_geom)
+                        .arg(&mut self.d_q_cv_thru)
+                        .arg(&mut self.d_muller_q_pix_kind)
+                        .arg(&mut self.d_muller_q_count)
+                        .arg(&max_cv_i).arg(&use_nrc_i).arg(&s_gi);
+                    bfin.launch(grid_b1)?;
+
+                    if cfg.use_nrc {
+                        let grid_muller_wmma = LaunchConfig {
+                            grid_dim: (div_ceil(b1_n, 128), 1, 1),
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut bev = st.launch_builder(&kernels.fn_muller_eval_wmma);
+                        bev.arg(&self.d_q_cv_geom)
+                            .arg(&self.d_q_cv_thru)
+                            .arg(&self.d_muller_q_pix_kind)
+                            .arg(&self.d_muller_q_count)
+                            .arg(&self.d_muller_params_ema)
+                            .arg(&self.d_muller_ema_f16_t)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_diff_raw)
+                            .arg(&mut self.d_spec_raw)
+                            .arg(&max_cv_i).arg(&blind_i).arg(&max_lvls_i);
+                        bev.launch(grid_muller_wmma)?;
+                    }
+                }
+            } else if cfg.gi_mode == 10 {
                 st.memset_zeros(&mut self.d_cv_count)?;
                 let max_cv_i = self.max_cv_rays as i32;
                 let unc_mode_i = cfg.unc_mode as i32;
@@ -2964,7 +3285,7 @@ impl CudaAaaGiWorkspace {
         self.frame_idx += 1;
 
         let (glossy_rays_skipped, glossy_rays_traced, diffuse_rays_skipped, diffuse_rays_traced) =
-            if cfg.gi_mode == 4 || cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+            if cfg.gi_mode == 4 || cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
                 let st_v = st.clone_dtoh(&self.d_adaptive_stats)?;
                 (st_v[0], st_v[1], st_v[2], st_v[3])
             } else {
@@ -3025,7 +3346,7 @@ impl CudaAaaGiWorkspace {
         let blind_i = if cfg.blind_zero { 1i32 } else { 0i32 };
         let max_lvls_i = cfg.max_hash_levels.clamp(1, HASH_LEVELS) as i32;
         let use_nbsrf = cfg.gi_mode == 4 || cfg.gi_mode == 5 || cfg.gi_mode == 6;
-        let is_split_direct = cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10;
+        let is_split_direct = cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11;
         let null_ptr: u64 = 0;
         let prof = cfg.profile_stages;
         let pcam = self.prev_cam.unwrap_or(*cam);
@@ -3046,7 +3367,7 @@ impl CudaAaaGiWorkspace {
         let t4 = Instant::now();
         let mut extra_nrc_ms = 0.0f64;
         let eval_diff_after_svgf =
-            cfg.use_nrc && cfg.use_svgf && cfg.gi_mode != 1 && cfg.gi_mode != 3 && cfg.gi_mode != 6 && cfg.gi_mode != 7 && cfg.gi_mode != 8 && cfg.gi_mode != 9 && cfg.gi_mode != 10;
+            cfg.use_nrc && cfg.use_svgf && cfg.gi_mode != 1 && cfg.gi_mode != 3 && cfg.gi_mode != 6 && cfg.gi_mode != 7 && cfg.gi_mode != 8 && cfg.gi_mode != 9 && cfg.gi_mode != 10 && cfg.gi_mode != 11;
         let need_cb_recon = cfg.dual_lobe && (cfg.gi_mode == 2 || cfg.gi_mode == 4 || cfg.gi_mode == 5 || cfg.gi_mode == 6);
         let use_v4_svgf = cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10;
 
@@ -3095,7 +3416,7 @@ impl CudaAaaGiWorkspace {
                     .arg(dh_cur).arg(dm_cur).arg(dl_cur)
                     .arg(sh_cur).arg(sm_cur).arg(sl_cur)
                     .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&dual_i);
-                if cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+                if cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
                     bt.arg(&self.d_spec_hit_t);
                 } else {
                     bt.arg(&null_ptr);
@@ -3562,7 +3883,7 @@ impl CudaAaaGiWorkspace {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        let separate_sun_i = if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 { 1i32 } else { 0i32 };
+        let separate_sun_i = if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 { 1i32 } else { 0i32 };
         unsafe {
             let mut b = st.launch_builder(&kernels.fn_hwrt_restir_init_emit);
             b.arg(&self.d_emissives)
@@ -3811,7 +4132,7 @@ impl CudaAaaGiWorkspace {
                 .arg(&mut self.d_res_b[cur])
                 .arg(&mut self.d_diff_raw)
                 .arg(&mut self.d_spec_raw);
-            if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+            if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
                 bf.arg(&self.d_sun_filtered).arg(&mut self.d_direct_diff).arg(&mut self.d_vol_shaft);
             } else {
                 bf.arg(&null_ptr).arg(&null_ptr).arg(&null_ptr);
@@ -3830,13 +4151,37 @@ impl CudaAaaGiWorkspace {
             if cfg.profile_stages { t_tr.elapsed().as_secs_f64() * 1000.0 } else { 0.0 }
         };
 
-        if cfg.gi_mode == 4 || cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+        if cfg.gi_mode == 4 || cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
             st.memset_zeros(&mut self.d_adaptive_stats)?;
         }
 
         let mut dispatch_rays = 0u32;
         unsafe {
-            if cfg.gi_mode == 10 {
+            if cfg.gi_mode == 11 {
+                st.memset_zeros(&mut self.d_cv_count)?;
+                st.memset_zeros(&mut self.d_muller_q_count)?;
+                let max_cv_i = self.max_cv_rays as i32;
+                let frame_idx_i = self.frame_idx as i32;
+                let mut bem = st.launch_builder(&kernels.fn_muller_gi_emit_b1);
+                bem.arg(&self.d_env)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&mut self.d_diff_raw)
+                    .arg(&mut self.d_spec_raw)
+                    .arg(&mut self.d_spec_hit_t)
+                    .arg(&shared_ray_in_ptr)
+                    .arg(&mut self.d_cv_meta_w_p)
+                    .arg(&mut self.d_cv_lhat_pdf)
+                    .arg(&mut self.d_cv_pix_kind)
+                    .arg(&mut self.d_cv_count)
+                    .arg(&mut self.d_adaptive_stats)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&frame_idx_i).arg(&s_gi);
+                bem.launch(grid_pix)?;
+                dispatch_rays = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as u32;
+            } else if cfg.gi_mode == 10 {
                 st.memset_zeros(&mut self.d_cv_count)?;
                 let max_cv_i = self.max_cv_rays as i32;
                 let frame_idx_i = self.frame_idx as i32;
@@ -4041,7 +4386,67 @@ impl CudaAaaGiWorkspace {
 
         let t_ev = Instant::now();
         unsafe {
-            if cfg.gi_mode == 10 {
+            if cfg.gi_mode == 11 {
+                let max_cv_i = self.max_cv_rays as i32;
+                let use_nrc_i = if cfg.use_nrc { 1i32 } else { 0i32 };
+                let b1_n = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as usize;
+                if b1_n > 0 {
+                    let grid_b1 = LaunchConfig {
+                        grid_dim: (div_ceil(b1_n, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut bfin = st.launch_builder(&kernels.fn_muller_gi_finish_b1);
+                    bfin.arg(&shared_ray_in_ptr)
+                        .arg(&shared_hit_out_ptr)
+                        .arg(&self.d_cv_meta_w_p)
+                        .arg(&self.d_cv_lhat_pdf)
+                        .arg(&self.d_cv_pix_kind)
+                        .arg(&self.d_cv_count)
+                        .arg(&self.d_tlas_nodes)
+                        .arg(&self.d_tlas_instances)
+                        .arg(&self.d_blas_nodes)
+                        .arg(&self.d_blas_tri_isect)
+                        .arg(&self.d_blas_tri_shade)
+                        .arg(&self.d_mats)
+                        .arg(&self.d_atlas_ar)
+                        .arg(&self.d_atlas_nm)
+                        .arg(&ntex_i)
+                        .arg(&self.d_emissives)
+                        .arg(&self.d_emissive_alias)
+                        .arg(&nem_i).arg(&use_alias_i)
+                        .arg(&self.d_env)
+                        .arg(&mut self.d_diff_raw)
+                        .arg(&mut self.d_spec_raw)
+                        .arg(&mut self.d_spec_hit_t)
+                        .arg(&mut self.d_q_cv_geom)
+                        .arg(&mut self.d_q_cv_thru)
+                        .arg(&mut self.d_muller_q_pix_kind)
+                        .arg(&mut self.d_muller_q_count)
+                        .arg(&max_cv_i).arg(&use_nrc_i).arg(&s_gi);
+                    bfin.launch(grid_b1)?;
+
+                    if cfg.use_nrc {
+                        let grid_muller_wmma = LaunchConfig {
+                            grid_dim: (div_ceil(b1_n, 128), 1, 1),
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut bev = st.launch_builder(&kernels.fn_muller_eval_wmma);
+                        bev.arg(&self.d_q_cv_geom)
+                            .arg(&self.d_q_cv_thru)
+                            .arg(&self.d_muller_q_pix_kind)
+                            .arg(&self.d_muller_q_count)
+                            .arg(&self.d_muller_params_ema)
+                            .arg(&self.d_muller_ema_f16_t)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_diff_raw)
+                            .arg(&mut self.d_spec_raw)
+                            .arg(&max_cv_i).arg(&blind_i).arg(&max_lvls_i);
+                        bev.launch(grid_muller_wmma)?;
+                    }
+                }
+            } else if cfg.gi_mode == 10 {
                 let max_cv_i = self.max_cv_rays as i32;
                 let cv_n = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as usize;
                 if cv_n > 0 {
@@ -4352,7 +4757,7 @@ impl CudaAaaGiWorkspace {
         self.prev_jitter = (jx, jy);
         self.frame_idx += 1;
 
-        let (skipped, traced, diff_sk, diff_tr) = if cfg.gi_mode == 4 || cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+        let (skipped, traced, diff_sk, diff_tr) = if cfg.gi_mode == 4 || cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
             let v = st.clone_dtoh(&self.d_adaptive_stats)?;
             (v[0], v[1], v[2], v[3])
         } else {

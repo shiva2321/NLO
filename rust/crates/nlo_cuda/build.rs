@@ -67,6 +67,7 @@ fn main() {
         "hash_nbsrf_v3",
         "hash_nbsrf_v4",
         "hash_nbsrf_v5",
+        "hash_nrc_muller",
         "svgf_dual",
     ] {
         let cu_path = PathBuf::from("kernels").join(format!("{name}.cu"));

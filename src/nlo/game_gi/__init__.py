@@ -3,6 +3,7 @@
 from .scenes import (
     AAA_FAMILIES,
     EXP15_FAMILIES,
+    EXP23_FAMILIES,
     GAME_FAMILIES,
     TEST_SEEDS_AAA,
     TEST_SEEDS_EXP15,
@@ -13,6 +14,7 @@ from .scenes import (
     TEST_SEEDS_EXP20,
     TEST_SEEDS_EXP21,
     TEST_SEEDS_EXP22,
+    TEST_SEEDS_EXP23,
     TEST_SEEDS_GAME,
     VAL_SEEDS_AAA,
     VAL_SEEDS_EXP15,
@@ -38,6 +40,7 @@ from .scenes import (
 __all__ = [
     "AAA_FAMILIES",
     "EXP15_FAMILIES",
+    "EXP23_FAMILIES",
     "GAME_FAMILIES",
     "TEST_SEEDS_AAA",
     "TEST_SEEDS_EXP15",
@@ -48,6 +51,7 @@ __all__ = [
     "TEST_SEEDS_EXP20",
     "TEST_SEEDS_EXP21",
     "TEST_SEEDS_EXP22",
+    "TEST_SEEDS_EXP23",
     "TEST_SEEDS_GAME",
     "VAL_SEEDS_AAA",
     "VAL_SEEDS_EXP15",

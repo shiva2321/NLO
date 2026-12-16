@@ -594,3 +594,71 @@ fn v5_nbsrf_neural_first_tests() {
     assert!(sh_skip > 0.35, "Expected >35% V5 shadow ray skip on CrytekSponza, got {:.1}%", sh_skip * 100.0);
     assert!(mae < 0.015, "V5 Shadow head drifted too far from exact shadow rays: MAE={mae:.5}");
 }
+
+#[test]
+fn muller_nrc_4x64_area_spread_converges_and_beats_untrained_and_blind() {
+    use nlo_core::mc_3d::McCamera3D;
+    use nlo_core::tlas_bvh::{AaaSceneFamily, TlasScene};
+    use nlo_cuda::cuda_aaa_gi::{AaaGiConfig, CudaAaaGiKernels, CudaAaaGiWorkspace};
+    use nlo_cuda::CudaEngine;
+
+    let eng = CudaEngine::new(0).expect("CUDA GPU required");
+    let kernels = CudaAaaGiKernels::new(&eng).unwrap();
+    let sc = TlasScene::generate(AaaSceneFamily::BotanicalAtrium, 28000);
+    let cam = McCamera3D {
+        pos: sc.default_cam_pos,
+        look_at: sc.default_cam_look,
+        up: [0.0, 1.0, 0.0],
+        fov_deg: sc.default_fov_deg,
+    };
+    let (w, h) = (320usize, 180usize);
+    let mut ws = CudaAaaGiWorkspace::new(&eng, &kernels, &sc, w, h, 42).unwrap();
+    let (ref_hdr, _) = ws.render_pure_mc(&eng, &kernels, &cam, 128, 6, true, 9999).unwrap();
+
+    let tm_mse = |a: &[f32], b: &[f32]| -> f64 {
+        let tm = |v: f32| { let x = v.max(0.0) as f64; x / (1.0 + x) };
+        a.iter().zip(b.iter()).map(|(&x, &y)| (tm(x) - tm(y)).powi(2)).sum::<f64>() / a.len().max(1) as f64
+    };
+
+    // 1. Faithful Müller 4x64 NRC + area-spread (gi_mode = 11)
+    let mut cfg = AaaGiConfig::default();
+    cfg.gi_mode = 11;
+    cfg.train_steps = 4;
+    cfg.train_rays = 2048;
+    cfg.lr = 0.016;
+    cfg.ema_decay = 0.86;
+    cfg.profile_stages = false;
+    let mut out_m = None;
+    for f in 0..16 {
+        out_m = Some(ws.render_frame_ex(&eng, &kernels, &cam, cfg, 5000 + f, 0, f == 15).unwrap());
+    }
+    let res_m = out_m.unwrap();
+    assert!(res_m.hdr.iter().all(|v| v.is_finite()));
+    let mse_m = tm_mse(&res_m.hdr, &ref_hdr);
+
+    // 2. Untrained null control (train_steps = 0)
+    ws.reset_cache(&eng, &kernels, 42).unwrap();
+    ws.reset_temporal();
+    let mut cfg_u = cfg;
+    cfg_u.train_steps = 0;
+    let mut out_u = None;
+    for f in 0..16 {
+        out_u = Some(ws.render_frame_ex(&eng, &kernels, &cam, cfg_u, 5000 + f, 0, f == 15).unwrap());
+    }
+    let mse_u = tm_mse(&out_u.unwrap().hdr, &ref_hdr);
+
+    // 3. Blind-zero null control (blind_zero = true)
+    ws.reset_cache(&eng, &kernels, 42).unwrap();
+    ws.reset_temporal();
+    let mut cfg_b = cfg;
+    cfg_b.blind_zero = true;
+    let mut out_b = None;
+    for f in 0..16 {
+        out_b = Some(ws.render_frame_ex(&eng, &kernels, &cam, cfg_b, 5000 + f, 0, f == 15).unwrap());
+    }
+    let mse_b = tm_mse(&out_b.unwrap().hdr, &ref_hdr);
+
+    assert!(mse_m < 0.008, "Müller 4x64 NRC tm_mse too high on BotanicalAtrium: {mse_m:.5}");
+    assert!(mse_m < mse_u, "Trained Müller NRC ({mse_m:.5}) failed to beat untrained ({mse_u:.5})");
+    assert!(mse_m < mse_b, "Müller NRC ({mse_m:.5}) failed to beat blind_zero ({mse_b:.5})");
+}

@@ -1,0 +1,60 @@
+{
+  "exp_id": "exp_023_consolidation_audit",
+  "tuning_configs_tried": 0,
+  "note": "Zero hyperparameter tuning permitted in exp_023_consolidation_audit (frozen exp_022 V5 config without Head 2 vs exp_019 V3 vs canonical M\u00fcller-2021 c=0.01 4x64 NRC+SVGF; 0 tuning on unseen 8th family BotanicalAtrium).",
+  "_meta": {
+    "exp_id": "exp_023_consolidation_audit_tuning",
+    "git_commit": "fc57016bb523ee251b574a252f842baf09ea48f1",
+    "git_dirty": true,
+    "seeds": [
+      28000,
+      28001,
+      28002,
+      28003,
+      28004,
+      28005,
+      28006,
+      28007,
+      28008,
+      28009,
+      28010,
+      28011,
+      28012,
+      28013,
+      28014,
+      28015,
+      28016,
+      28017,
+      28018,
+      28019,
+      28020,
+      28021,
+      28022,
+      28023,
+      28024,
+      28025,
+      28026,
+      28027,
+      28028,
+      28029,
+      28030,
+      28031
+    ],
+    "config": {
+      "tuning_configs_tried": 0,
+      "families": [
+        "CrytekSponza",
+        "BunnyTeapotGallery",
+        "InstancedColonnade1M",
+        "TexturedVilla",
+        "SkinnedArena",
+        "CyberHallPBR",
+        "ObjMuseum",
+        "BotanicalAtrium"
+      ]
+    },
+    "command": "python -c write tuning_log metadata",
+    "timestamp_utc": "2026-12-16T15:16:04+00:00",
+    "python": "3.12.10"
+  }
+}

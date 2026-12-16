@@ -45,12 +45,15 @@ TEST_SEEDS_EXP21: List[int] = list(range(25000, 25028))  # 28 disjoint held-out 
 VAL_SEEDS_EXP22: List[int] = list(range(26000, 26021))   # 21 disjoint validation seeds (3 per family)
 TEST_SEEDS_EXP22: List[int] = list(range(27000, 27028))  # 28 disjoint held-out test seeds (4 per family)
 
+EXP23_FAMILIES: Tuple[str, ...] = EXP15_FAMILIES + ("BotanicalAtrium",)
+TEST_SEEDS_EXP23: List[int] = list(range(28000, 28032))  # 32 disjoint held-out test seeds (8 families x 4 seeds)
+
 
 @dataclass
 class AaaRenderConfig:
     """Configuration for `RustAaaGiEngine.render_frame`."""
 
-    gi_mode: int = 2  # 0: ZeroInd, 1: Hyb1B, 2: SplitLobe, 3: ReSTIR_GI, 4: NbsrfAdaptive, 5: NbsrfFullSpec, 6: CvNbsrfPcss, 7: NbsrfV3NeuralFirst, 8: NbsrfV4SelfReliant, 9: NbsrfV35Hybrid, 10: NbsrfV5NeuralFirst
+    gi_mode: int = 2  # 0: ZeroInd, 1: Hyb1B, 2: SplitLobe, 3: ReSTIR_GI, 4: NbsrfAdaptive, 5: NbsrfFullSpec, 6: CvNbsrfPcss, 7: NbsrfV3NeuralFirst, 8: NbsrfV4SelfReliant, 9: NbsrfV35Hybrid, 10: NbsrfV5NeuralFirst, 11: MullerNRC_SVGF
     use_restir: bool = True
     restir_mode: int = 1
     use_alias_table: bool = True
@@ -70,7 +73,7 @@ class AaaRenderConfig:
     tau_unc: float = 0.35
     unc_mode: int = 0
     use_hwrt: bool = False
-    use_shadow_head: bool = True
+    use_shadow_head: bool = False
 
     def as_kwargs(self) -> Dict[str, object]:
         return {

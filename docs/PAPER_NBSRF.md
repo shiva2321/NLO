@@ -268,6 +268,23 @@ Following `exp_018`, four subsequent pre-registered investigations hardened boun
 
 ---
 
+## 10. Consolidation Audit: Unseen 8th Scene Family & Faithful Müller-2021 Baseline (`exp_023`, Ledger `C62..C64`)
+
+To eliminate methodological confounds from `exp_015`–`exp_022` (unpaired `±1.96 sd/√n` intervals across `7×4` scenes, `Head 2` shadow overhead, repeated architecture selection on the same 7 scene families, and comparing only against a weak 32-wide fixed-1-bounce NRC), `exp_023_consolidation_audit` freezes the existing codebase (**no `N-BSRF 6.0`**, zero tuning) and evaluates across `TEST_SEEDS_EXP23 = 28000..28031` (`8 families × 4 seeds = 32` @ `1280×720` vs `512-spp` 6-bounce MC ref), adding: (1) default `use_shadow_head = False` (`NBSRF5_NoShadowHead_HWRT`); (2) a faithful **Müller et al. (2021) `4×64` ReLU Area-Spread NRC + SVGF baseline** (`hash_nrc_muller.cu`, `gi_mode = 11`: `344,515` params, `64`-dim multires hash + 6-octave triangle-wave + one-blob encoding + reflectance factorization, canonical `c = 0.01` area-spread path termination `a > 0.01 a_0` up to 4 bounces with shared HWRT ReSTIR DI + Dual SVGF + TAA); (3) a **brand-new, never-tuned 8th scene family `BotanicalAtrium`**; and (4) **per-scene paired deltas with `10,000`-replicate family-cluster bootstrap 95% CIs** on both `tm_mse` and unclipped `hdr_mse`.
+
+![Official 8-Family Consolidation Audit Showcase](../results/exp_023_consolidation_audit/exp023_official_showcase.png)
+*Figure 7 (`exp_023`): `1280×720` audit across 8 families including unseen `BotanicalAtrium`, comparing `PureMC_1spp`, `SingleHead_NRC_Old (m1)`, faithful `MullerNRC_SVGF (m11)`, `NBSRF3 (m7)`, `NBSRF5_NoShad (m10)`, and `512-spp` MC ref.*
+
+### Paired Cluster-Bootstrap Results (`n = 32`, `8` Families)
+
+- **Dropping `Head 2` Works on Speed & Accuracy (`C63`):** `NBSRF5_NoShadowHead_HWRT` achieves **`24.76 ± 0.95 ms` (`40.4 FPS`)** (`< 25.0 ms` threshold cleared), beating `NBSRF5_WithShadowHead_HWRT` (`25.74 ms`) across every metric: `total_ms -0.982 ms` (`-3.82%`, `CI [-1.426, -0.439] ms`, `29/32`), `tm_mse -0.000051` (`0.00377 vs 0.00382`, `CI [-0.000099, -0.000015]`, `24/32`), `hdr_mse -0.000809` (`0.45570 vs 0.45651`, `CI [-0.001600, -0.000148]`, `23/32`), and `tm_ssim +0.000696` (`0.7060 vs 0.7053`, `CI [+0.000049, +0.001520]`). It also runs **`-4.47 ms` (`-15.30%`, `32/32`)** faster than `NBSRF3_HWRT` (`29.24 ms`) and **`-7.14 ms` (`-22.39%`, `CI [-9.44, -4.97] ms`, `32/32`)** faster than faithful `MullerNRC_SVGF_HWRT` (`31.91 ± 1.70 ms`), while beating `MullerNRC_SVGF_HWRT` on `hdr_mse` (`-0.01203`, `CI [-0.02891, -0.00084]`, `16/32`) and tracing fewer bounce rays (`657k vs 879k`/f; `eval = 7.19 vs 14.39 ms`).
+- **Faithful Müller-2021 Baseline Validation (`C63`):** `MullerNRC_SVGF_HWRT` (`tm_mse = 0.00400`, `SSIM = 0.7112`) reduces `tm_mse` by **`-89.8%`** vs legacy `SingleHead_NRC_Old` (`0.03912`, `SSIM 0.3659`, `32/32` scenes) and clears `Null_Untrained_Muller` (`0.00811`, `-50.6%`) and `Null_BlindZero_Muller` (`0.00642`, `-37.6%`, `32/32`).
+- **Pre-Registered Quality & Unseen-Family Falsifiers (`C64: REFUTED`):**
+  1. Across all 8 families (`n = 32`), `NBSRF5_NoShadowHead_HWRT` and `MullerNRC_SVGF_HWRT` are **statistically tied on `tm_mse`** (`-0.000232`, `95% CI [-0.000548, +0.000016]`, `16/32` scenes, `4/8` families), `NBSRF5` is tied with `NBSRF3` (`-0.000065`, `CI [-0.000159, +0.000020]`, `14/32`), and `MullerNRC_SVGF_HWRT` achieves slightly higher `tm_ssim` (`0.7112 vs 0.7060`, `23/32` scenes).
+  2. On the **brand-new, never-tuned 8th family `BotanicalAtrium` (`n = 4`)**, **`MullerNRC_SVGF_HWRT` (`0.00305`, `SSIM 0.6840`) outperforms `NBSRF5_NoShadowHead_HWRT` (`0.00320`, `SSIM 0.6721`) on both `tm_mse` and `tm_ssim` (`4/4` scenes)**, and `NBSRF3_NoShad_HWRT` scores `0.00311` (`4/4` vs `V5`), confirming that repeated `exp_015`–`exp_022` architectural selection on 7 families did not transfer a quality lead to unseen scene geometry (`N-BSRF 5.0` retains `hdr_mse 0.1547 vs 0.1622` and a `-6.20 ms` latency advantage `25.55 vs 31.75 ms`).
+
+---
+
 1. Müller, T., Rousselle, F., Novák, J., & Keller, A. (2021). *Real-time Neural Radiance Caching for Path Tracing*. ACM Transactions on Graphics (SIGGRAPH), 40(4), 36:1–36:16.
 2. Müller, T., Evans, A., Schied, C., & Keller, A. (2022). *Instant Neural Graphics Primitives with a Multiresolution Hash Encoding*. ACM Transactions on Graphics (SIGGRAPH), 41(4), 102:1–102:15.
 3. Bitterli, B., Wyman, C., Pharr, M., Shirley, P., Lefohn, A., & Jarosz, W. (2020). *Spatiotemporal Reservoir Resampling for Real-Time Ray Tracing with Direct Lighting*. ACM Transactions on Graphics (SIGGRAPH), 39(4), 148:1–148:17.

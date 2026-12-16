@@ -246,8 +246,33 @@ ReSTIR\_GI / PureMC\_EqualTime & $0.01002 / 0.03131$ & $0.6094 / 0.3350$ & $0.04
 \end{tabular}}
 \end{table}
 
+\section{Consolidation Audit: Unseen 8th Family \& Faithful M\"uller-2021 Baseline (\texttt{exp\_023})}
+To address statistical coupling ($n=28$ treated as independent across $7\times 4$ scenes), sun-shadow \texttt{Head 2} overhead, 7-family architectural overfitting, and comparison against a weak $32$-wide fixed-1-bounce NRC baseline, \texttt{exp\_023\_consolidation\_audit} evaluates the frozen codebase (\textbf{no \texttt{N-BSRF 6.0}}, zero tuning) across $n=32$ scenes (\texttt{TEST\_SEEDS\_EXP23} $= 28000\dots 28031$, $8$ families $\times 4$ seeds @ $1280\times 720$ vs.\ $512$-spp $6$-bounce MC), introducing: (1) default \texttt{use\_shadow\_head=False} (\texttt{NBSRF5\_NoShadowHead}), (2) a faithful M\"uller et al.~\cite{muller2021} $4\times 64$ ReLU WMMA Area-Spread ($c=0.01$) NRC + Dual SVGF baseline (\texttt{gi\_mode=11}, \texttt{hash\_nrc\_muller.cu}, $344{,}515$ params, HWRT Bounce 1), (3) a brand-new never-tuned 8th family \texttt{BotanicalAtrium}, and (4) paired per-scene deltas with $10{,}000$-replicate family-cluster bootstrap $95\%$ CIs on both $\mathrm{tm\_mse}$ and unclipped $\mathrm{hdr\_mse}$ (Table~\ref{tab:exp23}).
+
+\begin{table}[t]
+\centering
+\caption{720p \texttt{exp\_023} Audit ($n=32$, $8$ families incl.\ unseen \texttt{BotanicalAtrium}).}
+\label{tab:exp23}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lccccc}
+\toprule
+Method & $\mathrm{tm\_mse}$ ($\downarrow$) & $\mathrm{hdr\_mse}$ ($\downarrow$) & $\mathrm{tm\_ssim}$ ($\uparrow$) & ms ($\downarrow$) & Atrium $\mathrm{tm\_mse}$ / SSIM \\
+\midrule
+\textbf{NBSRF5\_NoShad (\texttt{m10})} & $0.00377 \pm 0.00157$ & \textbf{0.45570} & $0.7060$ & \textbf{24.76} & $0.00320$ / $0.6721$ \\
+NBSRF5\_WithShad (\texttt{m10}) & $0.00382 \pm 0.00157$ & $0.45651$ & $0.7053$ & $25.74$ & $0.00324$ / $0.6707$ \\
+NBSRF3\_NoShad / V3 (\texttt{m7}) & $0.00381 / 0.00384$ & $0.46676 / 0.46744$ & $0.7021 / 0.7013$ & $27.97 / 29.24$ & $0.00311$ / $0.6744$ \\
+\textbf{MullerNRC\_SVGF (\texttt{m11})} & $0.00400 \pm 0.00162$ & $0.46773$ & \textbf{0.7112} & $31.91$ & \textbf{0.00305} / \textbf{0.6840} \\
+SingleHead\_NRC\_Old (\texttt{m1}) & $0.03912 \pm 0.01376$ & $0.70719$ & $0.3659$ & $13.79$ & $0.04527$ / $0.1932$ \\
+Null\_UniformCV / Untrn / Blind & $0.00422 / 0.01160 / 0.00642$ & $0.497$--$0.562$ & $0.605$--$0.694$ & $18.1$--$31.1$ & $0.00370$--$0.01083$ \\
+PureMC\_1spp / EqualTime & $0.04228 / 0.03214$ & $2.333 / 1.155$ & $0.2714 / 0.3104$ & $25.15 / 49.05$ & $0.05485 / 0.04172$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Cluster bootstrap confirms dropping \texttt{Head 2} improves speed ($-0.98\text{ ms}$, $\mathrm{CI}[-1.43,-0.44]$, $29/32$), $\mathrm{tm\_mse}$ ($-0.000051$, $24/32$), $\mathrm{hdr\_mse}$ ($-0.00081$, $23/32$), and $\mathrm{tm\_ssim}$ ($+0.00070$), and cuts $-7.14\text{ ms}$ ($-22.4\%$, $32/32$) vs.\ M\"uller NRC+SVGF while lowering $\mathrm{hdr\_mse}$ ($-0.01203$, $\mathrm{CI}[-0.02891,-0.00084]$). However, Falsifiers \#1 and \#2 trigger honestly (\texttt{C64: REFUTED}): \texttt{NBSRF5\_NoShad} ties M\"uller NRC on $\mathrm{tm\_mse}$ ($\mathrm{CI}[-0.00055,+0.00002]$, $16/32$) and trails M\"uller NRC on $\mathrm{tm\_ssim}$ ($23/32$) and on both $\mathrm{tm\_mse}$ ($0.00320$ vs.\ $0.00305$, $4/4$) and $\mathrm{tm\_ssim}$ ($0.6721$ vs.\ $0.6840$, $4/4$) on unseen \texttt{BotanicalAtrium}.
+
 \section{Conclusion}
-Across eight progressive pre-registered benchmarks (\texttt{exp\_015}--\texttt{exp\_022}, $n=28$ held-out scenes @ $1280\times 720$ vs.\ $512$-spp MC references), zero-offline-data \texttt{N-BSRF} evolves from Dual-Head uncertainty gating (\texttt{exp\_015}) through \texttt{CV-NBSRF\_TAA} (\texttt{exp\_017}) to triple-head WMMA \texttt{N-BSRF 3.0} (\texttt{exp\_018}--\texttt{019}) and demodulated + folded-vMF guided \texttt{N-BSRF 5.0 Neural-First} (\texttt{exp\_022}, $\mathrm{tm\_ssim}=0.7096$, $\mathrm{f2f}=0.0325$, $33.2\%$ sunlit shadow skip, $25.35\text{ ms}$ @ $720\mathrm{p}$, $7.95\times$ lower MSE than equal-time Pure MC), while our strict falsifier ledger quantifies the remaining $+0.35\text{ ms}$ gap to $40\text{ FPS}$ @ $720\mathrm{p}$ and $1080\mathrm{p}$ Vulkan/CUDA interop targets.
+Across nine pre-registered benchmarks (\texttt{exp\_015}--\texttt{exp\_023}, $n=28$--$32$ held-out scenes @ $1280\times 720$ vs.\ $512$-spp MC references), dropping \texttt{Head 2} lets \texttt{N-BSRF 5.0} clear $40.4\text{ FPS}$ ($24.76\text{ ms}$) @ $720\mathrm{p}$ with lower linear $\mathrm{hdr\_mse}$ ($0.4557$) and $-22.4\%$ latency vs.\ a faithful $4\times 64$ M\"uller-2021 Area-Spread NRC+SVGF baseline ($31.91\text{ ms}$, $31.3\text{ FPS}$), while paired cluster-bootstrap evaluation on a never-tuned 8th family (\texttt{BotanicalAtrium}) establishes that canonical M\"uller-2021 NRC matches or exceeds \texttt{N-BSRF 5.0} on $\mathrm{tm\_mse}$ and $\mathrm{tm\_ssim}$ when latency headroom allows $c=0.01$ multi-bounce tracing.
 
 \begin{thebibliography}{9}
 \bibitem{muller2021} T. M\"uller, F. Rousselle, J. Nov\'ak, and A. Keller, ``Real-time neural radiance caching for path tracing,'' \emph{ACM TOG (SIGGRAPH)}, 2021.
