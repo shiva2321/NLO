@@ -32,13 +32,25 @@ VAL_SEEDS_EXP15: List[int] = list(range(12000, 12021))   # 21 disjoint validatio
 TEST_SEEDS_EXP15: List[int] = list(range(13000, 13028))  # 28 disjoint held-out test seeds (4 per family)
 VAL_SEEDS_EXP16: List[int] = list(range(14000, 14021))   # 21 disjoint validation seeds (3 per family)
 TEST_SEEDS_EXP16: List[int] = list(range(15000, 15028))  # 28 disjoint held-out test seeds (4 per family)
+VAL_SEEDS_EXP17: List[int] = list(range(16000, 16021))   # 21 disjoint validation seeds (3 per family)
+TEST_SEEDS_EXP17: List[int] = list(range(17000, 17028))  # 28 disjoint held-out test seeds (4 per family)
+VAL_SEEDS_EXP18: List[int] = list(range(18000, 18021))   # 21 disjoint validation seeds (3 per family)
+TEST_SEEDS_EXP18: List[int] = list(range(19000, 19028))  # 28 disjoint held-out test seeds (4 per family)
+VAL_SEEDS_EXP19: List[int] = list(range(20000, 20021))   # 21 disjoint validation seeds (3 per family)
+TEST_SEEDS_EXP19: List[int] = list(range(21000, 21028))  # 28 disjoint held-out test seeds (4 per family)
+VAL_SEEDS_EXP20: List[int] = list(range(22000, 22021))   # 21 disjoint validation seeds (3 per family)
+TEST_SEEDS_EXP20: List[int] = list(range(23000, 23028))  # 28 disjoint held-out test seeds (4 per family)
+VAL_SEEDS_EXP21: List[int] = list(range(24000, 24021))   # 21 disjoint validation seeds (3 per family)
+TEST_SEEDS_EXP21: List[int] = list(range(25000, 25028))  # 28 disjoint held-out test seeds (4 per family)
+VAL_SEEDS_EXP22: List[int] = list(range(26000, 26021))   # 21 disjoint validation seeds (3 per family)
+TEST_SEEDS_EXP22: List[int] = list(range(27000, 27028))  # 28 disjoint held-out test seeds (4 per family)
 
 
 @dataclass
 class AaaRenderConfig:
     """Configuration for `RustAaaGiEngine.render_frame`."""
 
-    gi_mode: int = 2  # 0: ZeroInd, 1: Hyb1B, 2: SplitLobe, 3: ReSTIR_GI, 4: NbsrfAdaptive, 5: NbsrfFullSpec, 6: CvNbsrfPcss
+    gi_mode: int = 2  # 0: ZeroInd, 1: Hyb1B, 2: SplitLobe, 3: ReSTIR_GI, 4: NbsrfAdaptive, 5: NbsrfFullSpec, 6: CvNbsrfPcss, 7: NbsrfV3NeuralFirst, 8: NbsrfV4SelfReliant, 9: NbsrfV35Hybrid, 10: NbsrfV5NeuralFirst
     use_restir: bool = True
     restir_mode: int = 1
     use_alias_table: bool = True
@@ -58,6 +70,7 @@ class AaaRenderConfig:
     tau_unc: float = 0.35
     unc_mode: int = 0
     use_hwrt: bool = False
+    use_shadow_head: bool = True
 
     def as_kwargs(self) -> Dict[str, object]:
         return {
@@ -81,6 +94,7 @@ class AaaRenderConfig:
             "tau_unc": float(self.tau_unc),
             "unc_mode": int(self.unc_mode),
             "use_hwrt": bool(self.use_hwrt),
+            "use_shadow_head": bool(self.use_shadow_head),
         }
 
 

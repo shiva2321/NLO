@@ -53,6 +53,11 @@ fn find_mem_type(
 }
 
 #[cfg(windows)]
+#[cfg(windows)]
+extern "system" {
+    fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+}
+
 unsafe fn create_shared_rgba8(
     instance: &ash::Instance,
     device: &ash::Device,
@@ -115,6 +120,9 @@ unsafe fn create_shared_rgba8(
     let mut cu_ext_mem: cu_sys::CUexternalMemory = std::ptr::null_mut();
     let r1 = cu_sys::cuImportExternalMemory(&mut cu_ext_mem, &mut handle_desc);
     if r1 != cu_sys::cudaError_enum::CUDA_SUCCESS {
+        let _ = CloseHandle(win32_handle as *mut std::ffi::c_void);
+        device.destroy_buffer(vk_buffer, None);
+        device.free_memory(vk_memory, None);
         return Err(format!("cuImportExternalMemory failed: {r1:?}"));
     }
 
@@ -128,6 +136,9 @@ unsafe fn create_shared_rgba8(
     let r2 = cu_sys::cuExternalMemoryGetMappedBuffer(&mut cu_dev_ptr, cu_ext_mem, &map_desc);
     if r2 != cu_sys::cudaError_enum::CUDA_SUCCESS {
         let _ = cu_sys::cuDestroyExternalMemory(cu_ext_mem);
+        let _ = CloseHandle(win32_handle as *mut std::ffi::c_void);
+        device.destroy_buffer(vk_buffer, None);
+        device.free_memory(vk_memory, None);
         return Err(format!("cuExternalMemoryGetMappedBuffer failed: {r2:?}"));
     }
 
@@ -146,6 +157,9 @@ unsafe fn destroy_shared_rgba8(device: &ash::Device, sh: &SharedCudaVkRgba8) {
     let _ = cu_sys::cuDestroyExternalMemory(sh.cu_ext_mem);
     device.destroy_buffer(sh.vk_buffer, None);
     device.free_memory(sh.vk_memory, None);
+    if sh.win32_handle != 0 {
+        let _ = CloseHandle(sh.win32_handle as *mut std::ffi::c_void);
+    }
 }
 
 #[inline]
@@ -583,7 +597,12 @@ impl LiveViewerApp {
                 2 => "SplitLobe",
                 3 => "ReSTIR_GI",
                 4 => "NbsrfAdaptive",
-                _ => "NbsrfFullSpec",
+                5 => "NbsrfFullSpec",
+                6 => "CvNbsrfPcss",
+                7 => "NbsrfV3",
+                8 => "NbsrfV4",
+                9 => "NbsrfV35Hybrid",
+                _ => "NbsrfV5NeuralFirst",
             };
             w.set_title(&format!(
                 "NLO Neural GI [Zero-Copy CUDA->Vulkan] | {} | {} | {:.1} FPS ({:.1} ms) | 1-6 Mode | Space Pause | WASD Move",

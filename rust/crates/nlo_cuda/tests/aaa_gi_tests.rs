@@ -340,3 +340,257 @@ fn crytek_sponza_renders_with_volumetric_sun_godrays() {
     assert!(r_cv.diffuse_rays_traced > 1000 && r_cv.diffuse_rays_skipped > 1000);
     assert!(mse_cv < 0.035, "Crytek Sponza CV-NBSRF MSE too high: {mse_cv:.5}");
 }
+
+#[test]
+fn v3_cyberhall_bounded_and_shadow_head_accurate() {
+    let eng = CudaEngine::new(0).expect("CUDA init");
+    let kernels = CudaAaaGiKernels::new(&eng).expect("AAA kernels init");
+
+    // 1. CyberHallPBR: verifies no negative-luma SVGF expf(+) blowup & no eff/da albedo mismatch under ts=6
+    let hall = TlasScene::generate(AaaSceneFamily::CyberHallPBR, 17005);
+    let cam_h = cam_for(&hall);
+    let mut ws_h = CudaAaaGiWorkspace::new(&eng, &kernels, &hall, 640, 360, 17005).expect("ws hall");
+    let (ref_h, _) = ws_h.render_pure_mc(&eng, &kernels, &cam_h, 32, 6, true, 9999).expect("ref hall");
+    let mut cfg_h = AaaGiConfig::default();
+    cfg_h.gi_mode = 7;
+    cfg_h.train_steps = 6;
+    cfg_h.tau_unc = 0.0;
+    cfg_h.unc_mode = 0;
+    let mut last_h = None;
+    for f in 0..16 {
+        last_h = Some(ws_h.render_frame_ex(&eng, &kernels, &cam_h, cfg_h, 17005 + f, 0, f == 15).unwrap());
+    }
+    let rh = last_h.unwrap();
+    let max_h = rh.hdr.iter().cloned().fold(0.0f32, f32::max);
+    let mse_h = mse_tonemapped(&rh.hdr, &ref_h);
+    assert!(rh.hdr.iter().all(|v| v.is_finite()));
+    assert!(max_h < 120.0, "SVGF / V3 explosion regression: max_hdr={max_h}");
+    assert!(mse_h < 0.055, "CyberHallPBR V3 ts=6 MSE too high: {mse_h:.5}");
+
+    // 2. CrytekSponza: verifies MLP_shad matches exact shadow rays within <0.015 tonemapped MAE while skipping >40%
+    let sponza = TlasScene::generate(AaaSceneFamily::CrytekSponza, 17000);
+    let cam_s = cam_for(&sponza);
+    let mut ws_s = CudaAaaGiWorkspace::new(&eng, &kernels, &sponza, 640, 360, 17000).expect("ws sponza");
+    let mut cfg_s = AaaGiConfig::default();
+    cfg_s.gi_mode = 7;
+    cfg_s.train_steps = 3;
+    cfg_s.tau_unc = 0.0;
+    cfg_s.unc_mode = 0;
+
+    cfg_s.use_shadow_head = false;
+    let mut r0 = None;
+    for f in 0..16 {
+        r0 = Some(ws_s.render_frame_ex(&eng, &kernels, &cam_s, cfg_s, 17000 + f, 0, f == 15).unwrap());
+    }
+    let out0 = r0.unwrap();
+
+    ws_s.reset_cache(&eng, &kernels, 17000).unwrap();
+    ws_s.reset_temporal();
+    cfg_s.use_shadow_head = true;
+    let mut r1 = None;
+    for f in 0..16 {
+        r1 = Some(ws_s.render_frame_ex(&eng, &kernels, &cam_s, cfg_s, 17000 + f, 0, f == 15).unwrap());
+    }
+    let out1 = r1.unwrap();
+
+    let tm = |x: f32| x.max(0.0) / (1.0 + x.max(0.0));
+    let mae: f64 = out0.hdr.iter().zip(out1.hdr.iter())
+        .map(|(&a, &b)| (tm(a) - tm(b)).abs() as f64)
+        .sum::<f64>() / out0.hdr.len() as f64;
+    let sh_tot = out1.shad_rays_skipped + out1.shad_rays_traced;
+    let sh_skip = if sh_tot > 0 { out1.shad_rays_skipped as f64 / sh_tot as f64 } else { 0.0 };
+    assert!(sh_skip > 0.40, "Expected >40% shadow ray skip on CrytekSponza, got {:.1}%", sh_skip * 100.0);
+    assert!(mae < 0.015, "Shadow head drifted too far from exact shadow rays: MAE={mae:.5}");
+}
+
+#[test]
+fn v4_nbsrf_self_reliant_tests() {
+    let eng = CudaEngine::new(0).expect("CUDA init");
+    let kernels = CudaAaaGiKernels::new(&eng).expect("AAA kernels init");
+
+    // 1. CyberHallPBR: verifies N-BSRF 4.0 boundedness, accuracy, and >=60% confidence-split GI ray skip
+    let hall = TlasScene::generate(AaaSceneFamily::CyberHallPBR, 17005);
+    let cam_h = cam_for(&hall);
+    let mut ws_h = CudaAaaGiWorkspace::new(&eng, &kernels, &hall, 640, 360, 17005).expect("ws hall");
+    let (ref_h, _) = ws_h.render_pure_mc(&eng, &kernels, &cam_h, 32, 6, true, 9999).expect("ref hall");
+    let mut cfg_h = AaaGiConfig::default();
+    cfg_h.gi_mode = 8;
+    cfg_h.train_steps = 4;
+    cfg_h.tau_unc = 0.16;
+    cfg_h.unc_mode = 0;
+    let mut last_h = None;
+    for f in 0..16 {
+        last_h = Some(ws_h.render_frame_ex(&eng, &kernels, &cam_h, cfg_h, 17005 + f, 0, f == 15).unwrap());
+    }
+    let rh = last_h.unwrap();
+    let max_h = rh.hdr.iter().cloned().fold(0.0f32, f32::max);
+    let mse_h = mse_tonemapped(&rh.hdr, &ref_h);
+    let dtot = rh.diffuse_rays_skipped + rh.diffuse_rays_traced;
+    let dskip = if dtot > 0 { rh.diffuse_rays_skipped as f64 / dtot as f64 } else { 0.0 };
+    assert!(rh.hdr.iter().all(|v| v.is_finite()));
+    assert!(max_h < 120.0, "V4 max_hdr regression: max_hdr={max_h}");
+    assert!(mse_h < 0.045, "CyberHallPBR V4 ts=4 MSE too high: {mse_h:.5}");
+    assert!(dskip > 0.55, "Expected >55% V4 diffuse skip on CyberHallPBR, got {:.1}%", dskip * 100.0);
+
+    // 2. CrytekSponza: verifies V4 shadow+frustum head matches exact shadows while skipping >50%
+    let sponza = TlasScene::generate(AaaSceneFamily::CrytekSponza, 17000);
+    let cam_s = cam_for(&sponza);
+    let mut ws_s = CudaAaaGiWorkspace::new(&eng, &kernels, &sponza, 640, 360, 17000).expect("ws sponza");
+    let mut cfg_s = AaaGiConfig::default();
+    cfg_s.gi_mode = 8;
+    cfg_s.train_steps = 3;
+    cfg_s.tau_unc = 0.16;
+    cfg_s.unc_mode = 0;
+
+    cfg_s.use_shadow_head = false;
+    let mut r0 = None;
+    for f in 0..16 {
+        r0 = Some(ws_s.render_frame_ex(&eng, &kernels, &cam_s, cfg_s, 17000 + f, 0, f == 15).unwrap());
+    }
+    let out0 = r0.unwrap();
+
+    ws_s.reset_cache(&eng, &kernels, 17000).unwrap();
+    ws_s.reset_temporal();
+    cfg_s.use_shadow_head = true;
+    let mut r1 = None;
+    for f in 0..16 {
+        r1 = Some(ws_s.render_frame_ex(&eng, &kernels, &cam_s, cfg_s, 17000 + f, 0, f == 15).unwrap());
+    }
+    let out1 = r1.unwrap();
+
+    let tm = |x: f32| x.max(0.0) / (1.0 + x.max(0.0));
+    let mae: f64 = out0.hdr.iter().zip(out1.hdr.iter())
+        .map(|(&a, &b)| (tm(a) - tm(b)).abs() as f64)
+        .sum::<f64>() / out0.hdr.len() as f64;
+    let sh_tot = out1.shad_rays_skipped + out1.shad_rays_traced;
+    let sh_skip = if sh_tot > 0 { out1.shad_rays_skipped as f64 / sh_tot as f64 } else { 0.0 };
+    assert!(sh_skip > 0.50, "Expected >50% V4 shadow ray skip on CrytekSponza, got {:.1}%", sh_skip * 100.0);
+    assert!(mae < 0.015, "V4 Shadow head drifted too far from exact shadow rays: MAE={mae:.5}");
+}
+
+#[test]
+fn v35_nbsrf_hybrid_tests() {
+    let eng = CudaEngine::new(0).expect("CUDA init");
+    let kernels = CudaAaaGiKernels::new(&eng).expect("AAA kernels init");
+
+    // 1. CyberHallPBR: verifies N-BSRF 3.5 Hybrid (gi_mode = 9) bounded HDR & MSE parity
+    let hall = TlasScene::generate(AaaSceneFamily::CyberHallPBR, 17005);
+    let cam_h = cam_for(&hall);
+    let mut ws_h = CudaAaaGiWorkspace::new(&eng, &kernels, &hall, 640, 360, 17005).expect("ws hall");
+    let (ref_h, _) = ws_h.render_pure_mc(&eng, &kernels, &cam_h, 32, 6, true, 9999).expect("ref hall");
+    let mut cfg_h = AaaGiConfig::default();
+    cfg_h.gi_mode = 9;
+    cfg_h.train_steps = 4;
+    cfg_h.tau_unc = 0.0;
+    cfg_h.unc_mode = 0;
+    let mut last_h = None;
+    for f in 0..16 {
+        last_h = Some(ws_h.render_frame_ex(&eng, &kernels, &cam_h, cfg_h, 17005 + f, 0, f == 15).unwrap());
+    }
+    let rh = last_h.unwrap();
+    let max_h = rh.hdr.iter().cloned().fold(0.0f32, f32::max);
+    let mse_h = mse_tonemapped(&rh.hdr, &ref_h);
+    assert!(rh.hdr.iter().all(|v| v.is_finite()));
+    assert!(max_h < 120.0, "V3.5 Hybrid max_hdr regression: max_hdr={max_h}");
+    assert!(mse_h < 0.055, "CyberHallPBR V3.5 Hybrid MSE too high: {mse_h:.5}");
+
+    // 2. CrytekSponza: verifies 1x/frame Head 3 MLP_shad still skips >40% sun rays within <0.015 MAE
+    let sponza = TlasScene::generate(AaaSceneFamily::CrytekSponza, 17000);
+    let cam_s = cam_for(&sponza);
+    let mut ws_s = CudaAaaGiWorkspace::new(&eng, &kernels, &sponza, 640, 360, 17000).expect("ws sponza");
+    let mut cfg_s = AaaGiConfig::default();
+    cfg_s.gi_mode = 9;
+    cfg_s.train_steps = 4;
+    cfg_s.tau_unc = 0.0;
+    cfg_s.unc_mode = 0;
+
+    cfg_s.use_shadow_head = false;
+    let mut r0 = None;
+    for f in 0..16 {
+        r0 = Some(ws_s.render_frame_ex(&eng, &kernels, &cam_s, cfg_s, 17000 + f, 0, f == 15).unwrap());
+    }
+    let out0 = r0.unwrap();
+
+    ws_s.reset_cache(&eng, &kernels, 17000).unwrap();
+    ws_s.reset_temporal();
+    cfg_s.use_shadow_head = true;
+    let mut r1 = None;
+    for f in 0..16 {
+        r1 = Some(ws_s.render_frame_ex(&eng, &kernels, &cam_s, cfg_s, 17000 + f, 0, f == 15).unwrap());
+    }
+    let out1 = r1.unwrap();
+
+    let tm = |x: f32| x.max(0.0) / (1.0 + x.max(0.0));
+    let mae: f64 = out0.hdr.iter().zip(out1.hdr.iter())
+        .map(|(&a, &b)| (tm(a) - tm(b)).abs() as f64)
+        .sum::<f64>() / out0.hdr.len() as f64;
+    let sh_tot = out1.shad_rays_skipped + out1.shad_rays_traced;
+    let sh_skip = if sh_tot > 0 { out1.shad_rays_skipped as f64 / sh_tot as f64 } else { 0.0 };
+    assert!(sh_skip > 0.40, "Expected >40% V3.5 shadow ray skip on CrytekSponza, got {:.1}%", sh_skip * 100.0);
+    assert!(mae < 0.015, "V3.5 Shadow head drifted too far from exact shadow rays: MAE={mae:.5}");
+}
+
+#[test]
+fn v5_nbsrf_neural_first_tests() {
+    let eng = CudaEngine::new(0).expect("CUDA init");
+    let kernels = CudaAaaGiKernels::new(&eng).expect("kernels");
+
+    // 1. CyberHallPBR: verifies demodulated V5 heads + folded-vMF guiding converge cleanly without explosion
+    let cyber = TlasScene::generate(AaaSceneFamily::CyberHallPBR, 18000);
+    let cam_c = cam_for(&cyber);
+    let mut ws_c = CudaAaaGiWorkspace::new(&eng, &kernels, &cyber, 640, 360, 18000).expect("ws cyber");
+    assert!(!ws_c.has_sun, "CyberHallPBR should have has_sun == false");
+    let (ref_c, _) = ws_c.render_pure_mc(&eng, &kernels, &cam_c, 96, 6, true, 991).unwrap();
+
+    let mut cfg_c = AaaGiConfig::default();
+    cfg_c.gi_mode = 10;
+    cfg_c.train_steps = 4;
+    cfg_c.tau_unc = 0.0;
+    cfg_c.unc_mode = 0;
+    let mut last_c = None;
+    for f in 0..16 {
+        last_c = Some(ws_c.render_frame_ex(&eng, &kernels, &cam_c, cfg_c, 18000 + f, 0, f == 15).unwrap());
+    }
+    let rc = last_c.unwrap();
+    let max_c = rc.hdr.iter().cloned().fold(0.0f32, f32::max);
+    let mse_c = mse_tonemapped(&rc.hdr, &ref_c);
+    assert!(rc.hdr.iter().all(|v| v.is_finite()));
+    assert!(max_c < 160.0, "V5 Neural-First max_hdr regression: max_hdr={max_c}");
+    assert!(mse_c < 0.055, "CyberHallPBR V5 MSE too high: {mse_c:.5}");
+
+    // 2. CrytekSponza: verifies sun-gated Head 2 skips >=35% sun rays within <0.015 MAE
+    let sponza = TlasScene::generate(AaaSceneFamily::CrytekSponza, 18000);
+    let cam_s = cam_for(&sponza);
+    let mut ws_s = CudaAaaGiWorkspace::new(&eng, &kernels, &sponza, 640, 360, 18000).expect("ws sponza");
+    assert!(ws_s.has_sun, "CrytekSponza should have has_sun == true");
+    let mut cfg_s = AaaGiConfig::default();
+    cfg_s.gi_mode = 10;
+    cfg_s.train_steps = 4;
+    cfg_s.tau_unc = 0.0;
+    cfg_s.unc_mode = 0;
+
+    cfg_s.use_shadow_head = false;
+    let mut r0 = None;
+    for f in 0..16 {
+        r0 = Some(ws_s.render_frame_ex(&eng, &kernels, &cam_s, cfg_s, 18000 + f, 0, f == 15).unwrap());
+    }
+    let out0 = r0.unwrap();
+
+    ws_s.reset_cache(&eng, &kernels, 18000).unwrap();
+    ws_s.reset_temporal();
+    cfg_s.use_shadow_head = true;
+    let mut r1 = None;
+    for f in 0..16 {
+        r1 = Some(ws_s.render_frame_ex(&eng, &kernels, &cam_s, cfg_s, 18000 + f, 0, f == 15).unwrap());
+    }
+    let out1 = r1.unwrap();
+
+    let tm = |x: f32| x.max(0.0) / (1.0 + x.max(0.0));
+    let mae: f64 = out0.hdr.iter().zip(out1.hdr.iter())
+        .map(|(&a, &b)| (tm(a) - tm(b)).abs() as f64)
+        .sum::<f64>() / out0.hdr.len() as f64;
+    let sh_tot = out1.shad_rays_skipped + out1.shad_rays_traced;
+    let sh_skip = if sh_tot > 0 { out1.shad_rays_skipped as f64 / sh_tot as f64 } else { 0.0 };
+    assert!(sh_skip > 0.35, "Expected >35% V5 shadow ray skip on CrytekSponza, got {:.1}%", sh_skip * 100.0);
+    assert!(mae < 0.015, "V5 Shadow head drifted too far from exact shadow rays: MAE={mae:.5}");
+}

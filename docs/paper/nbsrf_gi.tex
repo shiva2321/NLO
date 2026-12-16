@@ -163,8 +163,91 @@ Null\_NoNRC / Untrained / BlindZero / Static & $0.03571 / 0.03032 / 0.01209 / 0.
 \end{tabular}}
 \end{table}
 
+\section{Temporal Shadow SVGF + Stabilized CV + TAA (\texttt{exp\_017})}
+To eliminate un-accumulated 1-spp shadow shimmer, high-gain $1/p_d$ variance spikes, primary Halton edge flicker, and the \texttt{rough < 0.48} specular cutoff while restoring real-time $<33.3\text{ ms}$ frame rates, \texttt{exp\_017\_temporal\_shadow\_nbsrf} introduces: (1) temporal sun-visibility (\texttt{svgf\_sun\_vis\_temporal\_kernel}) and direct-light SVGF accumulation with $3\times 3$ variance-box anti-ghosting clamping plus 3-pass variance-guided PCSS filtering; (2) variance-stabilized importance weights ($\mathrm{eff\_p}=\max(p,0.30)$), sparse diffuse ray sampling ($20.6$--$49.6\%$ total bounce rays), mirror checkerboard reconstruction, all-roughness neural specular GI, and 4-pass diffuse à-trous filtering; and (3) post-composite HDR Karis-YCoCg TAA (\texttt{svgf\_taa\_resolve\_kernel}).
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{../../results/exp_017_temporal_shadow_nbsrf/exp017_official_showcase.png}
+    \caption{720p visual comparison (\texttt{exp\_017}): Pure MC 1-spp, ReSTIR GI, \texttt{N-BSRF} (\texttt{exp\_015}), \texttt{CV-NBSRF + Temporal Shadow + TAA (Ours)}, and converged $512$-spp 8-bounce reference.}
+    \label{fig:showcase17}
+\end{figure*}
+
+On held-out \texttt{TEST\_SEEDS\_EXP17} ($n=28$ @ $1280\times 720$, idle RTX 3060 $1$--$2\%$ load, Table~\ref{tab:exp17}), validation-selected \texttt{taa\_s3\_r2048\_lr16\_e86} achieves $\mathrm{tm\_mse}=\mathbf{0.00339\pm 0.00122}$, $\mathrm{SSIM}=\mathbf{0.7183\pm 0.0554}$ (narrowly missing the strict $>0.72$ pre-registered threshold by $0.0017$, \texttt{C46: REFUTED}), static frame shimmer $\mathrm{f2f}=\mathbf{0.0323\pm 0.0160}$ (vs.\ \texttt{N-BSRF\_Gated\_ep15} $0.0492$, \texttt{ReSTIR\_GI} $0.0618$), and $\mathbf{27.89\text{ ms}}$ ($\mathbf{35.9\text{ FPS}}$, clearing $\le 33.3\text{ ms}$), while beating ray-budget-matched \texttt{Null\_UniformCV} ($0.00365\pm 0.00137$, $\mathrm{SSIM}=0.7028$) and generalizing to unseen `.obj/.mtl` meshes ($\mathrm{tm\_mse}=0.00001$, $\mathrm{SSIM}=0.9902$).
+
+\begin{table}[t]
+\centering
+\caption{720p \texttt{exp\_017} Benchmark ($n=28$, $\text{mean}\pm 95\%\text{ CI}$).}
+\label{tab:exp17}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lccccc}
+\toprule
+Method & $\mathrm{tm\_mse}$ ($\downarrow$) & $\mathrm{tm\_ssim}$ ($\uparrow$) & Static $\mathrm{f2f}$ ($\downarrow$) & ms ($\downarrow$) & FPS ($\uparrow$) \\
+\midrule
+\textbf{CV-NBSRF\_TAA\_HWRT (Ours)} & \textbf{0.00339} $\pm$ 0.00122 & \textbf{0.7183} $\pm$ 0.0554 & \textbf{0.0323} $\pm$ 0.0160 & $27.89$ & $35.9$ \\
+CV-NBSRF\_TAA\_SW & $0.00339 \pm 0.00122$ & $0.7185 \pm 0.0554$ & --- & $30.59$ & $32.7$ \\
+N-BSRF\_Gated\_ep15 & $0.00443 \pm 0.00143$ & $0.6878 \pm 0.0593$ & $0.0492$ & $22.17$ & $45.1$ \\
+SingleHead\_NRC\_Split & $0.00394 \pm 0.00137$ & $0.7079 \pm 0.0594$ & $0.0534$ & $21.08$ & $47.4$ \\
+ReSTIR\_GI~\cite{ouyang2021} & $0.00837 \pm 0.00263$ & $0.6221 \pm 0.0674$ & $0.0618$ & $24.23$ & $41.3$ \\
+PureMC\_EqualTime & $0.03132 \pm 0.00971$ & $0.3303 \pm 0.0775$ & --- & $53.75$ & $18.6$ \\
+Null\_UniformCV & $0.00365 \pm 0.00137$ & $0.7028 \pm 0.0560$ & --- & $29.51$ & $33.9$ \\
+Null\_NoNRC / Untrained / BlindZero / Static & $0.03571 / 0.03028 / 0.01170 / 0.02616$ & $0.402$--$0.562$ & --- & $14.5$--$17.1$ & $58$--$69$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\section{Triple-Head \texttt{N-BSRF 3.0 Neural-First} (\texttt{exp\_018})}
+In \texttt{exp\_018\_nbsrf3\_neural\_first}, we evaluate \textbf{N-BSRF 3.0 Neural-First} (\texttt{gi\_mode=7}, $801{,}132$ FP32 params, $\sim 3.06\text{ MB}$): a shared $5$-level spatial grid ($32{,}768\times 4$) plus a dedicated $4$-level shadow/Contact-AO grid ($16{,}384\times 2$) feeding three symmetric $48\to 48\to 48\to 4$ \texttt{sm\_86} FP16 WMMA heads ($\mathrm{MLP}_{\mathrm{diff}}$, $\mathrm{MLP}_{\mathrm{spec}}$, $\mathrm{MLP}_{\mathrm{shad}}$) executed via $256$-thread in-place SMEM WMMA kernels and trained online with $4{,}096$ stratified shadow/AO probes per frame, $3\times 3$ neighbor-consensus sun-shadow ray skipping, pure mirror paths ($r_s>0.25, r<0.055$) with $2$-sample NEE and virtual-parallax reprojection, unbiased exact-$p$ CV, and a $3$-pass diffuse / $2$-pass direct SVGF + Karis TAA pipeline.
+
+On \texttt{TEST\_SEEDS\_EXP18} ($n=28$ @ $1280\times 720$, Table~\ref{tab:exp18}), \texttt{NBSRF3\_HWRT} achieves the lowest $\mathrm{tm\_mse}=\mathbf{0.00355\pm 0.00152}$ (\texttt{SW} $0.00354$), beating \texttt{CV-NBSRF\_TAA\_HWRT} ($0.00389$, $-8.7\%$), \texttt{ReSTIR\_GI} ($0.00951$, $2.68\times$), \texttt{PureMC\_EqualTime} ($0.03006$, $8.47\times$), ray-matched \texttt{Null\_UniformCV} ($0.00366$, $\mathrm{SSIM}\ 0.6886$ vs.\ $0.6928$), and all neural nulls ($0.00531$--$0.00870$). Falsifier~3 passes cleanly: $\mathrm{MLP}_{\mathrm{shad}}$ skips \textbf{$36.03\%$} of primary sun rays on sunlit scenes ($82.9\%$ Sponza, $48.9\%$ SkinnedArena) with $\mathrm{tm\_mse}=0.00355$ vs.\ \texttt{Ablation\_NoShadowHead} ($0.00354$), plus $61.74\%$ diffuse and $67.65\%$ specular bounce ray savings. Refuted pre-registered targets (\texttt{C49}): $\mathrm{tm\_mse}$ ($0.00355$ vs.\ $<0.0033$), $\mathrm{tm\_ssim}$ ($0.6928$ vs.\ $>0.720$ and \texttt{m6} $0.7114$, due to $3$-pass vs.\ $4$-pass diffuse filtering), OOD courtyard SSIM ($0.6693$ vs.\ $>0.85$ despite $\mathrm{tm\_mse}=0.00285<0.003$), and $720\mathrm{p}$ latency under concurrent host GPU load ($58.88\pm 6.62\text{ ms}$, \texttt{nvidia-smi} $100\%$ / $159.6\text{ W}$, vs.\ $26.53\text{ ms}$ uncontended on \texttt{VAL\_SEEDS\_EXP18}), while $720\mathrm{p}$ HWRT accelerates Sponza $1.78\times$ ($69.4$ vs.\ $123.8\text{ ms}$) and Colonnade $1\mathrm{M}$ $1.51\times$ ($54.1$ vs.\ $81.6\text{ ms}$).
+
+\begin{table}[t]
+\centering
+\caption{720p \texttt{exp\_018} Benchmark ($n=28$, $\text{mean}\pm 95\%\text{ CI}$).}
+\label{tab:exp18}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lccccc}
+\toprule
+Method & $\mathrm{tm\_mse}$ ($\downarrow$) & $\mathrm{tm\_ssim}$ ($\uparrow$) & Static $\mathrm{f2f}$ ($\downarrow$) & ms ($\downarrow$)* & Notes \\
+\midrule
+\textbf{NBSRF3\_HWRT (Ours)} & \textbf{0.00355} $\pm$ 0.00152 & $0.6928 \pm 0.0530$ & $0.0365 \pm 0.0183$ & $58.88$ & $-8.7\%$ MSE vs \texttt{m6}; $36.0\%$ sun skip \\
+Ablation\_NoShadowHead & $0.00354 \pm 0.00152$ & $0.6923 \pm 0.0528$ & --- & $53.21$ & Confirms $\mathrm{MLP}_{\mathrm{shad}}$ fidelity \\
+CV-NBSRF\_TAA\_HWRT (\texttt{m6}) & $0.00389 \pm 0.00159$ & \textbf{0.7114} $\pm$ 0.0565 & \textbf{0.0340} $\pm$ 0.0177 & $51.88$ & $4$-pass diffuse SVGF \\
+ReSTIR\_GI~\cite{ouyang2021} & $0.00951 \pm 0.00323$ & $0.6117 \pm 0.0674$ & $0.0654$ & $51.63$ & $2.68\times$ higher MSE \\
+PureMC\_EqualTime & $0.03006 \pm 0.00932$ & $0.3367 \pm 0.0797$ & --- & $122.67$ & $8.47\times$ higher MSE \\
+Null\_UniformCV & $0.00366 \pm 0.00158$ & $0.6886 \pm 0.0541$ & --- & $52.28$ & Beaten on MSE \& SSIM \\
+Null\_NoNRC / Untrained / Blind / Static & $0.00870 / 0.00830 / 0.00531 / 0.00680$ & $0.605$--$0.670$ & --- & $45.2$--$54.5$ & $1.50\times$--$2.45\times$ higher MSE \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\section{\texttt{N-BSRF 3.5 Hybrid} \& \texttt{N-BSRF 5.0 Neural-First} (\texttt{exp\_021}--\texttt{exp\_022})}
+To combine high neural GI accuracy with lower reconstruction latency, \texttt{exp\_021} paired \texttt{N-BSRF 3.0}'s $801{,}132$-parameter triple-head predictor with contiguous $3\times 3$ cross-bilateral SVGF (\texttt{svgf\_v4\_fused\_recon\_kernel} + \texttt{svgf\_v4\_direct\_recon\_kernel}), reaching $\mathrm{tm\_mse}=0.00383$ at $26.76\text{ ms}$ ($37.4\text{ FPS}$) @ $720\mathrm{p}$ while cutting sunlit shadow skip to $18.5\%$ under $1\times/\text{frame}$ shadow updates. \texttt{exp\_022\_nbsrf5\_neural\_first} (\texttt{N-BSRF 5.0 Neural-First}, \texttt{gi\_mode=10}, $801{,}328$ params) addresses both bottlenecks via: (1) material-demodulated $\mathrm{MLP}_{\mathrm{diff}}$ (\texttt{mat.alb}) and $\mathrm{MLP}_{\mathrm{spec}}$ (\texttt{mat.spec\_alb}), (2) an online folded-vMF neural path-guiding probe ($\mathbf{W}_{2,\mathrm{guide}}\in\mathbb{R}^{4\times 48}$ attached linearly to $\mathrm{MLP}_{\mathrm{diff}}$ layer 2 with zero gradient propagation into radiance) sampling an exact unbiased $(1-w_g)p_{\cos}+w_g p_{\text{folded-vMF}}$ hemisphere mixture ($w_g\le 0.45$, weight $\le 1.82$), (3) sun-gated cached $\mathrm{Head\ 2}$ ($0\text{ ms}$ when non-sunlit; $1\times/\text{frame}$ $4{,}096$ probes trained across all $4$ steps when sunlit), and (4) unclipped $2$-bounce mirror-into-mirror tracing ($\le 80.0$ HDR) + mirror-aware Karis TAA ($\alpha \ge 0.34$).
+
+On \texttt{TEST\_SEEDS\_EXP22} ($n=28$ @ $1280\times 720$, Table~\ref{tab:exp22}), \texttt{NBSRF5\_HWRT} achieves the highest $\mathrm{tm\_ssim}=\mathbf{0.7096\pm 0.0602}$ and lowest static flicker $\mathrm{f2f}=\mathbf{0.0325\pm 0.0171}$ at $25.35\text{ ms}$ ($39.5\text{ FPS}$, $-12.6\%$ vs \texttt{NBSRF3\_HWRT} $29.02\text{ ms}$), restores sunlit shadow skip to $\mathbf{33.2\%}$ ($75.7\%$ Sponza), beats \texttt{Ablation\_NoGuide} ($0.00396$, Sponza $0.00372$ vs.\ $0.00381$), \texttt{NBSRF35\_HWRT} ($0.00395$), \texttt{NBSRF4\_HWRT} ($0.00548$), \texttt{Null\_UniformCV} ($0.00414$), and \texttt{PureMC\_EqualTime} ($0.03131$, $7.95\times$), generalizes to OOD \texttt{.obj/.mtl} ($\mathrm{tm\_mse}=0.00207$, $42.2\%$ shadow skip), and leads a closed-room Fire + 5 Mirrors stress test ($\mathrm{tm\_mse}=0.00042$, $\mathrm{SSIM}=0.9637$, $24.02\text{ ms}$). Pre-registered falsifiers (\texttt{C61: REFUTED}) record that $25.35\text{ ms}$ misses strict $\le 25.0\text{ ms}$ by $+0.35\text{ ms}$ and $\mathrm{tm\_mse}=0.00394$ misses $\le 0.00375$ and trails \texttt{NBSRF3\_HWRT} ($0.00393$) by $+0.00001$.
+
+\begin{table}[t]
+\centering
+\caption{720p \texttt{exp\_022} Benchmark ($n=28$, $\text{mean}\pm 95\%\text{ CI}$).}
+\label{tab:exp22}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lccccc}
+\toprule
+Method & $\mathrm{tm\_mse}$ ($\downarrow$) & $\mathrm{tm\_ssim}$ ($\uparrow$) & Static $\mathrm{f2f}$ ($\downarrow$) & ms ($\downarrow$) & Sunlit ShadSkip \\
+\midrule
+\textbf{NBSRF5\_HWRT (\texttt{m10})} & $0.00394 \pm 0.00183$ & \textbf{0.7096} $\pm$ 0.0602 & \textbf{0.0325} $\pm$ 0.0171 & $25.35$ & $33.2\%$ \\
+Ablation\_NoGuide (\texttt{unc=5}) & $0.00396 \pm 0.00183$ & $0.7092 \pm 0.0602$ & $0.0326 \pm 0.0171$ & $25.38$ & $33.2\%$ \\
+NBSRF35\_HWRT (\texttt{m9}) & $0.00395 \pm 0.00183$ & $0.7044 \pm 0.0602$ & $0.0332 \pm 0.0170$ & $25.28$ & $18.5\%$ \\
+NBSRF3\_HWRT (\texttt{m7}) & \textbf{0.00393} $\pm$ 0.00182 & $0.7052 \pm 0.0602$ & $0.0340 \pm$ 0.0175 & $29.02$ & \textbf{33.5\%} \\
+NBSRF4\_HWRT (\texttt{m8}) & $0.00548 \pm 0.00231$ & $0.6894 \pm 0.0658$ & $0.0333 \pm$ 0.0172 & \textbf{23.12} & $19.8\%$ \\
+Null\_UniformCV / Blind / NoNRC & $0.00414 / 0.00642 / 0.01193$ & $0.614$--$0.706$ & --- & $17.9$--$25.0$ & --- \\
+ReSTIR\_GI / PureMC\_EqualTime & $0.01002 / 0.03131$ & $0.6094 / 0.3350$ & $0.0487$ / --- & $22.68 / 50.87$ & --- \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
 \section{Conclusion}
-Zero-offline-data Dual-Head \texttt{N-BSRF} (\texttt{exp\_015}, $51.3\text{ FPS}$) and unbiased Control-Variate \texttt{CV-NBSRF + PCSS} (\texttt{exp\_016}, $\mathrm{tm\_mse}=0.00365$, beating \texttt{Null\_UniformCV} $0.00406$ and generalizing to unseen `.obj` scenes at $\mathrm{SSIM}=0.9894$) demonstrate real-time path-traced lighting and sharp shadows without offline training sets, while pre-registered falsifiers quantify the remaining latency engineering gap (`C43`) when full PCSS denoising and Vulkan$\leftrightarrow$CUDA sync run under heavy GPU load.
+Across eight progressive pre-registered benchmarks (\texttt{exp\_015}--\texttt{exp\_022}, $n=28$ held-out scenes @ $1280\times 720$ vs.\ $512$-spp MC references), zero-offline-data \texttt{N-BSRF} evolves from Dual-Head uncertainty gating (\texttt{exp\_015}) through \texttt{CV-NBSRF\_TAA} (\texttt{exp\_017}) to triple-head WMMA \texttt{N-BSRF 3.0} (\texttt{exp\_018}--\texttt{019}) and demodulated + folded-vMF guided \texttt{N-BSRF 5.0 Neural-First} (\texttt{exp\_022}, $\mathrm{tm\_ssim}=0.7096$, $\mathrm{f2f}=0.0325$, $33.2\%$ sunlit shadow skip, $25.35\text{ ms}$ @ $720\mathrm{p}$, $7.95\times$ lower MSE than equal-time Pure MC), while our strict falsifier ledger quantifies the remaining $+0.35\text{ ms}$ gap to $40\text{ FPS}$ @ $720\mathrm{p}$ and $1080\mathrm{p}$ Vulkan/CUDA interop targets.
 
 \begin{thebibliography}{9}
 \bibitem{muller2021} T. M\"uller, F. Rousselle, J. Nov\'ak, and A. Keller, ``Real-time neural radiance caching for path tracing,'' \emph{ACM TOG (SIGGRAPH)}, 2021.

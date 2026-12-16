@@ -1468,19 +1468,28 @@ impl RustAaaGiEngine {
         use_vk_hw_rt: bool,
     ) -> PyResult<()> {
         #[cfg(windows)]
+        if use_vk_hw_rt {
+            self.ws = None;
+            if let Some(hw) = self.hwrt.as_mut() {
+                hw.reload_scene(&sc, width, height, seed)
+                    .map_err(PyRuntimeError::new_err)?;
+            } else {
+                let h = nlo_vk::VkCudaHybridGiEngine::new(&sc, width, height, seed)
+                    .map_err(PyRuntimeError::new_err)?;
+                self.hwrt = Some(h);
+            }
+            self.base_scene = Some(sc.clone());
+            self.cur_scene = Some(sc);
+            return Ok(());
+        }
+        #[cfg(windows)]
         {
             self.hwrt = None;
         }
-        let ws = nlo_cuda::cuda_aaa_gi::CudaAaaGiWorkspace::new(&self.eng, &self.kernels, &sc, width, height, seed)
-            .map_err(|e| PyRuntimeError::new_err(format!("AAA workspace init failed: {e:?}")))?;
-        #[cfg(windows)]
-        if use_vk_hw_rt {
-            let h = nlo_vk::VkCudaHybridGiEngine::new(&sc, width, height, seed)
-                .map_err(PyRuntimeError::new_err)?;
-            self.hwrt = Some(h);
-        }
         #[cfg(not(windows))]
         let _ = use_vk_hw_rt;
+        let ws = nlo_cuda::cuda_aaa_gi::CudaAaaGiWorkspace::new(&self.eng, &self.kernels, &sc, width, height, seed)
+            .map_err(|e| PyRuntimeError::new_err(format!("AAA workspace init failed: {e:?}")))?;
         self.base_scene = Some(sc.clone());
         self.cur_scene = Some(sc);
         self.ws = Some(ws);
@@ -1662,7 +1671,14 @@ impl RustAaaGiEngine {
     }
 
     pub fn emissive_count(&self) -> usize {
-        self.ws.as_ref().map(|w| w.num_emissives).unwrap_or(0)
+        if let Some(w) = self.ws.as_ref() {
+            return w.num_emissives;
+        }
+        #[cfg(windows)]
+        if let Some(h) = self.hwrt.as_ref() {
+            return h.cu_ws.num_emissives;
+        }
+        0
     }
 
     pub fn reset_temporal(&mut self) {
@@ -1715,7 +1731,7 @@ impl RustAaaGiEngine {
         use_fp16_wmma=true, dual_lobe=true, use_svgf=true, use_nrc=true,
         train_steps=2, train_rays=2048, lr=0.015, ema_decay=0.90, max_hash_levels=5,
         blind_zero=false, jitter_aa=true, profile_stages=true, exposure=1.0, seed=1,
-        tau_unc=0.35, unc_mode=0, use_hwrt=false
+        tau_unc=0.35, unc_mode=0, use_hwrt=false, use_shadow_head=true
     ))]
     pub fn render_frame<'py>(
         &mut self,
@@ -1745,6 +1761,7 @@ impl RustAaaGiEngine {
         tau_unc: f32,
         unc_mode: usize,
         use_hwrt: bool,
+        use_shadow_head: bool,
     ) -> PyResult<(Bound<'py, PyArray3<f32>>, Bound<'py, PyDict>)> {
         let cam = McCamera3D { pos: cam_pos, look_at, up, fov_deg };
         let cfg = nlo_cuda::cuda_aaa_gi::AaaGiConfig {
@@ -1767,6 +1784,7 @@ impl RustAaaGiEngine {
             exposure,
             tau_unc,
             unc_mode,
+            use_shadow_head,
         };
         #[cfg(windows)]
         let res = if use_hwrt {
@@ -1775,10 +1793,15 @@ impl RustAaaGiEngine {
             })?;
             hw.render_frame_hwrt(&cam, cfg, seed, 0, true)
                 .map_err(PyRuntimeError::new_err)?
-        } else {
-            let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+        } else if let Some(ws) = self.ws.as_mut() {
             ws.render_frame(&self.eng, &self.kernels, &cam, cfg, seed)
                 .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?
+        } else if let Some(hw) = self.hwrt.as_mut() {
+            hw.cu_ws
+                .render_frame(&hw.cu_eng, &hw.cu_kernels, &cam, cfg, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?
+        } else {
+            return Err(PyRuntimeError::new_err("No AAA workspace"));
         };
         #[cfg(not(windows))]
         let res = {
@@ -1803,6 +1826,8 @@ impl RustAaaGiEngine {
         d.set_item("glossy_rays_traced", res.glossy_rays_traced)?;
         d.set_item("diffuse_rays_skipped", res.diffuse_rays_skipped)?;
         d.set_item("diffuse_rays_traced", res.diffuse_rays_traced)?;
+        d.set_item("shad_rays_skipped", res.shad_rays_skipped)?;
+        d.set_item("shad_rays_traced", res.shad_rays_traced)?;
         Ok((arr, d))
     }
 
@@ -1820,14 +1845,33 @@ impl RustAaaGiEngine {
         use_alias_table: bool,
         seed: u64,
     ) -> PyResult<(Bound<'py, PyArray3<f32>>, f64)> {
-        let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
         let cam = McCamera3D { pos: cam_pos, look_at, up, fov_deg };
-        let (hdr, ms) = ws
-            .render_pure_mc(&self.eng, &self.kernels, &cam, spp, max_bounces, use_alias_table, seed)
-            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        #[cfg(windows)]
+        let (hdr, ms, w, h) = if let Some(ws) = self.ws.as_mut() {
+            let (h_vec, ms) = ws
+                .render_pure_mc(&self.eng, &self.kernels, &cam, spp, max_bounces, use_alias_table, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (h_vec, ms, ws.width, ws.height)
+        } else if let Some(hw) = self.hwrt.as_mut() {
+            let (h_vec, ms) = hw
+                .cu_ws
+                .render_pure_mc(&hw.cu_eng, &hw.cu_kernels, &cam, spp, max_bounces, use_alias_table, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (h_vec, ms, hw.cu_ws.width, hw.cu_ws.height)
+        } else {
+            return Err(PyRuntimeError::new_err("No AAA workspace"));
+        };
+        #[cfg(not(windows))]
+        let (hdr, ms, w, h) = {
+            let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+            let (h_vec, ms) = ws
+                .render_pure_mc(&self.eng, &self.kernels, &cam, spp, max_bounces, use_alias_table, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (h_vec, ms, ws.width, ws.height)
+        };
         let arr = hdr
             .into_pyarray(py)
-            .reshape([ws.height, ws.width, 3])
+            .reshape([h, w, 3])
             .map_err(|e| PyRuntimeError::new_err(format!("reshape pure_mc hdr failed: {e}")))?;
         Ok((arr, ms))
     }
@@ -1835,18 +1879,37 @@ impl RustAaaGiEngine {
     #[pyo3(signature = (iters=10))]
     pub fn bench_vk_hw_rt<'py>(&mut self, py: Python<'py>, iters: usize) -> PyResult<Bound<'py, PyDict>> {
         let sc = self.cur_scene.as_ref().ok_or_else(|| PyRuntimeError::new_err("No AAA scene loaded"))?;
-        let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
         let cam = McCamera3D {
             pos: sc.default_cam_pos,
             look_at: sc.default_cam_look,
             up: [0.0, 1.0, 0.0],
             fov_deg: sc.default_fov_deg,
         };
-        let hw = nlo_vk::bench_vk_hw_rt_scene(sc, &cam, ws.width, ws.height, iters)
+        #[cfg(windows)]
+        let (w, h, sw_ms) = if let Some(ws) = self.ws.as_mut() {
+            let sw = ws
+                .bench_tlas_primary_shadow_ms(&self.eng, &self.kernels, &cam, iters)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (ws.width, ws.height, sw)
+        } else if let Some(hw) = self.hwrt.as_mut() {
+            let sw = hw
+                .cu_ws
+                .bench_tlas_primary_shadow_ms(&hw.cu_eng, &hw.cu_kernels, &cam, iters)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (hw.cu_ws.width, hw.cu_ws.height, sw)
+        } else {
+            return Err(PyRuntimeError::new_err("No AAA workspace"));
+        };
+        #[cfg(not(windows))]
+        let (w, h, sw_ms) = {
+            let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+            let sw = ws
+                .bench_tlas_primary_shadow_ms(&self.eng, &self.kernels, &cam, iters)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (ws.width, ws.height, sw)
+        };
+        let hw = nlo_vk::bench_vk_hw_rt_scene(sc, &cam, w, h, iters)
             .map_err(PyRuntimeError::new_err)?;
-        let sw_ms = ws
-            .bench_tlas_primary_shadow_ms(&self.eng, &self.kernels, &cam, iters)
-            .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
         let d = PyDict::new(py);
         d.set_item("gpu_name", hw.gpu_name)?;
         d.set_item("width", hw.width)?;
@@ -1867,8 +1930,20 @@ impl RustAaaGiEngine {
 
     pub fn verify_vk_zero_copy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let sc = self.cur_scene.as_ref().ok_or_else(|| PyRuntimeError::new_err("No AAA scene loaded"))?;
-        let ws = self.ws.as_ref().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
-        let res = nlo_vk::verify_cuda_vulkan_zero_copy(sc, ws.width, ws.height)
+        #[cfg(windows)]
+        let (w, h) = if let Some(ws) = self.ws.as_ref() {
+            (ws.width, ws.height)
+        } else if let Some(hw) = self.hwrt.as_ref() {
+            (hw.cu_ws.width, hw.cu_ws.height)
+        } else {
+            return Err(PyRuntimeError::new_err("No AAA workspace"));
+        };
+        #[cfg(not(windows))]
+        let (w, h) = {
+            let ws = self.ws.as_ref().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+            (ws.width, ws.height)
+        };
+        let res = nlo_vk::verify_cuda_vulkan_zero_copy(sc, w, h)
             .map_err(PyRuntimeError::new_err)?;
         let d = PyDict::new(py);
         d.set_item("width", res.width)?;

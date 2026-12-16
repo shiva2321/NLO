@@ -147,6 +147,11 @@ unsafe fn destroy_buf(device: &ash::Device, b: &VkBuf) {
 }
 
 #[cfg(windows)]
+extern "system" {
+    fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(windows)]
 unsafe fn create_shared_vk_cuda_buf(
     instance: &ash::Instance,
     device: &ash::Device,
@@ -212,6 +217,9 @@ unsafe fn create_shared_vk_cuda_buf(
     let mut cu_ext_mem: cu_sys::CUexternalMemory = std::ptr::null_mut();
     let r1 = cu_sys::cuImportExternalMemory(&mut cu_ext_mem, &mut handle_desc);
     if r1 != cu_sys::cudaError_enum::CUDA_SUCCESS {
+        let _ = CloseHandle(win32_handle as *mut std::ffi::c_void);
+        device.destroy_buffer(vk_buffer, None);
+        device.free_memory(vk_memory, None);
         return Err(format!("cuImportExternalMemory failed: {r1:?}"));
     }
 
@@ -225,6 +233,9 @@ unsafe fn create_shared_vk_cuda_buf(
     let r2 = cu_sys::cuExternalMemoryGetMappedBuffer(&mut cu_dev_ptr, cu_ext_mem, &map_desc);
     if r2 != cu_sys::cudaError_enum::CUDA_SUCCESS {
         let _ = cu_sys::cuDestroyExternalMemory(cu_ext_mem);
+        let _ = CloseHandle(win32_handle as *mut std::ffi::c_void);
+        device.destroy_buffer(vk_buffer, None);
+        device.free_memory(vk_memory, None);
         return Err(format!("cuExternalMemoryGetMappedBuffer failed: {r2:?}"));
     }
 
@@ -244,6 +255,9 @@ unsafe fn destroy_shared_buf(device: &ash::Device, sh: &SharedVkCudaBuf) {
     let _ = cu_sys::cuDestroyExternalMemory(sh.cu_ext_mem);
     device.destroy_buffer(sh.vk_buffer, None);
     device.free_memory(sh.vk_memory, None);
+    if sh.win32_handle != 0 {
+        let _ = CloseHandle(sh.win32_handle as *mut std::ffi::c_void);
+    }
 }
 
 #[inline]
@@ -940,6 +954,106 @@ impl VkCudaHybridGiEngine {
         Ok(())
     }
 
+    /// Reload a new scene / resolution onto the EXISTING Vulkan device, CUDA context, and pipeline without leaking handles or VRAM!
+    pub fn reload_scene(
+        &mut self,
+        scene: &TlasScene,
+        width: usize,
+        height: usize,
+        seed: u64,
+    ) -> Result<(), String> {
+        let _ = self.cu_eng.ctx.bind_to_thread();
+        let _ = self.cu_eng.stream.synchronize();
+        unsafe {
+            let _ = self.device.device_wait_idle();
+        }
+        let packed = scene.pack_gpu();
+        self.has_godrays = scene.env.fog_sigma_t > 1e-4
+            && (scene.env.sun_rad[0] + scene.env.sun_rad[1] + scene.env.sun_rad[2]) > 1e-4;
+        self.cu_ws = CudaAaaGiWorkspace::new(&self.cu_eng, &self.cu_kernels, scene, width, height, seed)
+            .map_err(|e| format!("CUDA ws reload: {e:?}"))?;
+
+        unsafe {
+            let (new_blas_h, new_blas_a, new_blas_b) = Self::build_blases(
+                &self.device,
+                &self.mem_props,
+                self.queue,
+                &self.as_ext,
+                self.cmd_buf,
+                scene,
+            )?;
+            let (new_tlas_h, new_tlas_b) = Self::build_tlas_from_packed(
+                &self.device,
+                &self.mem_props,
+                self.queue,
+                &self.as_ext,
+                self.cmd_buf,
+                &new_blas_a,
+                &packed,
+            )?;
+
+            let old_tlas = std::mem::replace(&mut self.tlas_handle, new_tlas_h);
+            let old_tlas_buf = std::mem::replace(&mut self.tlas_storage, new_tlas_b);
+            self.as_ext.destroy_acceleration_structure(old_tlas, None);
+            destroy_buf(&self.device, &old_tlas_buf);
+
+            let old_blas_h = std::mem::replace(&mut self.blas_handles, new_blas_h);
+            self.blas_addrs = new_blas_a;
+            let old_blas_b = std::mem::replace(&mut self.blas_storage, new_blas_b);
+            for h in old_blas_h {
+                self.as_ext.destroy_acceleration_structure(h, None);
+            }
+            for b in old_blas_b {
+                destroy_buf(&self.device, &b);
+            }
+
+            let req_ray_bytes = ((width * height * 3) * 32) as u64;
+            let req_rgba_bytes = (width * height * 4) as u64;
+            if req_ray_bytes > self.shared_ray_in.size_bytes
+                || req_rgba_bytes > self.shared_rgba8.size_bytes
+            {
+                let new_ray_in = create_shared_vk_cuda_buf(
+                    &self.instance,
+                    &self.device,
+                    &self.mem_props,
+                    req_ray_bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                )?;
+                let new_hit_out = create_shared_vk_cuda_buf(
+                    &self.instance,
+                    &self.device,
+                    &self.mem_props,
+                    req_ray_bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                )?;
+                let new_rgba8 = create_shared_vk_cuda_buf(
+                    &self.instance,
+                    &self.device,
+                    &self.mem_props,
+                    req_rgba_bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+                )?;
+                let old_ri = std::mem::replace(&mut self.shared_ray_in, new_ray_in);
+                let old_ho = std::mem::replace(&mut self.shared_hit_out, new_hit_out);
+                let old_rg = std::mem::replace(&mut self.shared_rgba8, new_rgba8);
+                destroy_shared_buf(&self.device, &old_ri);
+                destroy_shared_buf(&self.device, &old_ho);
+                destroy_shared_buf(&self.device, &old_rg);
+            }
+
+            self.width = width;
+            self.height = height;
+            Self::write_descriptors(
+                &self.device,
+                self.ds_set,
+                self.tlas_handle,
+                &self.shared_ray_in,
+                &self.shared_hit_out,
+            );
+        }
+        Ok(())
+    }
+
     /// Update dynamic transforms, skinned hero BLAS, and environment on BOTH Vulkan HW RT and CUDA!
     pub fn update_dynamic_scene(&mut self, scene: &TlasScene) -> Result<(), String> {
         let packed = scene.pack_gpu();
@@ -1042,11 +1156,43 @@ impl VkCudaHybridGiEngine {
         }
         let gbuf_ms = if prof { t0.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
 
-        // 2. Dedicated Soft-Sun Blocker Shadow (gi_mode == 6) + ReSTIR DI + Volumetric God-Rays on Hardware RT Cores!
-        let t1 = Instant::now();
-        if cfg.gi_mode == 6 {
+        // 1B. N-BSRF 3.0/4.0/3.5/5.0 (gi_mode == 7|8|9|10): Train 3-Head WMMA + 4,096 Shadow/AO Probes + Primary Triple-Head Eval BEFORE Sun Shadow!
+        let mut v3_train_ms = 0.0f64;
+        let mut v3_eval_ms = 0.0f64;
+        if cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+            let t_tr3 = Instant::now();
             self.cu_ws
-                .hwrt_sun_shadow_emit(&self.cu_eng, &self.cu_kernels, seed, ray_ptr)
+                .run_online_training(&self.cu_eng, &self.cu_kernels, cam, cfg, seed)
+                .map_err(|e| format!("run_online_training(v3/v4/v5): {e:?}"))?;
+            if prof {
+                self.cu_eng.stream.synchronize().map_err(|e| format!("sync: {e:?}"))?;
+                v3_train_ms = t_tr3.elapsed().as_secs_f64() * 1000.0;
+            }
+            let t_ev3 = Instant::now();
+            if cfg.gi_mode == 10 {
+                self.cu_ws
+                    .run_v5_primary_eval(&self.cu_eng, &self.cu_kernels, cam, cfg)
+                    .map_err(|e| format!("run_v5_primary_eval: {e:?}"))?;
+            } else if cfg.gi_mode == 8 {
+                self.cu_ws
+                    .run_v4_primary_eval(&self.cu_eng, &self.cu_kernels, cam, cfg)
+                    .map_err(|e| format!("run_v4_primary_eval: {e:?}"))?;
+            } else {
+                self.cu_ws
+                    .run_v3_primary_eval(&self.cu_eng, &self.cu_kernels, cam, cfg)
+                    .map_err(|e| format!("run_v3_primary_eval: {e:?}"))?;
+            }
+            if prof {
+                self.cu_eng.stream.synchronize().map_err(|e| format!("sync: {e:?}"))?;
+                v3_eval_ms = t_ev3.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+
+        // 2. Dedicated Soft-Sun Blocker Shadow (gi_mode == 6|7|8|9|10) + ReSTIR DI + Volumetric God-Rays on Hardware RT Cores!
+        let t1 = Instant::now();
+        if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+            self.cu_ws
+                .hwrt_sun_shadow_emit(&self.cu_eng, &self.cu_kernels, cfg, seed, ray_ptr)
                 .map_err(|e| format!("hwrt_sun_shadow_emit: {e:?}"))?;
             unsafe {
                 self.dispatch_hwrt(cam_push_wf(cam, w, h, 0.0, 0.0, 1, total))?;
@@ -1071,7 +1217,7 @@ impl VkCudaHybridGiEngine {
         let restir_ms = if prof { t1.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
 
         // 3 + 4A. Finish ReSTIR + Online WMMA Training + N-BSRF Pre-Pass + Emit Adaptive GI Bounce Rays
-        let (nrc_train_ms, dispatch_rays) = self
+        let (nrc_train_stage_ms, dispatch_rays) = self
             .cu_ws
             .hwrt_spatial_finish_train_and_emit_spec(
                 &self.cu_eng,
@@ -1083,6 +1229,7 @@ impl VkCudaHybridGiEngine {
                 ray_ptr,
             )
             .map_err(|e| format!("hwrt_spatial_finish_train_and_emit_spec: {e:?}"))?;
+        let nrc_train_ms = v3_train_ms + nrc_train_stage_ms;
 
         // 4B. Hardware RT Adaptive Diffuse/Specular Bounce Rays
         let t_b = Instant::now();
@@ -1093,8 +1240,8 @@ impl VkCudaHybridGiEngine {
         }
         let hwrt_bounce_ms = if prof { t_b.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
 
-        // 4C + 5. Finish Bounce + Dual-Head N-BSRF Eval + PCSS Direct Shadow + Dual SVGF + Zero-Copy Composite!
-        let (hdr, eval_ms, svgf_ms, skipped, traced, diff_sk, diff_tr) = self
+        // 4C + 5. Finish Bounce + Dual/Triple-Head N-BSRF Eval + PCSS Direct Shadow + Dual SVGF + Zero-Copy Composite!
+        let (hdr, eval_ms, svgf_ms, skipped, traced, diff_sk, diff_tr, shad_sk, shad_tr) = self
             .cu_ws
             .hwrt_finish_spec_and_composite(
                 &self.cu_eng,
@@ -1110,7 +1257,7 @@ impl VkCudaHybridGiEngine {
             .map_err(|e| format!("hwrt_finish_spec_and_composite: {e:?}"))?;
 
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-        let nrc_eval_ms = eval_ms + hwrt_bounce_ms;
+        let nrc_eval_ms = v3_eval_ms + eval_ms + hwrt_bounce_ms;
         Ok(AaaFrameResult {
             hdr,
             width: w,
@@ -1129,6 +1276,8 @@ impl VkCudaHybridGiEngine {
             glossy_rays_traced: traced,
             diffuse_rays_skipped: diff_sk,
             diffuse_rays_traced: diff_tr,
+            shad_rays_skipped: shad_sk,
+            shad_rays_traced: shad_tr,
         })
     }
 }
@@ -1136,6 +1285,8 @@ impl VkCudaHybridGiEngine {
 #[cfg(windows)]
 impl Drop for VkCudaHybridGiEngine {
     fn drop(&mut self) {
+        let _ = self.cu_eng.ctx.bind_to_thread();
+        let _ = self.cu_eng.stream.synchronize();
         unsafe {
             let _ = self.device.device_wait_idle();
             destroy_shared_buf(&self.device, &self.shared_ray_in);

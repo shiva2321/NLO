@@ -387,19 +387,20 @@ fn gen_wet_obsidian_tile() -> (Vec<u32>, Vec<u32>) {
         for x in 0..TEX_SIZE {
             let u = x as f32 / TEX_SIZE as f32;
             let idx = y * TEX_SIZE + x;
-            let puddle = tile_fbm(u, v, 4, 4, 809);
+            let stone = tile_fbm(u, v, 6, 4, 809);
+            let vein = tile_noise(u * 2.0 + 0.15 * stone, v * 2.0, 8, 823);
             let fx = (u * grid).fract();
             let fy = (v * grid).fract();
             let edge = fx.min(1.0 - fx).min(fy.min(1.0 - fy));
-            let seam = if edge < 0.018 { 1.0 } else { 0.0 };
+            let seam = if edge < 0.016 { 1.0 } else { 0.0 };
 
-            // Mirror-like puddles (rough=0.05) next to damp dark slate (rough=0.34)
-            let wet = ((puddle - 0.44) / 0.14).clamp(0.0, 1.0);
-            let base = lerp3([0.16, 0.17, 0.20], [0.09, 0.10, 0.12], wet);
-            alb[idx] = lerp3(base, [0.04, 0.04, 0.05], seam);
-            rgh[idx] = (0.34 * (1.0 - wet) + 0.05 * wet + 0.35 * seam).clamp(0.04, 0.80);
-            mtl[idx] = 0.18 + 0.12 * wet;
-            hgt[idx] = 0.65 - 0.15 * (1.0 - wet) * tile_noise(u, v, 16, 821) - 0.45 * seam;
+            // Architectural polished dark basalt/slate with natural micro-roughness (no blotchy puddle stains!)
+            let sheen = (stone * 0.65 + vein * 0.35).clamp(0.0, 1.0);
+            let base = lerp3([0.11, 0.12, 0.14], [0.15, 0.16, 0.18], sheen);
+            alb[idx] = lerp3(base, [0.05, 0.05, 0.06], seam);
+            rgh[idx] = (0.095 + 0.065 * sheen + 0.38 * seam).clamp(0.085, 0.72);
+            mtl[idx] = 0.22 - 0.06 * sheen;
+            hgt[idx] = 0.62 - 0.05 * tile_noise(u, v, 20, 821) - 0.42 * seam;
         }
     }
     finalize_tile(&alb, &rgh, &mtl, &hgt, 5.0)

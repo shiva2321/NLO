@@ -64,6 +64,9 @@ fn main() {
         "tlas_trace",
         "hash_nrc_wmma",
         "hash_nbsrf",
+        "hash_nbsrf_v3",
+        "hash_nbsrf_v4",
+        "hash_nbsrf_v5",
         "svgf_dual",
     ] {
         let cu_path = PathBuf::from("kernels").join(format!("{name}.cu"));

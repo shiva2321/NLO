@@ -10,6 +10,7 @@ results/*/plots/*.png
 results/*/videos/*.mp4
 results/*/videos/*.gif
 .venv/
+dist_wheels/
 target/
 *.ppm
 assets/benchmarks/*.obj
