@@ -1,0 +1,139 @@
+{
+  "elapsed_s": 243.0,
+  "configs": [
+    {
+      "name": "v61_s6_lr014_e86_eps04",
+      "config": {
+        "name": "v61_s6_lr014_e86_eps04",
+        "train_steps": 6,
+        "train_rays": 2048,
+        "lr": 0.014,
+        "ema_decay": 0.86,
+        "tau_unc": 0.04
+      },
+      "n_val": 21,
+      "tm_mse_mean": 0.00426,
+      "hdr_mse_mean": 0.3944,
+      "tm_ssim_mean": 0.6416,
+      "energy_ratio_mean": 0.893,
+      "nrc_train_ms_mean": 3.25,
+      "total_ms_mean": 35.4
+    },
+    {
+      "name": "v61_s8_lr012_e88_eps04",
+      "config": {
+        "name": "v61_s8_lr012_e88_eps04",
+        "train_steps": 8,
+        "train_rays": 2048,
+        "lr": 0.012,
+        "ema_decay": 0.88,
+        "tau_unc": 0.04
+      },
+      "n_val": 21,
+      "tm_mse_mean": 0.00419,
+      "hdr_mse_mean": 0.3937,
+      "tm_ssim_mean": 0.642,
+      "energy_ratio_mean": 0.897,
+      "nrc_train_ms_mean": 3.92,
+      "total_ms_mean": 35.51
+    },
+    {
+      "name": "v61_s8_lr016_e86_eps04",
+      "config": {
+        "name": "v61_s8_lr016_e86_eps04",
+        "train_steps": 8,
+        "train_rays": 2048,
+        "lr": 0.016,
+        "ema_decay": 0.86,
+        "tau_unc": 0.04
+      },
+      "n_val": 21,
+      "tm_mse_mean": 0.00419,
+      "hdr_mse_mean": 0.3928,
+      "tm_ssim_mean": 0.6419,
+      "energy_ratio_mean": 0.897,
+      "nrc_train_ms_mean": 3.93,
+      "total_ms_mean": 35.95
+    },
+    {
+      "name": "v61_s12_lr012_e88_eps04",
+      "config": {
+        "name": "v61_s12_lr012_e88_eps04",
+        "train_steps": 12,
+        "train_rays": 2048,
+        "lr": 0.012,
+        "ema_decay": 0.88,
+        "tau_unc": 0.04
+      },
+      "n_val": 21,
+      "tm_mse_mean": 0.00411,
+      "hdr_mse_mean": 0.3917,
+      "tm_ssim_mean": 0.6447,
+      "energy_ratio_mean": 0.898,
+      "nrc_train_ms_mean": 5.24,
+      "total_ms_mean": 36.84
+    },
+    {
+      "name": "v61_s12_lr010_e90_eps04",
+      "config": {
+        "name": "v61_s12_lr010_e90_eps04",
+        "train_steps": 12,
+        "train_rays": 2048,
+        "lr": 0.01,
+        "ema_decay": 0.9,
+        "tau_unc": 0.04
+      },
+      "n_val": 21,
+      "tm_mse_mean": 0.00413,
+      "hdr_mse_mean": 0.3919,
+      "tm_ssim_mean": 0.6439,
+      "energy_ratio_mean": 0.896,
+      "nrc_train_ms_mean": 5.29,
+      "total_ms_mean": 37.12
+    }
+  ],
+  "selected": "v61_s12_lr012_e88_eps04",
+  "selected_config": {
+    "name": "v61_s12_lr012_e88_eps04",
+    "train_steps": 12,
+    "train_rays": 2048,
+    "lr": 0.012,
+    "ema_decay": 0.88,
+    "tau_unc": 0.04
+  },
+  "note": "Values transcribed from task-9272 stdout after git_commit=UNKNOWN repo_root default bug.",
+  "_meta": {
+    "exp_id": "exp_029_nbsrf61_sh2_clean_tune",
+    "git_commit": "1064e7e23cb59a5726206b40bdab298621c13b93",
+    "git_dirty": true,
+    "seeds": [
+      32000,
+      32001,
+      32002,
+      32003,
+      32004,
+      32005,
+      32006,
+      32007,
+      32008,
+      32009,
+      32010,
+      32011,
+      32012,
+      32013,
+      32014,
+      32015,
+      32016,
+      32017,
+      32018,
+      32019,
+      32020
+    ],
+    "config": {
+      "configs_tried": 5
+    },
+    "command": "python -u scripts/tune_exp029.py (recorded from task-9272 stdout; repo_root fix)",
+    "timestamp_utc": "2026-12-20T13:46:47+00:00",
+    "python": "3.12.10"
+  }
+}

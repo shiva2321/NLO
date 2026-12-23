@@ -1454,11 +1454,67 @@ pub struct RustAaaGiEngine {
     base_scene: Option<nlo_core::tlas_bvh::TlasScene>,
     cur_scene: Option<nlo_core::tlas_bvh::TlasScene>,
     ws: Option<nlo_cuda::cuda_aaa_gi::CudaAaaGiWorkspace>,
+    offline_unet_weights: Option<Vec<f32>>,
+    wmma_unet_weights: Option<Vec<f32>>,
+    wmma2_unet_weights: Option<Vec<f32>>,
+    kpcn_weights: Option<Vec<f32>>,
     #[cfg(windows)]
     hwrt: Option<nlo_vk::VkCudaHybridGiEngine>,
 }
 
 impl RustAaaGiEngine {
+    fn sync_offline_weights_if_loaded(&mut self) -> PyResult<()> {
+        if let Some(ref wts) = self.offline_unet_weights {
+            if let Some(ws) = self.ws.as_mut() {
+                ws.set_offline_unet_weights(&self.eng, wts)
+                    .map_err(PyRuntimeError::new_err)?;
+            }
+            #[cfg(windows)]
+            if let Some(hw) = self.hwrt.as_mut() {
+                hw.cu_ws
+                    .set_offline_unet_weights(&hw.cu_eng, wts)
+                    .map_err(PyRuntimeError::new_err)?;
+            }
+        }
+        if let Some(ref wts) = self.wmma_unet_weights {
+            if let Some(ws) = self.ws.as_mut() {
+                ws.set_wmma_unet_weights(&self.eng, &self.kernels, wts)
+                    .map_err(PyRuntimeError::new_err)?;
+            }
+            #[cfg(windows)]
+            if let Some(hw) = self.hwrt.as_mut() {
+                hw.cu_ws
+                    .set_wmma_unet_weights(&hw.cu_eng, &hw.cu_kernels, wts)
+                    .map_err(PyRuntimeError::new_err)?;
+            }
+        }
+        if let Some(ref wts) = self.wmma2_unet_weights {
+            if let Some(ws) = self.ws.as_mut() {
+                ws.set_wmma2_unet_weights(&self.eng, &self.kernels, wts)
+                    .map_err(PyRuntimeError::new_err)?;
+            }
+            #[cfg(windows)]
+            if let Some(hw) = self.hwrt.as_mut() {
+                hw.cu_ws
+                    .set_wmma2_unet_weights(&hw.cu_eng, &hw.cu_kernels, wts)
+                    .map_err(PyRuntimeError::new_err)?;
+            }
+        }
+        if let Some(ref wts) = self.kpcn_weights {
+            if let Some(ws) = self.ws.as_mut() {
+                ws.set_kpcn_weights(&self.eng, &self.kernels, wts)
+                    .map_err(PyRuntimeError::new_err)?;
+            }
+            #[cfg(windows)]
+            if let Some(hw) = self.hwrt.as_mut() {
+                hw.cu_ws
+                    .set_kpcn_weights(&hw.cu_eng, &hw.cu_kernels, wts)
+                    .map_err(PyRuntimeError::new_err)?;
+            }
+        }
+        Ok(())
+    }
+
     fn install_scene(
         &mut self,
         sc: nlo_core::tlas_bvh::TlasScene,
@@ -1480,6 +1536,7 @@ impl RustAaaGiEngine {
             }
             self.base_scene = Some(sc.clone());
             self.cur_scene = Some(sc);
+            self.sync_offline_weights_if_loaded()?;
             return Ok(());
         }
         #[cfg(windows)]
@@ -1493,6 +1550,7 @@ impl RustAaaGiEngine {
         self.base_scene = Some(sc.clone());
         self.cur_scene = Some(sc);
         self.ws = Some(ws);
+        self.sync_offline_weights_if_loaded()?;
         Ok(())
     }
 }
@@ -1512,6 +1570,10 @@ impl RustAaaGiEngine {
             base_scene: None,
             cur_scene: None,
             ws: None,
+            offline_unet_weights: None,
+            wmma_unet_weights: None,
+            wmma2_unet_weights: None,
+            kpcn_weights: None,
             #[cfg(windows)]
             hwrt: None,
         })
@@ -1706,6 +1768,19 @@ impl RustAaaGiEngine {
         Ok(())
     }
 
+    #[pyo3(signature = (seed=42))]
+    pub fn randomize_kpn_weights(&mut self, seed: u64) -> PyResult<()> {
+        if let Some(ws) = self.ws.as_mut() {
+            ws.randomize_kpn_weights(&self.eng, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        }
+        #[cfg(windows)]
+        if let Some(hw) = self.hwrt.as_mut() {
+            hw.randomize_kpn_weights(seed).map_err(PyRuntimeError::new_err)?;
+        }
+        Ok(())
+    }
+
     pub fn read_uncertainty_map<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f32>>> {
         #[cfg(windows)]
         if let Some(hw) = self.hwrt.as_ref() {
@@ -1731,7 +1806,7 @@ impl RustAaaGiEngine {
         use_fp16_wmma=true, dual_lobe=true, use_svgf=true, use_nrc=true,
         train_steps=2, train_rays=2048, lr=0.015, ema_decay=0.90, max_hash_levels=5,
         blind_zero=false, jitter_aa=true, profile_stages=true, exposure=1.0, seed=1,
-        tau_unc=0.35, unc_mode=0, use_hwrt=false, use_shadow_head=true
+        tau_unc=0.35, unc_mode=0, use_hwrt=false, use_shadow_head=false
     ))]
     pub fn render_frame<'py>(
         &mut self,
@@ -1831,6 +1906,448 @@ impl RustAaaGiEngine {
         Ok((arr, d))
     }
 
+    pub fn set_offline_unet_weights(&mut self, weights: PyReadonlyArray1<'_, f32>) -> PyResult<()> {
+        let sl = weights
+            .as_slice()
+            .map_err(|_| PyRuntimeError::new_err("weights must be contiguous 1D f32 array"))?;
+        if sl.len() != nlo_cuda::cuda_aaa_gi::UNET_TOTAL_PARAMS {
+            return Err(PyRuntimeError::new_err(format!(
+                "expected {} weights, got {}",
+                nlo_cuda::cuda_aaa_gi::UNET_TOTAL_PARAMS,
+                sl.len()
+            )));
+        }
+        self.offline_unet_weights = Some(sl.to_vec());
+        self.sync_offline_weights_if_loaded()
+    }
+
+    #[pyo3(signature = (seed=42))]
+    pub fn clear_offline_unet_weights(&mut self, seed: u64) -> PyResult<()> {
+        self.offline_unet_weights = None;
+        if let Some(ws) = self.ws.as_mut() {
+            ws.clear_offline_unet_weights(&self.eng, &self.kernels, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        }
+        #[cfg(windows)]
+        if let Some(hw) = self.hwrt.as_mut() {
+            hw.cu_ws
+                .clear_offline_unet_weights(&hw.cu_eng, &hw.cu_kernels, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        }
+        Ok(())
+    }
+
+    pub fn run_unet_forward<'py>(
+        &mut self,
+        py: Python<'py>,
+        input_nchw: PyReadonlyArray3<'py, f32>,
+    ) -> PyResult<Bound<'py, PyArray3<f32>>> {
+        let sh = input_nchw.shape();
+        let inp = input_nchw
+            .as_slice()
+            .map_err(|_| PyRuntimeError::new_err("input_nchw must be C-contiguous f32"))?;
+        #[cfg(windows)]
+        let (out, h, w) = if let Some(ws) = self.ws.as_mut() {
+            if sh != [nlo_cuda::cuda_aaa_gi::UNET_IN_CH, ws.height, ws.width] {
+                return Err(PyRuntimeError::new_err(format!(
+                    "expected shape [{}, {}, {}], got {:?}",
+                    nlo_cuda::cuda_aaa_gi::UNET_IN_CH,
+                    ws.height,
+                    ws.width,
+                    sh
+                )));
+            }
+            let o = ws.run_unet_forward(&self.eng, &self.kernels, inp).map_err(PyRuntimeError::new_err)?;
+            (o, ws.height, ws.width)
+        } else if let Some(hw) = self.hwrt.as_mut() {
+            if sh != [nlo_cuda::cuda_aaa_gi::UNET_IN_CH, hw.height, hw.width] {
+                return Err(PyRuntimeError::new_err(format!(
+                    "expected shape [{}, {}, {}], got {:?}",
+                    nlo_cuda::cuda_aaa_gi::UNET_IN_CH,
+                    hw.height,
+                    hw.width,
+                    sh
+                )));
+            }
+            let o = hw.cu_ws.run_unet_forward(&hw.cu_eng, &hw.cu_kernels, inp).map_err(PyRuntimeError::new_err)?;
+            (o, hw.height, hw.width)
+        } else {
+            return Err(PyRuntimeError::new_err("No AAA workspace initialized"));
+        };
+        #[cfg(not(windows))]
+        let (out, h, w) = {
+            let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace initialized"))?;
+            let o = ws.run_unet_forward(&self.eng, &self.kernels, inp).map_err(PyRuntimeError::new_err)?;
+            (o, ws.height, ws.width)
+        };
+        out.into_pyarray(py)
+            .reshape([nlo_cuda::cuda_aaa_gi::UNET_OUT_CH, h, w])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape unet out failed: {e}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        cam_pos, look_at, up=[0.0, 1.0, 0.0], fov_deg=55.0,
+        gi_mode=13, train_steps=2, train_rays=2048, lr=0.015, ema_decay=0.90,
+        seed=1, spp=256
+    ))]
+    pub fn capture_offline_unet_sample<'py>(
+        &mut self,
+        py: Python<'py>,
+        cam_pos: [f32; 3],
+        look_at: [f32; 3],
+        up: [f32; 3],
+        fov_deg: f32,
+        gi_mode: usize,
+        train_steps: usize,
+        train_rays: usize,
+        lr: f32,
+        ema_decay: f32,
+        seed: u64,
+        spp: usize,
+    ) -> PyResult<(Bound<'py, PyArray3<f32>>, Bound<'py, PyArray3<f32>>, Bound<'py, PyArray3<f32>>)> {
+        let cam = McCamera3D { pos: cam_pos, look_at, up, fov_deg };
+        let mut cfg = nlo_cuda::cuda_aaa_gi::AaaGiConfig::default();
+        cfg.gi_mode = gi_mode;
+        cfg.use_restir = false;
+        cfg.use_svgf = false;
+        cfg.use_nrc = gi_mode != 13;
+        cfg.train_steps = train_steps;
+        cfg.train_rays = train_rays;
+        cfg.lr = lr;
+        cfg.ema_decay = ema_decay;
+        cfg.profile_stages = false;
+        #[cfg(windows)]
+        let (u_in, aux10, gt, h, w) = if let Some(ws) = self.ws.as_mut() {
+            let (a, b, c) = ws
+                .capture_offline_unet_sample(&self.eng, &self.kernels, &cam, cfg, seed, spp)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (a, b, c, ws.height, ws.width)
+        } else if let Some(hw) = self.hwrt.as_mut() {
+            let (a, b, c) = hw
+                .cu_ws
+                .capture_offline_unet_sample(&hw.cu_eng, &hw.cu_kernels, &cam, cfg, seed, spp)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (a, b, c, hw.height, hw.width)
+        } else {
+            return Err(PyRuntimeError::new_err("No AAA workspace initialized"));
+        };
+        #[cfg(not(windows))]
+        let (u_in, aux10, gt, h, w) = {
+            let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace initialized"))?;
+            let (a, b, c) = ws
+                .capture_offline_unet_sample(&self.eng, &self.kernels, &cam, cfg, seed, spp)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (a, b, c, ws.height, ws.width)
+        };
+        let a_in = u_in.into_pyarray(py).reshape([nlo_cuda::cuda_aaa_gi::UNET_IN_CH, h, w])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape u_in failed: {e}")))?;
+        let a_aux = aux10.into_pyarray(py).reshape([10, h, w])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape aux10 failed: {e}")))?;
+        let a_gt = gt.into_pyarray(py).reshape([h, w, 3])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape gt failed: {e}")))?;
+        Ok((a_in, a_aux, a_gt))
+    }
+
+    pub fn set_wmma_unet_weights(&mut self, weights: PyReadonlyArray1<'_, f32>) -> PyResult<()> {
+        let sl = weights
+            .as_slice()
+            .map_err(|_| PyRuntimeError::new_err("weights must be contiguous 1D f32 array"))?;
+        if sl.len() != nlo_cuda::cuda_aaa_gi::NRW_TOTAL_PARAMS {
+            return Err(PyRuntimeError::new_err(format!(
+                "expected {} WMMA weights, got {}",
+                nlo_cuda::cuda_aaa_gi::NRW_TOTAL_PARAMS,
+                sl.len()
+            )));
+        }
+        self.wmma_unet_weights = Some(sl.to_vec());
+        self.sync_offline_weights_if_loaded()
+    }
+
+    #[pyo3(signature = (seed=42))]
+    pub fn clear_wmma_unet_weights(&mut self, seed: u64) -> PyResult<()> {
+        self.wmma_unet_weights = None;
+        if let Some(ws) = self.ws.as_mut() {
+            ws.clear_wmma_unet_weights(&self.eng, &self.kernels, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        }
+        #[cfg(windows)]
+        if let Some(hw) = self.hwrt.as_mut() {
+            hw.cu_ws
+                .clear_wmma_unet_weights(&hw.cu_eng, &hw.cu_kernels, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        }
+        Ok(())
+    }
+
+    pub fn run_wmma_unet_forward<'py>(
+        &mut self,
+        py: Python<'py>,
+        pix24_nchw: PyReadonlyArray3<'py, f32>,
+        h_prev_nchw: PyReadonlyArray3<'py, f32>,
+    ) -> PyResult<(Bound<'py, PyArray3<f32>>, Bound<'py, PyArray3<f32>>)> {
+        let pix = pix24_nchw
+            .as_slice()
+            .map_err(|_| PyRuntimeError::new_err("pix24_nchw must be contiguous f32 [24, H, W]"))?;
+        let hpv = h_prev_nchw
+            .as_slice()
+            .map_err(|_| PyRuntimeError::new_err("h_prev_nchw must be contiguous f32 [16, H/2, W/2]"))?;
+        let sh_p = pix24_nchw.shape();
+        let sh_h = h_prev_nchw.shape();
+        #[cfg(windows)]
+        let ((raw8, h_curr), h, w) = if let Some(ws) = self.ws.as_mut() {
+            let (h2, w2) = ((ws.height / 2).max(1), (ws.width / 2).max(1));
+            if sh_p != [nlo_cuda::cuda_aaa_gi::NRW_IN_CH, ws.height, ws.width] {
+                return Err(PyRuntimeError::new_err(format!("expected pix24 shape [{}, {}, {}], got {:?}", nlo_cuda::cuda_aaa_gi::NRW_IN_CH, ws.height, ws.width, sh_p)));
+            }
+            if sh_h != [nlo_cuda::cuda_aaa_gi::NRW_H_CH, h2, w2] {
+                return Err(PyRuntimeError::new_err(format!("expected h_prev shape [{}, {}, {}], got {:?}", nlo_cuda::cuda_aaa_gi::NRW_H_CH, h2, w2, sh_h)));
+            }
+            let o = ws.run_wmma_unet_forward(&self.eng, &self.kernels, pix, hpv).map_err(PyRuntimeError::new_err)?;
+            (o, ws.height, ws.width)
+        } else if let Some(hw) = self.hwrt.as_mut() {
+            let (h2, w2) = ((hw.height / 2).max(1), (hw.width / 2).max(1));
+            if sh_p != [nlo_cuda::cuda_aaa_gi::NRW_IN_CH, hw.height, hw.width] {
+                return Err(PyRuntimeError::new_err(format!("expected pix24 shape [{}, {}, {}], got {:?}", nlo_cuda::cuda_aaa_gi::NRW_IN_CH, hw.height, hw.width, sh_p)));
+            }
+            if sh_h != [nlo_cuda::cuda_aaa_gi::NRW_H_CH, h2, w2] {
+                return Err(PyRuntimeError::new_err(format!("expected h_prev shape [{}, {}, {}], got {:?}", nlo_cuda::cuda_aaa_gi::NRW_H_CH, h2, w2, sh_h)));
+            }
+            let o = hw.cu_ws.run_wmma_unet_forward(&hw.cu_eng, &hw.cu_kernels, pix, hpv).map_err(PyRuntimeError::new_err)?;
+            (o, hw.height, hw.width)
+        } else {
+            return Err(PyRuntimeError::new_err("No AAA workspace initialized"));
+        };
+        #[cfg(not(windows))]
+        let ((raw8, h_curr), h, w) = {
+            let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace initialized"))?;
+            let (h2, w2) = ((ws.height / 2).max(1), (ws.width / 2).max(1));
+            if sh_p != [nlo_cuda::cuda_aaa_gi::NRW_IN_CH, ws.height, ws.width] {
+                return Err(PyRuntimeError::new_err(format!("expected pix24 shape [{}, {}, {}], got {:?}", nlo_cuda::cuda_aaa_gi::NRW_IN_CH, ws.height, ws.width, sh_p)));
+            }
+            if sh_h != [nlo_cuda::cuda_aaa_gi::NRW_H_CH, h2, w2] {
+                return Err(PyRuntimeError::new_err(format!("expected h_prev shape [{}, {}, {}], got {:?}", nlo_cuda::cuda_aaa_gi::NRW_H_CH, h2, w2, sh_h)));
+            }
+            let o = ws.run_wmma_unet_forward(&self.eng, &self.kernels, pix, hpv).map_err(PyRuntimeError::new_err)?;
+            (o, ws.height, ws.width)
+        };
+        let a_raw = raw8
+            .into_pyarray(py)
+            .reshape([nlo_cuda::cuda_aaa_gi::NRW_OUT_CH, h, w])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape raw8 failed: {e}")))?;
+        let a_h = h_curr
+            .into_pyarray(py)
+            .reshape([nlo_cuda::cuda_aaa_gi::NRW_H_CH, (h / 2).max(1), (w / 2).max(1)])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape h_curr failed: {e}")))?;
+        Ok((a_raw, a_h))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        cam_pos,
+        look_at,
+        up=[0.0, 1.0, 0.0],
+        fov_deg=55.0,
+        gi_mode=15,
+        use_nrc=true,
+        dual_lobe=true,
+        train_steps=3,
+        train_rays=2048,
+        lr=0.008,
+        ema_decay=0.985,
+        seed=1,
+        spp=256
+    ))]
+    pub fn capture_wmma_unet_sample<'py>(
+        &mut self,
+        py: Python<'py>,
+        cam_pos: [f32; 3],
+        look_at: [f32; 3],
+        up: [f32; 3],
+        fov_deg: f32,
+        gi_mode: usize,
+        use_nrc: bool,
+        dual_lobe: bool,
+        train_steps: usize,
+        train_rays: usize,
+        lr: f32,
+        ema_decay: f32,
+        seed: u64,
+        spp: usize,
+    ) -> PyResult<(Bound<'py, PyArray3<f32>>, Bound<'py, PyArray3<f32>>, Bound<'py, PyArray2<i32>>, Bound<'py, PyArray3<f32>>)> {
+        let cam = McCamera3D { pos: cam_pos, look_at, up, fov_deg };
+        let mut cfg = nlo_cuda::cuda_aaa_gi::AaaGiConfig::default();
+        cfg.gi_mode = gi_mode;
+        cfg.use_restir = false;
+        cfg.use_svgf = false;
+        cfg.use_nrc = use_nrc;
+        cfg.dual_lobe = dual_lobe;
+        cfg.train_steps = train_steps;
+        cfg.train_rays = train_rays;
+        cfg.lr = lr;
+        cfg.ema_decay = ema_decay;
+        cfg.profile_stages = false;
+        #[cfg(windows)]
+        let (pix24, aux16, warp_idx, gt, h, w) = if let Some(ws) = self.ws.as_mut() {
+            let (a, b, widx, c) = ws
+                .capture_wmma_unet_sample(&self.eng, &self.kernels, &cam, cfg, seed, spp)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (a, b, widx, c, ws.height, ws.width)
+        } else if let Some(hw) = self.hwrt.as_mut() {
+            let _ = hw
+                .render_frame_hwrt(&cam, cfg, seed, 0, false)
+                .map_err(|e| PyRuntimeError::new_err(format!("hwrt capture frame: {e}")))?;
+            let (a, b, widx, c) = hw
+                .cu_ws
+                .capture_wmma_unet_buffers(&hw.cu_eng, &hw.cu_kernels, &cam, cfg, seed, spp)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (a, b, widx, c, hw.height, hw.width)
+        } else {
+            return Err(PyRuntimeError::new_err("No AAA workspace initialized"));
+        };
+        #[cfg(not(windows))]
+        let (pix24, aux16, warp_idx, gt, h, w) = {
+            let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace initialized"))?;
+            let (a, b, widx, c) = ws
+                .capture_wmma_unet_sample(&self.eng, &self.kernels, &cam, cfg, seed, spp)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (a, b, widx, c, ws.height, ws.width)
+        };
+        let a_in = pix24.into_pyarray(py).reshape([nlo_cuda::cuda_aaa_gi::NRW_IN_CH, h, w])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape pix24 failed: {e}")))?;
+        let a_aux = aux16.into_pyarray(py).reshape([16, h, w])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape aux16 failed: {e}")))?;
+        let a_w = warp_idx.into_pyarray(py).reshape([(h / 2).max(1), (w / 2).max(1)])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape warp_idx failed: {e}")))?;
+        let a_gt = gt.into_pyarray(py).reshape([h, w, 3])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape gt failed: {e}")))?;
+        Ok((a_in, a_aux, a_w, a_gt))
+    }
+
+    pub fn set_wmma2_unet_weights(&mut self, weights: PyReadonlyArray1<'_, f32>) -> PyResult<()> {
+        let sl = weights
+            .as_slice()
+            .map_err(|_| PyRuntimeError::new_err("weights must be contiguous 1D f32 array"))?;
+        if sl.len() != nlo_cuda::cuda_aaa_gi::NRW_TOTAL_PARAMS {
+            return Err(PyRuntimeError::new_err(format!(
+                "expected {} WMMA2 weights, got {}",
+                nlo_cuda::cuda_aaa_gi::NRW_TOTAL_PARAMS,
+                sl.len()
+            )));
+        }
+        self.wmma2_unet_weights = Some(sl.to_vec());
+        self.sync_offline_weights_if_loaded()
+    }
+
+    #[pyo3(signature = (seed=42))]
+    pub fn clear_wmma2_unet_weights(&mut self, seed: u64) -> PyResult<()> {
+        self.wmma2_unet_weights = None;
+        if let Some(ws) = self.ws.as_mut() {
+            ws.clear_wmma2_unet_weights(&self.eng, &self.kernels, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        }
+        #[cfg(windows)]
+        if let Some(hw) = self.hwrt.as_mut() {
+            hw.cu_ws
+                .clear_wmma2_unet_weights(&hw.cu_eng, &hw.cu_kernels, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        cam_pos,
+        look_at,
+        up=[0.0, 1.0, 0.0],
+        fov_deg=55.0,
+        gi_mode=16,
+        use_nrc=true,
+        dual_lobe=true,
+        train_steps=2,
+        train_rays=2048,
+        lr=0.014,
+        ema_decay=0.97,
+        seed=1,
+        spp=256
+    ))]
+    pub fn capture_wmma2_unet_sample<'py>(
+        &mut self,
+        py: Python<'py>,
+        cam_pos: [f32; 3],
+        look_at: [f32; 3],
+        up: [f32; 3],
+        fov_deg: f32,
+        gi_mode: usize,
+        use_nrc: bool,
+        dual_lobe: bool,
+        train_steps: usize,
+        train_rays: usize,
+        lr: f32,
+        ema_decay: f32,
+        seed: u64,
+        spp: usize,
+    ) -> PyResult<(
+        Bound<'py, PyArray3<f32>>,
+        Bound<'py, PyArray3<f32>>,
+        Bound<'py, PyArray2<i32>>,
+        Bound<'py, PyArray2<i32>>,
+        Bound<'py, PyArray2<i32>>,
+        Bound<'py, PyArray3<f32>>,
+    )> {
+        let cam = McCamera3D { pos: cam_pos, look_at, up, fov_deg };
+        let mut cfg = nlo_cuda::cuda_aaa_gi::AaaGiConfig::default();
+        cfg.gi_mode = gi_mode;
+        cfg.use_restir = false;
+        cfg.use_svgf = false;
+        cfg.use_nrc = use_nrc;
+        cfg.dual_lobe = dual_lobe;
+        cfg.train_steps = train_steps;
+        cfg.train_rays = train_rays;
+        cfg.lr = lr;
+        cfg.ema_decay = ema_decay;
+        cfg.profile_stages = false;
+        #[cfg(windows)]
+        let (pix24, aux39, warp_full, spec_warp_full, warp_h2, gt, h, w) = if let Some(ws) = self.ws.as_mut() {
+            let (a, b, wf, swf, wh2, c) = ws
+                .capture_wmma2_unet_sample(&self.eng, &self.kernels, &cam, cfg, seed, spp)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (a, b, wf, swf, wh2, c, ws.height, ws.width)
+        } else if let Some(hw) = self.hwrt.as_mut() {
+            let _ = hw
+                .render_frame_hwrt(&cam, cfg, seed, 0, false)
+                .map_err(|e| PyRuntimeError::new_err(format!("hwrt wmma2 capture frame: {e}")))?;
+            let (a, b, wf, swf, wh2, c) = hw
+                .cu_ws
+                .capture_wmma2_unet_buffers(&hw.cu_eng, &hw.cu_kernels, &cam, cfg, seed, spp)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (a, b, wf, swf, wh2, c, hw.height, hw.width)
+        } else {
+            return Err(PyRuntimeError::new_err("No AAA workspace initialized"));
+        };
+        #[cfg(not(windows))]
+        let (pix24, aux39, warp_full, spec_warp_full, warp_h2, gt, h, w) = {
+            let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace initialized"))?;
+            let (a, b, wf, swf, wh2, c) = ws
+                .capture_wmma2_unet_sample(&self.eng, &self.kernels, &cam, cfg, seed, spp)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (a, b, wf, swf, wh2, c, ws.height, ws.width)
+        };
+        let a_in = pix24.into_pyarray(py).reshape([nlo_cuda::cuda_aaa_gi::NRW_IN_CH, h, w])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape pix24 failed: {e}")))?;
+        let a_aux = aux39.into_pyarray(py).reshape([nlo_cuda::cuda_aaa_gi::NRW2_AUX_CH, h, w])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape aux39 failed: {e}")))?;
+        let a_wf = warp_full.into_pyarray(py).reshape([h, w])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape warp_full failed: {e}")))?;
+        let a_swf = spec_warp_full.into_pyarray(py).reshape([h, w])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape spec_warp_full failed: {e}")))?;
+        let a_wh2 = warp_h2.into_pyarray(py).reshape([(h / 2).max(1), (w / 2).max(1)])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape warp_h2 failed: {e}")))?;
+        let a_gt = gt.into_pyarray(py).reshape([h, w, 3])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape gt failed: {e}")))?;
+        Ok((a_in, a_aux, a_wf, a_swf, a_wh2, a_gt))
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (cam_pos, look_at, up=[0.0, 1.0, 0.0], fov_deg=55.0, spp=16, max_bounces=8, use_alias_table=true, seed=1))]
     pub fn render_pure_mc<'py>(
@@ -1928,6 +2445,135 @@ impl RustAaaGiEngine {
         Ok(d)
     }
 
+    pub fn set_kpcn_weights(&mut self, weights: PyReadonlyArray1<'_, f32>) -> PyResult<()> {
+        let sl = weights
+            .as_slice()
+            .map_err(|_| PyRuntimeError::new_err("weights must be contiguous 1D f32 array"))?;
+        if sl.len() != nlo_cuda::cuda_aaa_gi::KPCN_TOTAL_PARAMS {
+            return Err(PyRuntimeError::new_err(format!(
+                "expected {} KPCN weights, got {}",
+                nlo_cuda::cuda_aaa_gi::KPCN_TOTAL_PARAMS,
+                sl.len()
+            )));
+        }
+        self.kpcn_weights = Some(sl.to_vec());
+        self.sync_offline_weights_if_loaded()
+    }
+
+    #[pyo3(signature = (seed=42))]
+    pub fn clear_kpcn_weights(&mut self, seed: u64) -> PyResult<()> {
+        self.kpcn_weights = None;
+        if let Some(ws) = self.ws.as_mut() {
+            ws.clear_kpcn_weights(&self.eng, &self.kernels, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        }
+        #[cfg(windows)]
+        if let Some(hw) = self.hwrt.as_mut() {
+            hw.cu_ws
+                .clear_kpcn_weights(&hw.cu_eng, &hw.cu_kernels, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        }
+        Ok(())
+    }
+
+    pub fn run_kpcn_forward<'py>(
+        &mut self,
+        py: Python<'py>,
+        pix24_nchw: PyReadonlyArray3<'py, f32>,
+        h_prev_nchw: PyReadonlyArray3<'py, f32>,
+    ) -> PyResult<(Bound<'py, PyArray3<f32>>, Bound<'py, PyArray3<f32>>)> {
+        let pix = pix24_nchw.as_slice().map_err(|_| PyRuntimeError::new_err("pix24 must be contiguous f32"))?;
+        let hpv = h_prev_nchw.as_slice().map_err(|_| PyRuntimeError::new_err("h_prev must be contiguous f32"))?;
+        #[cfg(windows)]
+        let ((ctrl28, h_curr), h, w) = if let Some(ws) = self.ws.as_mut() {
+            (ws.run_kpcn_forward(&self.eng, &self.kernels, pix, hpv).map_err(PyRuntimeError::new_err)?, ws.height, ws.width)
+        } else if let Some(hw) = self.hwrt.as_mut() {
+            (hw.cu_ws.run_kpcn_forward(&hw.cu_eng, &hw.cu_kernels, pix, hpv).map_err(PyRuntimeError::new_err)?, hw.height, hw.width)
+        } else {
+            return Err(PyRuntimeError::new_err("No AAA workspace initialized"));
+        };
+        #[cfg(not(windows))]
+        let ((ctrl28, h_curr), h, w) = {
+            let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace initialized"))?;
+            (ws.run_kpcn_forward(&self.eng, &self.kernels, pix, hpv).map_err(PyRuntimeError::new_err)?, ws.height, ws.width)
+        };
+        let a_c = ctrl28.into_pyarray(py).reshape([nlo_cuda::cuda_aaa_gi::KPCN_OUT_CH, h, w])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape ctrl28: {e}")))?;
+        let a_h = h_curr.into_pyarray(py).reshape([nlo_cuda::cuda_aaa_gi::KPCN_H_CH, (h / 2).max(1), (w / 2).max(1)])
+            .map_err(|e| PyRuntimeError::new_err(format!("reshape h_curr: {e}")))?;
+        Ok((a_c, a_h))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        cam_pos, look_at, up=[0.0, 1.0, 0.0], fov_deg=55.0,
+        train_steps=4, train_rays=2048, lr=0.016, ema_decay=0.86,
+        seed=1, spp=256
+    ))]
+    pub fn capture_kpcn_sample<'py>(
+        &mut self,
+        py: Python<'py>,
+        cam_pos: [f32; 3],
+        look_at: [f32; 3],
+        up: [f32; 3],
+        fov_deg: f32,
+        train_steps: usize,
+        train_rays: usize,
+        lr: f32,
+        ema_decay: f32,
+        seed: u64,
+        spp: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let cam = McCamera3D { pos: cam_pos, look_at, up, fov_deg };
+        let mut cfg = nlo_cuda::cuda_aaa_gi::AaaGiConfig::default();
+        cfg.gi_mode = 19;
+        cfg.use_restir = true;
+        cfg.use_svgf = true;
+        cfg.use_nrc = true;
+        cfg.dual_lobe = true;
+        cfg.use_shadow_head = false;
+        cfg.train_steps = train_steps;
+        cfg.train_rays = train_rays;
+        cfg.lr = lr;
+        cfg.ema_decay = ema_decay;
+        cfg.profile_stages = false;
+        #[cfg(windows)]
+        let (tup, h, w) = if let Some(ws) = self.ws.as_mut() {
+            let t = ws.capture_kpcn_sample(&self.eng, &self.kernels, &cam, cfg, seed, spp).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (t, ws.height, ws.width)
+        } else if let Some(hw) = self.hwrt.as_mut() {
+            let t = hw.cu_ws.capture_kpcn_sample(&hw.cu_eng, &hw.cu_kernels, &cam, cfg, seed, spp).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (t, hw.height, hw.width)
+        } else {
+            return Err(PyRuntimeError::new_err("No AAA workspace initialized"));
+        };
+        #[cfg(not(windows))]
+        let (tup, h, w) = {
+            let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace initialized"))?;
+            let t = ws.capture_kpcn_sample(&self.eng, &self.kernels, &cam, cfg, seed, spp).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+            (t, ws.height, ws.width)
+        };
+        let (diff_cur, spec_cur, dir_cur, vol, pos_t, norm_r, diff_alb, spec_alb, emit, mat_id, spec_hit_t, warp_d, warp_s, warp_h2, gt_hdr) = tup;
+        let (h2, w2) = ((h / 2).max(1), (w / 2).max(1));
+        let d = PyDict::new(py);
+        d.set_item("diff_cur", diff_cur.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("spec_cur", spec_cur.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("dir_cur", dir_cur.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("vol", vol.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("pos_t", pos_t.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("norm_r", norm_r.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("diff_alb", diff_alb.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("spec_alb", spec_alb.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("emit", emit.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("mat_id", mat_id.into_pyarray(py).reshape([h, w]).unwrap())?;
+        d.set_item("spec_hit_t", spec_hit_t.into_pyarray(py).reshape([h, w]).unwrap())?;
+        d.set_item("warp_d", warp_d.into_pyarray(py).reshape([h, w]).unwrap())?;
+        d.set_item("warp_s", warp_s.into_pyarray(py).reshape([h, w]).unwrap())?;
+        d.set_item("warp_h2", warp_h2.into_pyarray(py).reshape([h2, w2]).unwrap())?;
+        d.set_item("gt_hdr", gt_hdr.into_pyarray(py).reshape([h, w, 3]).unwrap())?;
+        Ok(d)
+    }
+
     pub fn verify_vk_zero_copy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let sc = self.cur_scene.as_ref().ok_or_else(|| PyRuntimeError::new_err("No AAA scene loaded"))?;
         #[cfg(windows)]
@@ -1952,6 +2598,108 @@ impl RustAaaGiEngine {
         d.set_item("max_channel_diff_u8", res.max_channel_diff_u8)?;
         d.set_item("mean_channel_diff_u8", res.mean_channel_diff_u8)?;
         d.set_item("non_zero_pixels", res.non_zero_pixels)?;
+        Ok(d)
+    }
+
+    pub fn read_exp033a_pred_split<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        #[cfg(windows)]
+        let (tup, h, w) = if let Some(ws) = self.ws.as_ref() {
+            (ws.read_exp033a_pred_split(&self.eng).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?, ws.height, ws.width)
+        } else if let Some(hw) = self.hwrt.as_ref() {
+            (hw.cu_ws.read_exp033a_pred_split(&hw.cu_eng).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?, hw.height, hw.width)
+        } else {
+            return Err(PyRuntimeError::new_err("No AAA workspace initialized"));
+        };
+        #[cfg(not(windows))]
+        let (tup, h, w) = {
+            let ws = self.ws.as_ref().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace initialized"))?;
+            (ws.read_exp033a_pred_split(&self.eng).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?, ws.height, ws.width)
+        };
+        let (dd, ds, dr, drc, src, drr, vol, pos_t, norm_r, diff_alb, spec_alb, emit, mat_id, dru, sru) = tup;
+        let d = PyDict::new(py);
+        d.set_item("diff_denoised", dd.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("spec_denoised", ds.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("dir_denoised", dr.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("diff_raw_clean", drc.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("spec_raw_clean", src.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("dir_raw", drr.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("vol", vol.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("pos_t", pos_t.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("norm_r", norm_r.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("diff_alb", diff_alb.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("spec_alb", spec_alb.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("emit", emit.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("mat_id", mat_id.into_pyarray(py).reshape([h, w]).unwrap())?;
+        d.set_item("diff_raw_unclamped", dru.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("spec_raw_unclamped", sru.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        Ok(d)
+    }
+
+    pub fn read_exp034c_kpcn_diag<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        #[cfg(windows)]
+        let (tup, h, w) = if let Some(ws) = self.ws.as_ref() {
+            (ws.read_exp034c_kpcn_diag(&self.eng).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?, ws.height, ws.width)
+        } else if let Some(hw) = self.hwrt.as_ref() {
+            (hw.cu_ws.read_exp034c_kpcn_diag(&hw.cu_eng).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?, hw.height, hw.width)
+        } else {
+            return Err(PyRuntimeError::new_err("No AAA workspace initialized"));
+        };
+        #[cfg(not(windows))]
+        let (tup, h, w) = {
+            let ws = self.ws.as_ref().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace initialized"))?;
+            (ws.read_exp034c_kpcn_diag(&self.eng).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?, ws.height, ws.width)
+        };
+        let (mh, mpw, dpw, spw, v5d, v5s) = tup;
+        let d = PyDict::new(py);
+        d.set_item("meta_hist", mh.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("meta_prev_w", mpw.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("diff_prev_w", dpw.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("spec_prev_w", spw.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("v5_diff_pred", v5d.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        d.set_item("v5_spec_pred", v5s.into_pyarray(py).reshape([h, w, 4]).unwrap())?;
+        Ok(d)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        cam_pos, look_at, up=[0.0, 1.0, 0.0], fov_deg=55.0,
+        spp=512, max_bounces=6, use_alias_table=true, seed=1
+    ))]
+    pub fn render_pure_mc_decomp<'py>(
+        &mut self,
+        py: Python<'py>,
+        cam_pos: [f32; 3],
+        look_at: [f32; 3],
+        up: [f32; 3],
+        fov_deg: f32,
+        spp: usize,
+        max_bounces: usize,
+        use_alias_table: bool,
+        seed: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let cam = McCamera3D { pos: cam_pos, look_at, up, fov_deg };
+        #[cfg(windows)]
+        let (tup, h, w) = if let Some(ws) = self.ws.as_mut() {
+            (ws.render_pure_mc_decomp(&self.eng, &self.kernels, &cam, spp, max_bounces, use_alias_table, seed).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?, ws.height, ws.width)
+        } else if let Some(hw) = self.hwrt.as_mut() {
+            (hw.cu_ws.render_pure_mc_decomp(&hw.cu_eng, &hw.cu_kernels, &cam, spp, max_bounces, use_alias_table, seed).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?, hw.height, hw.width)
+        } else {
+            return Err(PyRuntimeError::new_err("No AAA workspace initialized"));
+        };
+        #[cfg(not(windows))]
+        let (tup, h, w) = {
+            let ws = self.ws.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace initialized"))?;
+            (ws.render_pure_mc_decomp(&self.eng, &self.kernels, &cam, spp, max_bounces, use_alias_table, seed).map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?, ws.height, ws.width)
+        };
+        let (dd, ds, id, is_v, ev, pa, pn) = tup;
+        let d = PyDict::new(py);
+        d.set_item("dir_diff", dd.into_pyarray(py).reshape([h, w, 3]).unwrap())?;
+        d.set_item("dir_spec", ds.into_pyarray(py).reshape([h, w, 3]).unwrap())?;
+        d.set_item("ind_diff", id.into_pyarray(py).reshape([h, w, 3]).unwrap())?;
+        d.set_item("ind_spec", is_v.into_pyarray(py).reshape([h, w, 3]).unwrap())?;
+        d.set_item("emit_vol", ev.into_pyarray(py).reshape([h, w, 3]).unwrap())?;
+        d.set_item("prim_alb", pa.into_pyarray(py).reshape([h, w, 3]).unwrap())?;
+        d.set_item("prim_norm", pn.into_pyarray(py).reshape([h, w, 3]).unwrap())?;
         Ok(d)
     }
 }

@@ -1080,6 +1080,10 @@ pub enum AaaSceneFamily {
     CrytekSponza = 5,
     BunnyTeapotGallery = 6,
     BotanicalAtrium = 7,
+    NordicFoundry = 8,
+    SyntheticTrainRoom = 9,
+    CathedralVault = 10,
+    SyntheticTrainWorld = 11,
 }
 
 impl AaaSceneFamily {
@@ -1097,6 +1101,16 @@ impl AaaSceneFamily {
                 Some(Self::BunnyTeapotGallery)
             }
             "botanicalatrium" | "botanical_atrium" | "atrium" => Some(Self::BotanicalAtrium),
+            "nordicfoundry" | "nordic_foundry" | "foundry" => Some(Self::NordicFoundry),
+            "synthetictrainroom" | "synthetic_train_room" | "synthetic_train" | "synth" => {
+                Some(Self::SyntheticTrainRoom)
+            }
+            "cathedralvault" | "cathedral_vault" | "cathedral" | "vault" => {
+                Some(Self::CathedralVault)
+            }
+            "synthetictrainworld" | "synthetic_train_world" | "synth_world" => {
+                Some(Self::SyntheticTrainWorld)
+            }
             _ => None,
         }
     }
@@ -1111,6 +1125,10 @@ impl AaaSceneFamily {
             Self::CrytekSponza => "CrytekSponza",
             Self::BunnyTeapotGallery => "BunnyTeapotGallery",
             Self::BotanicalAtrium => "BotanicalAtrium",
+            Self::NordicFoundry => "NordicFoundry",
+            Self::SyntheticTrainRoom => "SyntheticTrainRoom",
+            Self::CathedralVault => "CathedralVault",
+            Self::SyntheticTrainWorld => "SyntheticTrainWorld",
         }
     }
 }
@@ -2248,7 +2266,591 @@ impl TlasScene {
                     .expect("Stanford Bunny / Utah Teapot assets missing; run scripts/download_benchmarks.py")
             }
             AaaSceneFamily::BotanicalAtrium => Self::build_botanical_atrium(seed),
+            AaaSceneFamily::NordicFoundry => Self::build_nordic_foundry(seed),
+            AaaSceneFamily::SyntheticTrainRoom => Self::build_synthetic_train_room(seed),
+            AaaSceneFamily::CathedralVault => Self::build_cathedral_vault(seed),
+            AaaSceneFamily::SyntheticTrainWorld => Self::build_synthetic_train_world(seed),
         }
+    }
+
+    /// Scene 9 (`exp_025` never-tuned 10th held-out family): `CathedralVault`
+    /// Gothic stone nave with tall ribbed vault arches, lancet ruby/emerald/amber glow bays,
+    /// sunlit clerestory tracery beams, wet dark marble aisle floor, thin choir screen,
+    /// gilded altar torus knot, and mirror/brass reliquary spheres.
+    fn build_cathedral_vault(seed: u64) -> Self {
+        let mut rng = SimpleRng::new(seed ^ 0xCA74_0010);
+        let atlas = PbrTextureAtlas::default_atlas();
+        let sun_az = -0.35 + rng.range(-0.24, 0.24);
+        let sun_el = 0.72 + rng.range(-0.14, 0.16);
+        let mut env = env_daylight();
+        env.sun_dir = v3_norm([sun_az.sin() * sun_el.cos(), sun_el.sin(), sun_az.cos() * sun_el.cos()]);
+        env.sun_rad = [220.0, 190.0, 150.0];
+        env.sun_cos_half = 0.9984;
+        env.sky_horizon = [0.46, 0.56, 0.74];
+        env.sky_zenith = [0.10, 0.22, 0.50];
+        env.fog_sigma_t = 0.0045;
+        env.fog_sigma_s = [0.0034, 0.0037, 0.0039];
+
+        let materials = vec![
+            AaaMaterial::textured(TEX_WET_OBSIDIAN_TILE, [0.24, 0.25, 0.28], 1.25, 0.095, 0.90, 0.58), // 0 polished nave floor
+            AaaMaterial::textured(TEX_CARVED_LIMESTONE, [0.64, 0.60, 0.54], 1.1, 0.86, 1.0, 0.12),   // 1 limestone walls & vaults
+            AaaMaterial::textured(TEX_TRAVERTINE_MARBLE, [0.76, 0.72, 0.66], 1.0, 0.65, 0.92, 0.22),  // 2 choir screen & altar plinth
+            AaaMaterial::metallic_textured(TEX_BRUSHED_BRASS, [0.88, 0.68, 0.28], 1.3, 0.18, 0.92, 0.92), // 3 gilded bronze knot
+            AaaMaterial::glossy_metal([0.92, 0.95, 0.98], 0.04, 0.96),                                 // 4 chrome reliquary
+            AaaMaterial::emissive([22.0, 7.5, 5.5]),   // 5 ruby stained lancet
+            AaaMaterial::emissive([5.5, 19.0, 12.0]),  // 6 emerald stained lancet
+            AaaMaterial::emissive([24.0, 16.5, 6.5]),  // 7 amber candle chandelier
+        ];
+
+        let mut shell_tris = Vec::new();
+        // Nave floor + side walls + apse back wall
+        push_box_uv(&mut shell_tris, [-6.5, -0.3, -15.5], [6.5, 0.0, 7.5], 0, 0.45);
+        push_box_uv(&mut shell_tris, [-6.5, 0.0, -15.5], [6.5, 9.2, -15.0], 1, 0.50);
+        push_box_uv(&mut shell_tris, [-6.5, 0.0, -15.5], [-6.1, 9.2, 7.5], 1, 0.50);
+        push_box_uv(&mut shell_tris, [6.1, 0.0, -15.5], [6.5, 9.2, 7.5], 1, 0.50);
+        // Slanted clerestory vault ribs with sunlit apertures
+        push_box_uv(&mut shell_tris, [-6.5, 8.8, -15.5], [-1.8, 9.3, 7.5], 1, 0.45);
+        push_box_uv(&mut shell_tris, [1.8, 8.8, -15.5], [6.5, 9.3, 7.5], 1, 0.45);
+        for z_rib in [-12.5f32, -8.5, -4.5, -0.5, 3.5] {
+            push_box_uv(&mut shell_tris, [-6.2, 7.6, z_rib - 0.25], [6.2, 8.85, z_rib + 0.25], 1, 0.45);
+            // Side lancet stained lights
+            let lmat = if ((z_rib as i32) & 2) == 0 { 5 } else { 6 };
+            push_box_uv(&mut shell_tris, [-6.08, 2.2, z_rib - 0.6], [-5.96, 5.4, z_rib + 0.6], lmat, 1.0);
+            push_box_uv(&mut shell_tris, [5.96, 2.2, z_rib - 0.6], [6.08, 5.4, z_rib + 0.6], lmat, 1.0);
+        }
+        // Thin 6cm choir screen & altar plinth + overhead amber sanctuary ring
+        push_box_uv(&mut shell_tris, [-2.4, 0.0, -5.8], [-0.45, 2.5, -5.74], 2, 0.65);
+        push_box_uv(&mut shell_tris, [-1.4, 0.0, -11.4], [1.4, 1.15, -9.6], 2, 0.6);
+        push_box_uv(&mut shell_tris, [-0.55, 1.15, -10.8], [0.55, 1.42, -10.1], 7, 1.0);
+        let blas_shell = BlasMesh::build("cath_shell", shell_tris);
+
+        let mut col_tris = Vec::new();
+        push_fluted_column(&mut col_tris, 0.34, 7.8, 16, 8, 12, 1);
+        let blas_col = BlasMesh::build("cath_col", col_tris);
+
+        let mut knot_tris = Vec::new();
+        push_torus_knot_mesh(&mut knot_tris, 0.64, 0.20, 64, 16, 3);
+        let blas_knot = BlasMesh::build("cath_knot", knot_tris);
+
+        let mut sph_tris = Vec::new();
+        push_uv_sphere(&mut sph_tris, [0.0, 0.0, 0.0], 0.65, 22, 34, 4);
+        let blas_sph = BlasMesh::build("cath_sph", sph_tris);
+
+        let mut lamp_tris = Vec::new();
+        push_uv_sphere(&mut lamp_tris, [0.0, 0.0, 0.0], 0.38, 14, 20, 7);
+        let blas_lamp = BlasMesh::build("cath_lamp", lamp_tris);
+
+        let blases = vec![blas_shell, blas_col, blas_knot, blas_sph, blas_lamp];
+        let mut instances = Vec::new();
+        let mut iid = 0u32;
+        instances.push(TlasInstance::new(0, affine_identity(), NO_MAT_OVERRIDE, iid));
+        iid += 1;
+        for &z_c in &[-12.5f32, -8.5, -4.5, -0.5, 3.5] {
+            instances.push(TlasInstance::new(1, affine_trs([-3.6, 0.0, z_c], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+            iid += 1;
+            instances.push(TlasInstance::new(1, affine_trs([3.6, 0.0, z_c], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+            iid += 1;
+        }
+        let knot_idx = instances.len();
+        instances.push(TlasInstance::new(2, affine_trs([0.25, 2.35, -7.8], 0.0, rng.range(0.0, 3.14), 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+        iid += 1;
+        instances.push(TlasInstance::new(3, affine_trs([-1.95, 0.65, -7.2], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+        iid += 1;
+        instances.push(TlasInstance::new(3, affine_trs([2.15, 0.65, -8.6], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+        iid += 1;
+        let lamp_idx = instances.len();
+        instances.push(TlasInstance::new(4, affine_trs([0.0, 5.4, -7.2], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+
+        let mut scene = Self {
+            family: AaaSceneFamily::CathedralVault,
+            blases,
+            instances,
+            materials,
+            atlas,
+            env,
+            default_cam_pos: [rng.range(-0.45, 0.45), 2.35, 5.45],
+            default_cam_look: [0.0, 1.85, -8.8],
+            default_fov_deg: 56.0,
+            skinned_blas_id: None,
+            hero_instance_id: None,
+            dynamic_light_instances: vec![lamp_idx],
+            dynamic_prop_instances: vec![knot_idx],
+        };
+        let t0 = rng.range(0.0, 6.28);
+        scene.animate(t0);
+        scene.snapshot_prev_transforms();
+        scene
+    }
+
+    /// Multi-archetype disjoint synthetic world generator (`exp_025` offline dataset only).
+    /// `seed % 4` varies across 4 architectural archetypes (atrium courtyard, glossy neon strip corridor,
+    /// multi-partition gallery, vaulted skylight hall) with zero shared constants with test families.
+    fn build_synthetic_train_world(seed: u64) -> Self {
+        let mut rng = SimpleRng::new(seed ^ 0x5EED_9025_1122_3344);
+        let archetype = (seed % 4) as u32;
+        let atlas = PbrTextureAtlas::default_atlas();
+
+        let has_sun = match archetype {
+            0 | 3 => true,
+            1 => rng.range(0.0, 1.0) > 0.72,
+            _ => rng.range(0.0, 1.0) > 0.30,
+        };
+        let sun_az = rng.range(-2.8, 2.8);
+        let sun_el = rng.range(0.35, 1.32);
+        let mut env = env_daylight();
+        env.sun_dir = v3_norm([sun_az.sin() * sun_el.cos(), sun_el.sin(), sun_az.cos() * sun_el.cos()]);
+        if has_sun {
+            let w = rng.range(0.7, 1.3);
+            env.sun_rad = [rng.range(165.0, 265.0) * w, rng.range(155.0, 225.0), rng.range(120.0, 195.0) / w];
+        } else {
+            env.sun_rad = [0.0, 0.0, 0.0];
+        }
+        env.sun_cos_half = rng.range(0.9972, 0.9990);
+        env.sky_horizon = [rng.range(0.24, 0.56), rng.range(0.32, 0.62), rng.range(0.42, 0.78)];
+        env.sky_zenith = [rng.range(0.05, 0.20), rng.range(0.12, 0.32), rng.range(0.34, 0.64)];
+        env.fog_sigma_t = rng.range(0.001, 0.0075);
+        env.fog_sigma_s = [env.fog_sigma_t * 0.74; 3];
+
+        let tex_choices = [
+            TEX_TRAVERTINE_MARBLE, TEX_TERRACOTTA_BRICK, TEX_OAK_PLANKS,
+            TEX_BRUSHED_BRASS, TEX_WET_OBSIDIAN_TILE, TEX_CARVED_LIMESTONE, TEX_CARBON_HEX,
+        ];
+        let rc = |r: &mut SimpleRng, lo: f32, hi: f32| [r.range(lo, hi), r.range(lo, hi), r.range(lo, hi)];
+        let floor_tex = if archetype == 1 { TEX_WET_OBSIDIAN_TILE } else { tex_choices[rng.next_u32() as usize % tex_choices.len()] };
+        let wall_tex1 = if archetype == 1 { TEX_CARBON_HEX } else { tex_choices[rng.next_u32() as usize % tex_choices.len()] };
+        let wall_tex2 = tex_choices[rng.next_u32() as usize % tex_choices.len()];
+        let floor_rough = if archetype == 1 { rng.range(0.06, 0.22) } else { rng.range(0.09, 0.88) };
+        let floor_sf = if archetype == 1 { rng.range(0.55, 0.92) } else { rng.range(0.08, 0.78) };
+
+        let saturated_emit = (archetype == 1) || (rng.range(0.0, 1.0) < 0.40);
+        let (em0, em1) = if saturated_emit {
+            let palettes = [
+                ([0.25, 24.0, 28.0], [28.0, 0.35, 26.0]),
+                ([32.0, 10.0, 1.2], [2.0, 16.0, 30.0]),
+                ([1.5, 28.0, 6.0], [28.0, 2.0, 12.0]),
+                ([24.0, 20.0, 8.0], [4.0, 18.0, 32.0]),
+            ];
+            let p = palettes[(rng.next_u32() as usize) % palettes.len()];
+            let sc0 = rng.range(0.65, 1.35);
+            let sc1 = rng.range(0.65, 1.35);
+            (
+                [p.0[0] * sc0, p.0[1] * sc0, p.0[2] * sc0],
+                [p.1[0] * sc1, p.1[1] * sc1, p.1[2] * sc1],
+            )
+        } else {
+            (
+                [rng.range(6.0, 32.0), rng.range(4.0, 26.0), rng.range(4.0, 32.0)],
+                [rng.range(4.0, 28.0), rng.range(6.0, 32.0), rng.range(6.0, 32.0)],
+            )
+        };
+        let materials = vec![
+            AaaMaterial::textured(floor_tex, rc(&mut rng, 0.22, 0.86), rng.range(0.9, 1.4), floor_rough, 0.88, floor_sf),
+            AaaMaterial::textured(wall_tex1, rc(&mut rng, 0.22, 0.86), 1.0, rng.range(0.30, 0.96), 0.95, rng.range(0.06, 0.60)),
+            AaaMaterial::textured(wall_tex2, rc(&mut rng, 0.22, 0.86), 1.0, rng.range(0.45, 0.98), 0.96, rng.range(0.05, 0.50)),
+            AaaMaterial::metallic_textured(TEX_BRUSHED_BRASS, rc(&mut rng, 0.45, 0.94), 1.25, rng.range(0.14, 0.55), 0.92, 0.88),
+            AaaMaterial::glossy_metal([0.92, 0.95, 0.98], rng.range(0.025, 0.14), 0.95),
+            AaaMaterial::emissive(em0),
+            AaaMaterial::emissive(em1),
+        ];
+
+        let rx = match archetype {
+            1 => rng.range(3.6, 5.2),
+            0 | 3 => rng.range(6.2, 9.4),
+            _ => rng.range(5.0, 7.6),
+        };
+        let ry = match archetype {
+            3 => rng.range(7.2, 9.8),
+            1 => rng.range(3.8, 5.2),
+            _ => rng.range(4.6, 7.6),
+        };
+        let z_back = if archetype == 1 || archetype == 3 { -rng.range(12.0, 18.0) } else { -rng.range(8.5, 13.5) };
+        let z_front = rng.range(5.0, 8.0);
+
+        let mut shell_tris = Vec::new();
+        push_box_uv(&mut shell_tris, [-rx, -0.3, z_back], [rx, 0.0, z_front], 0, 0.45);
+        push_box_uv(&mut shell_tris, [-rx, 0.0, z_back], [rx, ry, z_back + 0.4], 1, 0.48);
+        push_box_uv(&mut shell_tris, [-rx, 0.0, z_back], [-rx + 0.38, ry, z_front], 1, 0.48);
+        push_box_uv(&mut shell_tris, [rx - 0.38, 0.0, z_back], [rx, ry, z_front], 2, 0.48);
+
+        // Archetype-specific roof slats / skylight / corridor ribs
+        if archetype == 0 || archetype == 3 {
+            let slat_gap = rng.range(1.4, 2.8);
+            push_box_uv(&mut shell_tris, [-rx, ry - 0.3, z_back], [-slat_gap, ry + 0.15, z_front], 1, 0.45);
+            push_box_uv(&mut shell_tris, [slat_gap, ry - 0.3, z_back], [rx, ry + 0.15, z_front], 2, 0.45);
+            let n_louvers = 3 + (rng.next_u32() % 4);
+            let span = z_front - z_back;
+            for li in 0..n_louvers {
+                let z0 = z_back + (li as f32 + 0.5) * span / (n_louvers as f32);
+                push_box_uv(&mut shell_tris, [-slat_gap, ry - 0.55, z0 - 0.25], [slat_gap, ry - 0.15, z0 + 0.25], 1, 0.5);
+            }
+        } else {
+            push_box_uv(&mut shell_tris, [-rx, ry - 0.3, z_back], [rx, ry + 0.15, z_front], 1, 0.45);
+        }
+
+        // Neon strips (archetype 1) or room dividers / ceiling panels
+        if archetype == 1 {
+            let n_strips = 4 + (rng.next_u32() % 4);
+            for si in 0..n_strips {
+                let zs = z_back + 1.5 + (si as f32) * ((z_front - z_back - 3.0) / (n_strips as f32));
+                let lmat = if si % 2 == 0 { 5 } else { 6 };
+                push_box_uv(&mut shell_tris, [-rx + 0.39, 0.5, zs - 0.10], [-rx + 0.47, ry - 0.5, zs + 0.10], lmat, 1.0);
+                push_box_uv(&mut shell_tris, [rx - 0.47, 0.5, zs - 0.10], [rx - 0.39, ry - 0.5, zs + 0.10], 6 - (si % 2), 1.0);
+                push_box_uv(&mut shell_tris, [-rx * 0.55, ry - 0.42, zs - 0.10], [rx * 0.55, ry - 0.32, zs + 0.10], lmat, 1.0);
+            }
+        } else {
+            let n_baffles = 1 + (rng.next_u32() % 3);
+            for _ in 0..n_baffles {
+                let bx = rng.range(-rx * 0.55, rx * 0.55);
+                let bz = rng.range(z_back + 2.0, -0.5);
+                let bw = rng.range(0.06, 0.25);
+                let bh = rng.range(1.8, ry * 0.68);
+                let bd = rng.range(1.4, 3.2);
+                push_box_uv(&mut shell_tris, [bx, 0.0, bz], [bx + bw, bh, bz + bd], 2, 0.65);
+            }
+            let n_lights = 3 + (rng.next_u32() % 4);
+            for li in 0..n_lights {
+                let lx = rng.range(-rx * 0.65, rx * 0.65);
+                let ly = rng.range(ry * 0.55, ry - 0.45);
+                let lz = rng.range(z_back + 1.2, 1.8);
+                push_box_uv(&mut shell_tris, [lx - 0.48, ly - 0.12, lz - 0.48], [lx + 0.48, ly + 0.12, lz + 0.48], if li % 2 == 0 { 5 } else { 6 }, 1.0);
+            }
+        }
+        let blas_shell = BlasMesh::build("world_shell", shell_tris);
+
+        let mut pil_tris = Vec::new();
+        push_fluted_column(&mut pil_tris, rng.range(0.20, 0.36), ry - 0.35, 14, 6, 8, 3);
+        let blas_pil = BlasMesh::build("world_pil", pil_tris);
+
+        let mut sph_tris = Vec::new();
+        push_uv_sphere(&mut sph_tris, [0.0, 0.0, 0.0], rng.range(0.45, 0.85), 18, 28, 4);
+        let blas_sph = BlasMesh::build("world_sph", sph_tris);
+
+        let mut knot_tris = Vec::new();
+        push_torus_knot_mesh(&mut knot_tris, rng.range(0.42, 0.72), 0.16, 48, 14, 3);
+        let blas_knot = BlasMesh::build("world_knot", knot_tris);
+
+        let mut lamp_tris = Vec::new();
+        push_uv_sphere(&mut lamp_tris, [0.0, 0.0, 0.0], 0.28, 12, 18, 5);
+        let blas_lamp = BlasMesh::build("world_lamp", lamp_tris);
+
+        let blases = vec![blas_shell, blas_pil, blas_sph, blas_knot, blas_lamp];
+        let mut instances = Vec::new();
+        let mut iid = 0u32;
+        instances.push(TlasInstance::new(0, affine_identity(), NO_MAT_OVERRIDE, iid));
+        iid += 1;
+        let n_cols = 2 + (rng.next_u32() % 5);
+        for ci in 0..n_cols {
+            let cz = z_back + 1.8 + (ci as f32) * ((z_front - z_back - 3.6) / (n_cols.max(1) as f32));
+            let cx = if ci % 2 == 0 { -rx * rng.range(0.45, 0.65) } else { rx * rng.range(0.45, 0.65) };
+            instances.push(TlasInstance::new(1, affine_trs([cx, 0.0, cz], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+            iid += 1;
+        }
+        instances.push(TlasInstance::new(2, affine_trs([rng.range(-rx * 0.45, rx * 0.45), 0.70, rng.range(z_back + 2.5, -0.5)], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+        iid += 1;
+        instances.push(TlasInstance::new(2, affine_trs([rng.range(-rx * 0.45, rx * 0.45), 0.70, rng.range(z_back + 3.0, 0.5)], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+        iid += 1;
+        let knot_idx = instances.len();
+        instances.push(TlasInstance::new(3, affine_trs([rng.range(-1.6, 1.6), rng.range(1.4, 2.6), rng.range(z_back * 0.6, -1.5)], rng.range(0.0, 1.5), rng.range(0.0, 1.5), 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+        iid += 1;
+        let lamp_idx = instances.len();
+        instances.push(TlasInstance::new(4, affine_trs([0.0, ry * 0.62, z_back * 0.45], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+
+        let mut scene = Self {
+            family: AaaSceneFamily::SyntheticTrainWorld,
+            blases,
+            instances,
+            materials,
+            atlas,
+            env,
+            default_cam_pos: [rng.range(-rx * 0.35, rx * 0.35), rng.range(1.3, ry * 0.48), rng.range(2.2, z_front - 0.8)],
+            default_cam_look: [rng.range(-1.4, 1.4), rng.range(0.9, ry * 0.42), z_back * 0.58],
+            default_fov_deg: rng.range(48.0, 62.0),
+            skinned_blas_id: None,
+            hero_instance_id: None,
+            dynamic_light_instances: vec![lamp_idx],
+            dynamic_prop_instances: vec![knot_idx],
+        };
+        let t0 = rng.range(0.0, 6.28);
+        scene.animate(t0);
+        scene.snapshot_prev_transforms();
+        scene
+    }
+
+    /// Scene 8 (`exp_024` never-tuned 9th held-out family): `NordicFoundry`
+    /// Clerestory timber-and-steel foundry hall with recessed molten-orange crucible bay,
+    /// overhead steel crane beams, thin 6 cm safety blast partition, wet oil-slicked floor apron,
+    /// brushed copper ingot stack, and angled north-light clerestory windows.
+    fn build_nordic_foundry(seed: u64) -> Self {
+        let mut rng = SimpleRng::new(seed ^ 0x4E0F_0008);
+        let atlas = PbrTextureAtlas::default_atlas();
+        let sun_az = -0.78 + rng.range(-0.24, 0.24);
+        let sun_el = 0.62 + rng.range(-0.10, 0.14);
+        let mut env = env_daylight();
+        env.sun_dir = v3_norm([sun_az.sin() * sun_el.cos(), sun_el.sin(), sun_az.cos() * sun_el.cos()]);
+        env.sun_rad = [195.0, 205.0, 225.0];
+        env.sun_cos_half = 0.9984;
+        env.sky_horizon = [0.46, 0.54, 0.66];
+        env.sky_zenith = [0.14, 0.24, 0.48];
+        env.fog_sigma_t = 0.0065;
+        env.fog_sigma_s = [0.0048, 0.0048, 0.0052];
+
+        let materials = vec![
+            AaaMaterial::textured(TEX_WET_OBSIDIAN_TILE, [0.48, 0.50, 0.53], 1.2, 0.62, 0.42, 0.66), // 0 wet oil-slicked floor
+            AaaMaterial::textured(TEX_OAK_PLANKS, [0.56, 0.44, 0.34], 1.2, 0.86, 0.90, 0.12),        // 1 Nordic timber cladding
+            AaaMaterial::metallic_textured(TEX_CARBON_HEX, [0.30, 0.33, 0.37], 1.1, 0.68, 0.72, 0.90), // 2 steel crane / I-beams
+            AaaMaterial::textured(TEX_CARVED_LIMESTONE, [0.58, 0.57, 0.55], 1.0, 0.92, 0.95, 0.08), // 3 concrete bunker & 6cm baffle
+            AaaMaterial::metallic_textured(TEX_BRUSHED_BRASS, [0.88, 0.60, 0.42], 1.3, 0.68, 0.78, 0.85), // 4 copper ingot cylinders
+            AaaMaterial::glossy_metal([0.90, 0.94, 0.98], 0.04, 0.96),                             // 5 chrome gauge / inspection mirror
+            AaaMaterial::emissive([28.0, 9.5, 2.8]),                                               // 6 molten crucible core
+            AaaMaterial::emissive([4.2, 10.5, 19.0]),                                              // 7 cool industrial work strip
+        ];
+
+        let mut shell_tris = Vec::new();
+        // Hall floor + back wall + side walls with high clerestory slot
+        push_box_uv(&mut shell_tris, [-8.2, -0.25, -11.0], [8.2, 0.0, 7.5], 0, 0.45);
+        push_box_uv(&mut shell_tris, [-8.2, 0.0, -11.0], [8.2, 7.6, -10.6], 3, 0.40);
+        push_box_uv(&mut shell_tris, [-8.2, 0.0, -11.0], [-7.8, 4.4, 7.5], 1, 0.50);
+        push_box_uv(&mut shell_tris, [-8.2, 6.2, -11.0], [-7.8, 7.6, 7.5], 1, 0.50); // left clerestory window [4.4..6.2]
+        push_box_uv(&mut shell_tris, [7.8, 0.0, -11.0], [8.2, 7.6, 7.5], 1, 0.50);
+        push_box_uv(&mut shell_tris, [-8.2, 7.3, -11.0], [8.2, 7.6, 7.5], 2, 0.40);
+        // Overhead crane bridge beams casting strong cross-room shadows
+        for k in 0..4 {
+            let z = -8.2 + k as f32 * 3.4;
+            push_box_uv(&mut shell_tris, [-7.8, 5.25, z - 0.22], [7.8, 5.75, z + 0.22], 2, 0.65);
+        }
+        // Thin 6 cm concrete safety baffle dividing crucible glow from right inspection aisle
+        let b_shift = rng.range(-0.35, 0.35);
+        push_box_uv(&mut shell_tris, [1.35 + b_shift, 0.0, -7.2], [1.41 + b_shift, 2.85, -2.0], 3, 0.70);
+        // Crucible hearth alcove on back-left + molten emitter
+        push_box_uv(&mut shell_tris, [-5.4, 0.0, -9.8], [-2.2, 1.15, -7.4], 3, 0.60);
+        push_box_uv(&mut shell_tris, [-4.3, 1.15, -9.1], [-3.3, 1.55, -8.1], 6, 1.0);
+        // Right cool work-bay strip under overhang
+        push_box_uv(&mut shell_tris, [6.8, 3.05, -6.2], [7.7, 3.22, -2.2], 7, 1.0);
+        let blas_shell = BlasMesh::build("foundry_shell", shell_tris);
+
+        let mut pil_tris = Vec::new();
+        push_fluted_column(&mut pil_tris, 0.26, 7.3, 16, 8, 10, 2);
+        let blas_pil = BlasMesh::build("foundry_pil", pil_tris);
+
+        let mut orb_tris = Vec::new();
+        push_uv_sphere(&mut orb_tris, [0.0, 0.0, 0.0], 0.62, 22, 34, 5);
+        let blas_orb = BlasMesh::build("foundry_orb", orb_tris);
+
+        let mut knot_tris = Vec::new();
+        push_torus_knot_mesh(&mut knot_tris, 0.48, 0.12, 44, 18, 4);
+        let blas_knot = BlasMesh::build("foundry_knot", knot_tris);
+
+        let mut gantry_lamp = Vec::new();
+        push_box_uv(&mut gantry_lamp, [-0.55, -0.10, -0.18], [0.55, 0.10, 0.18], 7, 1.0);
+        let blas_glamp = BlasMesh::build("foundry_glamp", gantry_lamp);
+
+        let blases = vec![blas_shell, blas_pil, blas_orb, blas_knot, blas_glamp];
+        let mut instances = Vec::new();
+        let mut iid = 0u32;
+        instances.push(TlasInstance::new(0, affine_identity(), NO_MAT_OVERRIDE, iid));
+        iid += 1;
+
+        for bay in 0..4 {
+            let z = -7.6 + bay as f32 * 3.4;
+            for sx in [-5.6f32, 5.6f32] {
+                instances.push(TlasInstance::new(1, affine_trs([sx, 0.0, z], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+                iid += 1;
+            }
+        }
+        instances.push(TlasInstance::new(2, affine_trs([2.95, 0.64, -4.4], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+        iid += 1;
+        let knot_idx = instances.len();
+        instances.push(TlasInstance::new(3, affine_trs([-0.65, 1.45, -4.8], 0.25, 0.35, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+        iid += 1;
+        let lamp_idx = instances.len();
+        instances.push(TlasInstance::new(4, affine_trs([0.4, 4.65, -3.9], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+
+        let mut scene = Self {
+            family: AaaSceneFamily::NordicFoundry,
+            blases,
+            instances,
+            materials,
+            atlas,
+            env,
+            default_cam_pos: [0.35, 2.25, 5.25],
+            default_cam_look: [-0.25, 1.65, -5.2],
+            default_fov_deg: 56.0,
+            skinned_blas_id: None,
+            hero_instance_id: None,
+            dynamic_light_instances: vec![lamp_idx],
+            dynamic_prop_instances: vec![knot_idx],
+        };
+        let t0 = rng.range(0.0, 6.28);
+        scene.animate(t0);
+        scene.snapshot_prev_transforms();
+        scene
+    }
+
+    /// Disjoint procedural synthetic training/validation room (`exp_024` Option 3 `OfflineGen` dataset only).
+    /// Shares zero geometry builders/constants with the 9 held-out benchmark families.
+    fn build_synthetic_train_room(seed: u64) -> Self {
+        let mut rng = SimpleRng::new(seed ^ 0x9911_7755_3311_2244);
+        let atlas = PbrTextureAtlas::default_atlas();
+
+        let has_sun = rng.range(0.0, 1.0) > 0.22;
+        let sun_az = rng.range(-2.6, 2.6);
+        let sun_el = rng.range(0.32, 1.28);
+        let mut env = env_daylight();
+        env.sun_dir = v3_norm([sun_az.sin() * sun_el.cos(), sun_el.sin(), sun_az.cos() * sun_el.cos()]);
+        if has_sun {
+            let warm = rng.range(0.75, 1.25);
+            env.sun_rad = [210.0 * warm, 185.0, 155.0 / warm];
+        } else {
+            env.sun_rad = [0.0, 0.0, 0.0];
+        }
+        env.sun_cos_half = rng.range(0.9975, 0.9990);
+        env.sky_horizon = [rng.range(0.25, 0.58), rng.range(0.32, 0.62), rng.range(0.45, 0.78)];
+        env.sky_zenith = [rng.range(0.05, 0.18), rng.range(0.12, 0.30), rng.range(0.35, 0.62)];
+        env.fog_sigma_t = rng.range(0.001, 0.008);
+        env.fog_sigma_s = [env.fog_sigma_t * 0.72; 3];
+
+        let tex_choices = [
+            TEX_TRAVERTINE_MARBLE,
+            TEX_TERRACOTTA_BRICK,
+            TEX_OAK_PLANKS,
+            TEX_BRUSHED_BRASS,
+            TEX_WET_OBSIDIAN_TILE,
+            TEX_CARVED_LIMESTONE,
+            TEX_CARBON_HEX,
+        ];
+        let rand_color = |r: &mut SimpleRng| [r.range(0.18, 0.88), r.range(0.18, 0.88), r.range(0.18, 0.88)];
+        let t0_id = tex_choices[rng.next_u32() as usize % tex_choices.len()];
+        let t1_id = tex_choices[rng.next_u32() as usize % tex_choices.len()];
+        let t2_id = tex_choices[rng.next_u32() as usize % tex_choices.len()];
+
+        let c_floor = rand_color(&mut rng);
+        let c_wall_l = rand_color(&mut rng);
+        let c_wall_r = rand_color(&mut rng);
+        let c_prop = rand_color(&mut rng);
+        let c_emit1 = [rng.range(4.0, 26.0), rng.range(4.0, 24.0), rng.range(4.0, 26.0)];
+        let c_emit2 = [rng.range(4.0, 24.0), rng.range(4.0, 26.0), rng.range(4.0, 24.0)];
+
+        let floor_rough = rng.range(0.25, 0.95);
+        let floor_sf = rng.range(0.08, 0.82);
+        let materials = vec![
+            AaaMaterial::textured(t0_id, c_floor, rng.range(0.8, 1.5), floor_rough, 0.85, floor_sf), // 0 floor
+            AaaMaterial::textured(t1_id, c_wall_l, 1.0, rng.range(0.65, 1.0), 1.0, rng.range(0.05, 0.35)), // 1 left/back wall
+            AaaMaterial::textured(t2_id, c_wall_r, 1.0, rng.range(0.55, 1.0), 1.0, rng.range(0.05, 0.45)), // 2 right wall
+            AaaMaterial::metallic_textured(TEX_BRUSHED_BRASS, c_prop, 1.2, rng.range(0.35, 0.85), 0.9, 0.85), // 3 props
+            AaaMaterial::glossy_metal([0.92, 0.95, 0.98], rng.range(0.03, 0.16), 0.94), // 4 mirror/glossy
+            AaaMaterial::emissive(c_emit1), // 5 light 1
+            AaaMaterial::emissive(c_emit2), // 6 light 2
+        ];
+
+        let rx = rng.range(4.8, 8.2);
+        let ry = rng.range(4.2, 7.2);
+        let z_back = -rng.range(7.0, 11.5);
+        let z_front = rng.range(4.5, 7.5);
+
+        let mut shell_tris = Vec::new();
+        push_box_uv(&mut shell_tris, [-rx, -0.25, z_back], [rx, 0.0, z_front], 0, 0.45);
+        push_box_uv(&mut shell_tris, [-rx, 0.0, z_back], [rx, ry, z_back + 0.35], 1, 0.50);
+        push_box_uv(&mut shell_tris, [-rx, 0.0, z_back], [-rx + 0.35, ry, z_front], 1, 0.50);
+        push_box_uv(&mut shell_tris, [rx - 0.35, 0.0, z_back], [rx, ry, z_front], 2, 0.50);
+
+        // Ceiling with 0..2 skylight slots
+        let n_slots = (rng.next_u32() % 3) as i32;
+        if n_slots == 0 {
+            push_box_uv(&mut shell_tris, [-rx, ry - 0.3, z_back], [rx, ry + 0.1, z_front], 1, 0.45);
+        } else {
+            let gap = rng.range(1.1, 2.4);
+            push_box_uv(&mut shell_tris, [-rx, ry - 0.3, z_back], [-gap, ry + 0.1, z_front], 1, 0.45);
+            push_box_uv(&mut shell_tris, [gap, ry - 0.3, z_back], [rx, ry + 0.1, z_front], 2, 0.45);
+            if n_slots == 2 {
+                push_box_uv(&mut shell_tris, [-gap, ry - 0.3, z_back], [gap, ry + 0.1, (z_back + z_front) * 0.5 - 1.2], 3, 0.5);
+            }
+        }
+
+        // 0..2 interior baffles/partitions for bounce occlusion
+        let n_baffles = rng.next_u32() % 3;
+        for _ in 0..n_baffles {
+            let bx = rng.range(-rx * 0.55, rx * 0.55);
+            let bz = rng.range(z_back + 1.5, -1.2);
+            let bw = rng.range(0.06, 0.28);
+            let bh = rng.range(1.8, ry * 0.72);
+            let bd = rng.range(1.4, 3.2);
+            let bmat = if rng.range(0.0, 1.0) > 0.5 { 1 } else { 2 };
+            push_box_uv(&mut shell_tris, [bx, 0.0, bz], [bx + bw, bh, bz + bd], bmat, 0.65);
+        }
+
+        // Random glowing panel lights (2..4)
+        let n_lights = 2 + (rng.next_u32() % 3);
+        for l_idx in 0..n_lights {
+            let lx = rng.range(-rx * 0.6, rx * 0.6);
+            let ly = rng.range(ry * 0.55, ry - 0.45);
+            let lz = rng.range(z_back + 1.0, 0.8);
+            let lmat = if l_idx % 2 == 0 { 5 } else { 6 };
+            push_box_uv(&mut shell_tris, [lx - 0.45, ly - 0.12, lz - 0.45], [lx + 0.45, ly + 0.12, lz + 0.45], lmat, 1.0);
+        }
+        let blas_shell = BlasMesh::build("synth_shell", shell_tris);
+
+        let mut pil_tris = Vec::new();
+        push_fluted_column(&mut pil_tris, rng.range(0.18, 0.34), ry - 0.3, 14, 6, 8, 3);
+        let blas_pil = BlasMesh::build("synth_pil", pil_tris);
+
+        let mut sphere_tris = Vec::new();
+        push_uv_sphere(&mut sphere_tris, [0.0, 0.0, 0.0], rng.range(0.42, 0.82), 18, 28, 4);
+        let blas_sphere = BlasMesh::build("synth_sphere", sphere_tris);
+
+        let mut knot_tris = Vec::new();
+        push_torus_knot_mesh(&mut knot_tris, rng.range(0.35, 0.55), 0.11, 36, 14, 3);
+        let blas_knot = BlasMesh::build("synth_knot", knot_tris);
+
+        let blases = vec![blas_shell, blas_pil, blas_sphere, blas_knot];
+        let mut instances = Vec::new();
+        let mut iid = 0u32;
+        instances.push(TlasInstance::new(0, affine_identity(), NO_MAT_OVERRIDE, iid));
+        iid += 1;
+
+        let n_cols = 2 + (rng.next_u32() % 5);
+        for _ in 0..n_cols {
+            let px = rng.range(-rx * 0.65, rx * 0.65);
+            let pz = rng.range(z_back + 1.2, 1.5);
+            instances.push(TlasInstance::new(1, affine_trs([px, 0.0, pz], 0.0, 0.0, 0.0, [1.0; 3]), NO_MAT_OVERRIDE, iid));
+            iid += 1;
+        }
+        instances.push(TlasInstance::new(
+            2,
+            affine_trs([rng.range(-2.2, 2.2), rng.range(0.6, 1.6), rng.range(z_back + 2.0, -1.0)], 0.0, 0.0, 0.0, [1.0; 3]),
+            NO_MAT_OVERRIDE,
+            iid,
+        ));
+        iid += 1;
+        let knot_idx = instances.len();
+        instances.push(TlasInstance::new(
+            3,
+            affine_trs([rng.range(-2.2, 2.2), rng.range(1.1, 2.3), rng.range(z_back + 2.5, -1.2)], rng.range(0.0, 1.5), rng.range(0.0, 1.5), 0.0, [1.0; 3]),
+            NO_MAT_OVERRIDE,
+            iid,
+        ));
+
+        let cam_x = rng.range(-rx * 0.35, rx * 0.35);
+        let cam_y = rng.range(1.2, ry * 0.52);
+        let cam_z = rng.range(1.8, z_front - 0.8);
+        let mut scene = Self {
+            family: AaaSceneFamily::SyntheticTrainRoom,
+            blases,
+            instances,
+            materials,
+            atlas,
+            env,
+            default_cam_pos: [cam_x, cam_y, cam_z],
+            default_cam_look: [rng.range(-1.5, 1.5), rng.range(0.9, ry * 0.45), z_back * 0.6],
+            default_fov_deg: rng.range(48.0, 64.0),
+            skinned_blas_id: None,
+            hero_instance_id: None,
+            dynamic_light_instances: vec![],
+            dynamic_prop_instances: vec![knot_idx],
+        };
+        let t0 = rng.range(0.0, 6.28);
+        scene.animate(t0);
+        scene.snapshot_prev_transforms();
+        scene
     }
 
     /// Scene 7 (`exp_023` never-tuned held-out family): `BotanicalAtrium`
@@ -3151,5 +3753,39 @@ mod tests {
         let fwd = v3_norm(v3_sub(atrium.default_cam_look, atrium.default_cam_pos));
         let hit = intersect_packed_tlas_cpu(&packed, atrium.default_cam_pos, fwd);
         assert!(hit.is_some(), "BotanicalAtrium center ray should hit geometry");
+    }
+
+    #[test]
+    fn nordic_foundry_and_synthetic_train_build_and_trace_accurately() {
+        let foundry = TlasScene::generate(AaaSceneFamily::NordicFoundry, 30000);
+        assert_eq!(foundry.family, AaaSceneFamily::NordicFoundry);
+        assert!(foundry.effective_instanced_tris() > 4000);
+        let packed_f = foundry.pack_gpu();
+        assert!(packed_f.num_emissives >= 4);
+        let fwd_f = v3_norm(v3_sub(foundry.default_cam_look, foundry.default_cam_pos));
+        assert!(intersect_packed_tlas_cpu(&packed_f, foundry.default_cam_pos, fwd_f).is_some());
+
+        let synth = TlasScene::generate(AaaSceneFamily::SyntheticTrainRoom, 70005);
+        assert_eq!(synth.family, AaaSceneFamily::SyntheticTrainRoom);
+        let packed_s = synth.pack_gpu();
+        assert!(packed_s.num_emissives >= 2);
+        let fwd_s = v3_norm(v3_sub(synth.default_cam_look, synth.default_cam_pos));
+        assert!(intersect_packed_tlas_cpu(&packed_s, synth.default_cam_pos, fwd_s).is_some());
+
+        let cath = TlasScene::generate(AaaSceneFamily::CathedralVault, 33009);
+        assert_eq!(cath.family, AaaSceneFamily::CathedralVault);
+        assert!(cath.effective_instanced_tris() > 4000);
+        let packed_c = cath.pack_gpu();
+        let fwd_c = v3_norm(v3_sub(cath.default_cam_look, cath.default_cam_pos));
+        assert!(intersect_packed_tlas_cpu(&packed_c, cath.default_cam_pos, fwd_c).is_some());
+
+        for arch in 0..4u64 {
+            let world = TlasScene::generate(AaaSceneFamily::SyntheticTrainWorld, 71000 + arch);
+            assert_eq!(world.family, AaaSceneFamily::SyntheticTrainWorld);
+            let pw = world.pack_gpu();
+            assert!(pw.num_emissives >= 3);
+            let fw = v3_norm(v3_sub(world.default_cam_look, world.default_cam_pos));
+            assert!(intersect_packed_tlas_cpu(&pw, world.default_cam_pos, fw).is_some());
+        }
     }
 }

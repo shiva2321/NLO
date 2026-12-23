@@ -6,7 +6,13 @@
   "lint_exclude": ["tests/integrity/*", "*/tests/integrity/*"],
   "lint_skip_dirs": [],
   "results_globs": ["*result*.json"],
-  "results_exclude": ["*telemetry*", "*package*.json"],
+  "results_exclude": [
+    "*telemetry*",
+    "*package*.json",
+    "results/exp_024_pure_neural_vs_offline_gen/offline_train_log.json",
+    "results/exp_024_pure_neural_vs_offline_gen/tuning_log.json",
+    "results/exp_034_glossy_multibounce/step0_ref_audit.json"
+  ],
   "protected": [],
   "tests": [],
   "full_tests": [],

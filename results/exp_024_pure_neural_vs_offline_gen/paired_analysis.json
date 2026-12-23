@@ -1,0 +1,1653 @@
+{
+  "n_scenes": 36,
+  "n_families": 9,
+  "comparisons": {
+    "PureNeural_Online - MullerNRC_SVGF_HWRT": {
+      "tm_mse": {
+        "mean_delta": 0.003805833916198341,
+        "median_delta": 0.0018416773872706772,
+        "mean_pct": 93.6644530934626,
+        "cluster_boot_ci95": [
+          0.0011441088181437522,
+          0.008090539592993514
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.0015649111118129807,
+          "BunnyTeapotGallery": 0.0002466545911154695,
+          "InstancedColonnade1M": 0.004159248971680703,
+          "TexturedVilla": 0.001777212342941413,
+          "SkinnedArena": 0.0005028336820313992,
+          "CyberHallPBR": 0.01933863557227848,
+          "ObjMuseum": 0.0001392154102854256,
+          "BotanicalAtrium": 0.003955411171960188,
+          "NordicFoundry": 0.0025683823916790023
+        },
+        "unseen2_delta": 0.0032618967818195954,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.0025683823916790023,
+        "foundry_a_lt_b": 0
+      },
+      "hdr_mse": {
+        "mean_delta": 66.86586033095855,
+        "median_delta": 0.47820529469271855,
+        "mean_pct": 17245.40425229491,
+        "cluster_boot_ci95": [
+          1.325186997438076,
+          195.39518682432316
+        ],
+        "scenes_a_lt_b": 6,
+        "n_scenes": 36,
+        "families_a_lt_b": 1,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.013746303214401154,
+          "BunnyTeapotGallery": 5.568053883710819,
+          "InstancedColonnade1M": 7.073576352422749,
+          "TexturedVilla": 0.05170177462176666,
+          "SkinnedArena": 0.002000879901816529,
+          "CyberHallPBR": 575.759663738481,
+          "ObjMuseum": -0.0889730427380962,
+          "BotanicalAtrium": 12.472334968152364,
+          "NordicFoundry": 0.9406381208602157
+        },
+        "unseen2_delta": 6.70648654450629,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.9406381208602157,
+        "foundry_a_lt_b": 0
+      },
+      "tm_ssim": {
+        "mean_delta": -0.10142676548424823,
+        "median_delta": -0.07941195691273814,
+        "mean_pct": -14.605701213997746,
+        "cluster_boot_ci95": [
+          -0.1354976090279484,
+          -0.07289745379273374
+        ],
+        "scenes_a_lt_b": 36,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.09694463171245983,
+          "BunnyTeapotGallery": -0.05830023252461633,
+          "InstancedColonnade1M": -0.1508496952510093,
+          "TexturedVilla": -0.07419779472001112,
+          "SkinnedArena": -0.06247810675078447,
+          "CyberHallPBR": -0.20276010859025462,
+          "ObjMuseum": -0.05811180562415,
+          "BotanicalAtrium": -0.13278037656740854,
+          "NordicFoundry": -0.07641813761753981
+        },
+        "unseen2_delta": -0.10459925709247417,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.07641813761753981,
+        "foundry_a_lt_b": 4
+      },
+      "total_ms": {
+        "mean_delta": -0.8084673611111115,
+        "median_delta": -0.46427500000000066,
+        "mean_pct": -2.3607442971470216,
+        "cluster_boot_ci95": [
+          -2.8162930555555556,
+          0.8758265972222206
+        ],
+        "scenes_a_lt_b": 20,
+        "n_scenes": 36,
+        "families_a_lt_b": 5,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -7.698224999999999,
+          "BunnyTeapotGallery": 0.2522656249999997,
+          "InstancedColonnade1M": 2.558187499999998,
+          "TexturedVilla": -0.3768406249999998,
+          "SkinnedArena": 2.355871875000001,
+          "CyberHallPBR": -1.826759375,
+          "ObjMuseum": 0.9958468749999998,
+          "BotanicalAtrium": -1.8753906250000014,
+          "NordicFoundry": -1.6611625000000014
+        },
+        "unseen2_delta": -1.7682765625000014,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -1.6611625000000014,
+        "foundry_a_lt_b": 4
+      }
+    },
+    "PureNeural_Online - NBSRF5_NoShadowHead_HWRT": {
+      "tm_mse": {
+        "mean_delta": 0.004015664822560005,
+        "median_delta": 0.0019217489047509383,
+        "mean_pct": 104.21005949594195,
+        "cluster_boot_ci95": [
+          0.0012599847417841697,
+          0.008321170792178178
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.001797151553141993,
+          "BunnyTeapotGallery": 0.00044860370030677893,
+          "InstancedColonnade1M": 0.00537464903157518,
+          "TexturedVilla": 0.0016623255265738061,
+          "SkinnedArena": 0.00047777269740505136,
+          "CyberHallPBR": 0.019414403811490986,
+          "ObjMuseum": 0.00013498695798783752,
+          "BotanicalAtrium": 0.003831865289503463,
+          "NordicFoundry": 0.002999224835054949
+        },
+        "unseen2_delta": 0.003415545062279206,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.002999224835054949,
+        "foundry_a_lt_b": 0
+      },
+      "hdr_mse": {
+        "mean_delta": 66.87459005128667,
+        "median_delta": 0.47510376378476404,
+        "mean_pct": 17644.928861638782,
+        "cluster_boot_ci95": [
+          1.3262040072454406,
+          195.39530277679225
+        ],
+        "scenes_a_lt_b": 6,
+        "n_scenes": 36,
+        "families_a_lt_b": 1,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.012061724577375093,
+          "BunnyTeapotGallery": 5.56539252868702,
+          "InstancedColonnade1M": 7.145918664788519,
+          "TexturedVilla": 0.06010882880253307,
+          "SkinnedArena": 0.0005443711309357337,
+          "CyberHallPBR": 575.7591510439686,
+          "ObjMuseum": -0.0863468315114569,
+          "BotanicalAtrium": 12.470920582358033,
+          "NordicFoundry": 0.9435595487784946
+        },
+        "unseen2_delta": 6.707240065568264,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.9435595487784946,
+        "foundry_a_lt_b": 0
+      },
+      "tm_ssim": {
+        "mean_delta": -0.0966315117152748,
+        "median_delta": -0.08093441073150634,
+        "mean_pct": -14.011929320420744,
+        "cluster_boot_ci95": [
+          -0.12616642550806526,
+          -0.07150969430488335
+        ],
+        "scenes_a_lt_b": 36,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.09565288201824593,
+          "BunnyTeapotGallery": -0.059873237472098856,
+          "InstancedColonnade1M": -0.17958632971179014,
+          "TexturedVilla": -0.06998427569389704,
+          "SkinnedArena": -0.05967659222714672,
+          "CyberHallPBR": -0.15069893382338007,
+          "ObjMuseum": -0.0565183904076178,
+          "BotanicalAtrium": -0.11931352252425306,
+          "NordicFoundry": -0.07837944155904365
+        },
+        "unseen2_delta": -0.09884648204164836,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.07837944155904365,
+        "foundry_a_lt_b": 4
+      },
+      "total_ms": {
+        "mean_delta": 6.102023263888889,
+        "median_delta": 5.613662499999997,
+        "mean_pct": 22.322460606166075,
+        "cluster_boot_ci95": [
+          5.177053741319444,
+          7.061923090277778
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 5.291465624999999,
+          "BunnyTeapotGallery": 8.316684375000001,
+          "InstancedColonnade1M": 4.558181249999998,
+          "TexturedVilla": 5.401831249999998,
+          "SkinnedArena": 6.734740624999999,
+          "CyberHallPBR": 7.457906249999999,
+          "ObjMuseum": 7.990596874999998,
+          "BotanicalAtrium": 4.148734375000003,
+          "NordicFoundry": 5.01806875
+        },
+        "unseen2_delta": 4.5834015625000015,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 5.01806875,
+        "foundry_a_lt_b": 0
+      }
+    },
+    "PureNeural_Online - Null_NoRecon_NeuralFieldOnly": {
+      "tm_mse": {
+        "mean_delta": -0.0008585868149643262,
+        "median_delta": -0.0005500246759616604,
+        "mean_pct": -9.837509609524439,
+        "cluster_boot_ci95": [
+          -0.0017318208825701342,
+          -0.000142043852598364
+        ],
+        "scenes_a_lt_b": 29,
+        "n_scenes": 36,
+        "families_a_lt_b": 7,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.000295745059919681,
+          "BunnyTeapotGallery": -0.00373173284252555,
+          "InstancedColonnade1M": 0.0008943195480462232,
+          "TexturedVilla": 6.491591286586322e-05,
+          "SkinnedArena": -0.0005324383103332814,
+          "CyberHallPBR": -0.001757877973615327,
+          "ObjMuseum": -0.0009298389930409723,
+          "BotanicalAtrium": -0.0009048299361950173,
+          "NordicFoundry": -0.000534053679961194
+        },
+        "unseen2_delta": -0.0007194418080781056,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.000534053679961194,
+        "foundry_a_lt_b": 4
+      },
+      "hdr_mse": {
+        "mean_delta": -349.87674728477515,
+        "median_delta": -2.6650958338663457,
+        "mean_pct": -83.87707977491623,
+        "cluster_boot_ci95": [
+          -988.8236577863177,
+          -13.09636774528076
+        ],
+        "scenes_a_lt_b": 35,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.06426325546430199,
+          "BunnyTeapotGallery": -159.85226627525566,
+          "InstancedColonnade1M": -87.44918225410538,
+          "TexturedVilla": -0.633649828566169,
+          "SkinnedArena": -0.08315634996141182,
+          "CyberHallPBR": -2840.8364367617346,
+          "ObjMuseum": -0.6728149555366654,
+          "BotanicalAtrium": -55.84764210587542,
+          "NordicFoundry": -3.45131377647753
+        },
+        "unseen2_delta": -29.649477941176478,
+        "unseen2_a_lt_b": 7,
+        "foundry_delta": -3.45131377647753,
+        "foundry_a_lt_b": 4
+      },
+      "tm_ssim": {
+        "mean_delta": 0.049461642895328985,
+        "median_delta": 0.029299153520760457,
+        "mean_pct": 9.099836671916366,
+        "cluster_boot_ci95": [
+          0.010285099466578709,
+          0.09946184645670336
+        ],
+        "scenes_a_lt_b": 8,
+        "n_scenes": 36,
+        "families_a_lt_b": 2,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.020219645903248776,
+          "BunnyTeapotGallery": 0.2197884418955519,
+          "InstancedColonnade1M": 0.01964730871862619,
+          "TexturedVilla": -0.02414699558400027,
+          "SkinnedArena": 0.048695635513621466,
+          "CyberHallPBR": 0.02656545316566479,
+          "ObjMuseum": 0.10486002819014378,
+          "BotanicalAtrium": 0.04901000190272506,
+          "NordicFoundry": 0.020954558158876757
+        },
+        "unseen2_delta": 0.03498228003080091,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.020954558158876757,
+        "foundry_a_lt_b": 0
+      },
+      "total_ms": {
+        "mean_delta": 9.435282986111112,
+        "median_delta": 8.740499999999999,
+        "mean_pct": 39.3095178278075,
+        "cluster_boot_ci95": [
+          7.983076736111111,
+          11.305758680555556
+        ],
+        "scenes_a_lt_b": 1,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 5.5877500000000015,
+          "BunnyTeapotGallery": 9.786315625,
+          "InstancedColonnade1M": 9.5384625,
+          "TexturedVilla": 8.810693749999999,
+          "SkinnedArena": 7.942528125,
+          "CyberHallPBR": 15.638568750000001,
+          "ObjMuseum": 9.086875,
+          "BotanicalAtrium": 9.023365625,
+          "NordicFoundry": 9.502987499999998
+        },
+        "unseen2_delta": 9.2631765625,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 9.502987499999998,
+        "foundry_a_lt_b": 0
+      }
+    },
+    "PureNeural_Online - Null_RawSparseNoNet": {
+      "tm_mse": {
+        "mean_delta": -0.04509675600687216,
+        "median_delta": -0.0420064645172805,
+        "mean_pct": -85.14307378408219,
+        "cluster_boot_ci95": [
+          -0.07639955511137532,
+          -0.019987911026038637
+        ],
+        "scenes_a_lt_b": 36,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.017191720521017553,
+          "BunnyTeapotGallery": -0.007647323746248823,
+          "InstancedColonnade1M": -0.1445968202816248,
+          "TexturedVilla": -0.08322825543493934,
+          "SkinnedArena": -0.0035981971774936587,
+          "CyberHallPBR": -0.05201761928325234,
+          "ObjMuseum": -0.0016370472070214644,
+          "BotanicalAtrium": -0.0542508235214583,
+          "NordicFoundry": -0.04170299688879311
+        },
+        "unseen2_delta": -0.047976910205125706,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.04170299688879311,
+        "foundry_a_lt_b": 4
+      },
+      "hdr_mse": {
+        "mean_delta": -350.12401320501175,
+        "median_delta": -3.1012413130377645,
+        "mean_pct": -83.88663143427335,
+        "cluster_boot_ci95": [
+          -988.9907591189962,
+          -13.357995291237172
+        ],
+        "scenes_a_lt_b": 35,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.16565150410884757,
+          "BunnyTeapotGallery": -159.88899678908717,
+          "InstancedColonnade1M": -88.50715327850395,
+          "TexturedVilla": -1.1815371099503336,
+          "SkinnedArena": -0.09411222034179798,
+          "CyberHallPBR": -2840.862969742812,
+          "ObjMuseum": -0.6778729051340865,
+          "BotanicalAtrium": -56.090954342018804,
+          "NordicFoundry": -3.646870953148511
+        },
+        "unseen2_delta": -29.868912647583656,
+        "unseen2_a_lt_b": 7,
+        "foundry_delta": -3.646870953148511,
+        "foundry_a_lt_b": 4
+      },
+      "tm_ssim": {
+        "mean_delta": 0.3556777574548015,
+        "median_delta": 0.3489059452566451,
+        "mean_pct": 149.86747882633077,
+        "cluster_boot_ci95": [
+          0.28820092045296297,
+          0.42744185689114833
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.296597930425639,
+          "BunnyTeapotGallery": 0.3690050661376049,
+          "InstancedColonnade1M": 0.34803850208312176,
+          "TexturedVilla": 0.5859494325984209,
+          "SkinnedArena": 0.2805174659711439,
+          "CyberHallPBR": 0.19054588143853915,
+          "ObjMuseum": 0.2997357904002195,
+          "BotanicalAtrium": 0.4507295609232016,
+          "NordicFoundry": 0.3799801871153232
+        },
+        "unseen2_delta": 0.41535487401926235,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.3799801871153232,
+        "foundry_a_lt_b": 0
+      },
+      "total_ms": {
+        "mean_delta": 16.788434374999998,
+        "median_delta": 15.83125,
+        "mean_pct": 100.83513657418322,
+        "cluster_boot_ci95": [
+          15.649817760416667,
+          18.418467135416666
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 17.556846874999998,
+          "BunnyTeapotGallery": 17.2142375,
+          "InstancedColonnade1M": 15.721368749999998,
+          "TexturedVilla": 15.660765625,
+          "SkinnedArena": 14.374240624999999,
+          "CyberHallPBR": 22.4479125,
+          "ObjMuseum": 16.059196874999998,
+          "BotanicalAtrium": 15.89415,
+          "NordicFoundry": 16.167190625
+        },
+        "unseen2_delta": 16.0306703125,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 16.167190625,
+        "foundry_a_lt_b": 0
+      }
+    },
+    "PureNeural_Online - Null_Untrained_PureNeural": {
+      "tm_mse": {
+        "mean_delta": -0.021456839261751657,
+        "median_delta": -0.012167384247743154,
+        "mean_pct": -73.16676428659589,
+        "cluster_boot_ci95": [
+          -0.037027876816343716,
+          -0.008241421590750692
+        ],
+        "scenes_a_lt_b": 36,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.012154045179651424,
+          "BunnyTeapotGallery": -0.0013605974419375372,
+          "InstancedColonnade1M": -0.06621217291403604,
+          "TexturedVilla": -0.0523129555893381,
+          "SkinnedArena": -0.0018065673195947133,
+          "CyberHallPBR": -0.006992710909287181,
+          "ObjMuseum": -0.00029552599826802276,
+          "BotanicalAtrium": -0.028031434326228788,
+          "NordicFoundry": -0.023945543677423062
+        },
+        "unseen2_delta": -0.025988489001825925,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.023945543677423062,
+        "foundry_a_lt_b": 4
+      },
+      "hdr_mse": {
+        "mean_delta": 39.63749331907928,
+        "median_delta": 0.016932069859409968,
+        "mean_pct": 143.53038803603465,
+        "cluster_boot_ci95": [
+          0.5175069556314774,
+          116.19371798316001
+        ],
+        "scenes_a_lt_b": 17,
+        "n_scenes": 36,
+        "families_a_lt_b": 3,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.03072226055215495,
+          "BunnyTeapotGallery": 3.8794412437973187,
+          "InstancedColonnade1M": 4.504623152123575,
+          "TexturedVilla": -0.3695480816981298,
+          "SkinnedArena": -0.00460089421604118,
+          "CyberHallPBR": 344.0266052106485,
+          "ObjMuseum": 0.006389749781623006,
+          "BotanicalAtrium": 4.431707690876829,
+          "NordicFoundry": 0.2935440609519582
+        },
+        "unseen2_delta": 2.3626258759143934,
+        "unseen2_a_lt_b": 2,
+        "foundry_delta": 0.2935440609519582,
+        "foundry_a_lt_b": 0
+      },
+      "tm_ssim": {
+        "mean_delta": 0.21121910980074693,
+        "median_delta": 0.2074557276623607,
+        "mean_pct": 55.32383398482032,
+        "cluster_boot_ci95": [
+          0.15076343441344178,
+          0.275653761891688
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.22066080932887752,
+          "BunnyTeapotGallery": 0.12084000518118007,
+          "InstancedColonnade1M": 0.20611536289251337,
+          "TexturedVilla": 0.41824320414567384,
+          "SkinnedArena": 0.16829907702154215,
+          "CyberHallPBR": 0.07752569675005078,
+          "ObjMuseum": 0.13163373362217587,
+          "BotanicalAtrium": 0.2912927276838975,
+          "NordicFoundry": 0.2663613715808115
+        },
+        "unseen2_delta": 0.2788270496323545,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.2663613715808115,
+        "foundry_a_lt_b": 0
+      },
+      "total_ms": {
+        "mean_delta": 16.237272569444443,
+        "median_delta": 15.593518750000003,
+        "mean_pct": 94.39972318393306,
+        "cluster_boot_ci95": [
+          15.123852256944446,
+          17.86658600694445
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 16.59535,
+          "BunnyTeapotGallery": 16.63528125,
+          "InstancedColonnade1M": 16.051046874999997,
+          "TexturedVilla": 14.75153125,
+          "SkinnedArena": 14.008453125,
+          "CyberHallPBR": 21.93521875,
+          "ObjMuseum": 15.388343749999997,
+          "BotanicalAtrium": 15.48573125,
+          "NordicFoundry": 15.284496875
+        },
+        "unseen2_delta": 15.3851140625,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 15.284496875,
+        "foundry_a_lt_b": 0
+      }
+    },
+    "PureNeural_Online - Null_BlindZero_PureNeural": {
+      "tm_mse": {
+        "mean_delta": -0.007264055104097482,
+        "median_delta": -0.0073415526779015,
+        "mean_pct": -48.000936348263096,
+        "cluster_boot_ci95": [
+          -0.01097949521612319,
+          -0.0030242216482267606
+        ],
+        "scenes_a_lt_b": 32,
+        "n_scenes": 36,
+        "families_a_lt_b": 8,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.004447061537430766,
+          "BunnyTeapotGallery": -0.007843817305079841,
+          "InstancedColonnade1M": -0.015486990410464446,
+          "TexturedVilla": -0.01596401983813498,
+          "SkinnedArena": -0.007344845168493161,
+          "CyberHallPBR": 0.005994813983289632,
+          "ObjMuseum": -0.009090407335457934,
+          "BotanicalAtrium": -0.004983809175450752,
+          "NordicFoundry": -0.006210359149655092
+        },
+        "unseen2_delta": -0.005597084162552922,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.006210359149655092,
+        "foundry_a_lt_b": 4
+      },
+      "hdr_mse": {
+        "mean_delta": 39.91635936057983,
+        "median_delta": 0.05331559701653623,
+        "mean_pct": 146.01463202202038,
+        "cluster_boot_ci95": [
+          0.5915991772463806,
+          116.6553035656697
+        ],
+        "scenes_a_lt_b": 16,
+        "n_scenes": 36,
+        "families_a_lt_b": 4,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.009389263107884313,
+          "BunnyTeapotGallery": 4.415822260574181,
+          "InstancedColonnade1M": 4.892698762429662,
+          "TexturedVilla": -0.2136481349291633,
+          "SkinnedArena": -0.011641893425644936,
+          "CyberHallPBR": 344.9988086934752,
+          "ObjMuseum": -0.005009925343437759,
+          "BotanicalAtrium": 4.837827367645832,
+          "NordicFoundry": 0.3417663778996163
+        },
+        "unseen2_delta": 2.589796872772724,
+        "unseen2_a_lt_b": 1,
+        "foundry_delta": 0.3417663778996163,
+        "foundry_a_lt_b": 0
+      },
+      "tm_ssim": {
+        "mean_delta": 0.18182120416637146,
+        "median_delta": 0.11921035690895562,
+        "mean_pct": 44.2188608114902,
+        "cluster_boot_ci95": [
+          0.09278916510238513,
+          0.2838211490221552
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.07239193580825516,
+          "BunnyTeapotGallery": 0.24364582583925554,
+          "InstancedColonnade1M": 0.05435327038319973,
+          "TexturedVilla": 0.14837376287805606,
+          "SkinnedArena": 0.38188278829212163,
+          "CyberHallPBR": 0.03581118383325854,
+          "ObjMuseum": 0.4882076078304646,
+          "BotanicalAtrium": 0.11934334937144735,
+          "NordicFoundry": 0.09238111326128436
+        },
+        "unseen2_delta": 0.10586223131636585,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.09238111326128436,
+        "foundry_a_lt_b": 0
+      },
+      "total_ms": {
+        "mean_delta": 9.764250694444444,
+        "median_delta": 8.878400000000005,
+        "mean_pct": 41.245361352152365,
+        "cluster_boot_ci95": [
+          8.758559027777778,
+          11.231021857638888
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 9.71936875,
+          "BunnyTeapotGallery": 9.541571875,
+          "InstancedColonnade1M": 9.420640624999997,
+          "TexturedVilla": 9.3414875,
+          "SkinnedArena": 8.409478125000001,
+          "CyberHallPBR": 14.968656249999999,
+          "ObjMuseum": 9.491643749999998,
+          "BotanicalAtrium": 7.506559375000001,
+          "NordicFoundry": 9.478849999999998
+        },
+        "unseen2_delta": 8.492704687499998,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 9.478849999999998,
+        "foundry_a_lt_b": 0
+      }
+    },
+    "OfflineGen_ZeroShot - MullerNRC_SVGF_HWRT": {
+      "tm_mse": {
+        "mean_delta": 0.004876300243303066,
+        "median_delta": 0.00453740223472481,
+        "mean_pct": 120.00943957763013,
+        "cluster_boot_ci95": [
+          0.002384512463623448,
+          0.00798648172584572
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.006938429063279288,
+          "BunnyTeapotGallery": 0.0008128749950105914,
+          "InstancedColonnade1M": 0.0063800766246464875,
+          "TexturedVilla": 0.0045357560823504,
+          "SkinnedArena": 0.0006120495301395751,
+          "CyberHallPBR": 0.015098661210998196,
+          "ObjMuseum": 0.0004417300272926512,
+          "BotanicalAtrium": 0.0046996671583906585,
+          "NordicFoundry": 0.004367457497619752
+        },
+        "unseen2_delta": 0.004533562328005205,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.004367457497619752,
+        "foundry_a_lt_b": 0
+      },
+      "hdr_mse": {
+        "mean_delta": 0.05834634841808403,
+        "median_delta": 0.08256616846146886,
+        "mean_pct": 15.048133085176774,
+        "cluster_boot_ci95": [
+          0.008234399001934116,
+          0.10670985842883655
+        ],
+        "scenes_a_lt_b": 7,
+        "n_scenes": 36,
+        "families_a_lt_b": 2,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.025359809077292253,
+          "BunnyTeapotGallery": 0.020526500213668357,
+          "InstancedColonnade1M": 0.1836976417635124,
+          "TexturedVilla": 0.11027229524056309,
+          "SkinnedArena": -0.008936574073162132,
+          "CyberHallPBR": 0.08028860986602881,
+          "ObjMuseum": -0.08892155375133326,
+          "BotanicalAtrium": 0.10982624894432522,
+          "NordicFoundry": 0.09300415848186168
+        },
+        "unseen2_delta": 0.10141520371309344,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.09300415848186168,
+        "foundry_a_lt_b": 0
+      },
+      "tm_ssim": {
+        "mean_delta": -0.1330338115000138,
+        "median_delta": -0.12784917977178611,
+        "mean_pct": -19.157192806569963,
+        "cluster_boot_ci95": [
+          -0.166179732444058,
+          -0.10134815690851823
+        ],
+        "scenes_a_lt_b": 36,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.17977712095900486,
+          "BunnyTeapotGallery": -0.06983678511018876,
+          "InstancedColonnade1M": -0.11636012959091263,
+          "TexturedVilla": -0.12775678859761636,
+          "SkinnedArena": -0.058095153802938226,
+          "CyberHallPBR": -0.19872176109419282,
+          "ObjMuseum": -0.10881235678402607,
+          "BotanicalAtrium": -0.2053865232134585,
+          "NordicFoundry": -0.1325576843477862
+        },
+        "unseen2_delta": -0.16897210378062236,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.1325576843477862,
+        "foundry_a_lt_b": 4
+      },
+      "total_ms": {
+        "mean_delta": -3.521114930555555,
+        "median_delta": -2.6729562500000004,
+        "mean_pct": -10.281740972800803,
+        "cluster_boot_ci95": [
+          -6.313870920138888,
+          -1.099850347222222
+        ],
+        "scenes_a_lt_b": 29,
+        "n_scenes": 36,
+        "families_a_lt_b": 7,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -11.0155125,
+          "BunnyTeapotGallery": -2.55383125,
+          "InstancedColonnade1M": 0.2941218749999992,
+          "TexturedVilla": -1.747999999999995,
+          "SkinnedArena": 1.3878500000000003,
+          "CyberHallPBR": -9.85343125,
+          "ObjMuseum": -0.46541250000000023,
+          "BotanicalAtrium": -3.696740625000003,
+          "NordicFoundry": -4.0390781250000005
+        },
+        "unseen2_delta": -3.8679093750000018,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -4.0390781250000005,
+        "foundry_a_lt_b": 4
+      }
+    },
+    "OfflineGen_ZeroShot - NBSRF5_NoShadowHead_HWRT": {
+      "tm_mse": {
+        "mean_delta": 0.005086131149664731,
+        "median_delta": 0.004669393155475141,
+        "mean_pct": 131.98960897658563,
+        "cluster_boot_ci95": [
+          0.0025624616853459235,
+          0.008242120425069546
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.007170669504608301,
+          "BunnyTeapotGallery": 0.0010148241042019007,
+          "InstancedColonnade1M": 0.007595476684540966,
+          "TexturedVilla": 0.004420869265982793,
+          "SkinnedArena": 0.0005869885455132273,
+          "CyberHallPBR": 0.015174429450210697,
+          "ObjMuseum": 0.00043750157499506314,
+          "BotanicalAtrium": 0.004576121275933933,
+          "NordicFoundry": 0.004798299940995699
+        },
+        "unseen2_delta": 0.004687210608464816,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.004798299940995699,
+        "foundry_a_lt_b": 0
+      },
+      "hdr_mse": {
+        "mean_delta": 0.06707606874619819,
+        "median_delta": 0.0835837026112463,
+        "mean_pct": 17.698089220993854,
+        "cluster_boot_ci95": [
+          0.010304684765712273,
+          0.13001434729264805
+        ],
+        "scenes_a_lt_b": 7,
+        "n_scenes": 36,
+        "families_a_lt_b": 2,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.023675230440266194,
+          "BunnyTeapotGallery": 0.017865145189869487,
+          "InstancedColonnade1M": 0.25603995412928315,
+          "TexturedVilla": 0.11867934942132949,
+          "SkinnedArena": -0.010393082844042927,
+          "CyberHallPBR": 0.07977591535363715,
+          "ObjMuseum": -0.08629534252469395,
+          "BotanicalAtrium": 0.10841186314999457,
+          "NordicFoundry": 0.09592558640014065
+        },
+        "unseen2_delta": 0.10216872477506761,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.09592558640014065,
+        "foundry_a_lt_b": 0
+      },
+      "tm_ssim": {
+        "mean_delta": -0.12823855773104043,
+        "median_delta": -0.13364338432377337,
+        "mean_pct": -18.595068784337336,
+        "cluster_boot_ci95": [
+          -0.15546014783832995,
+          -0.10021225795822084
+        ],
+        "scenes_a_lt_b": 36,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.17848537126479094,
+          "BunnyTeapotGallery": -0.07140979005767129,
+          "InstancedColonnade1M": -0.14509676405169347,
+          "TexturedVilla": -0.12354326957150227,
+          "SkinnedArena": -0.05529363927930048,
+          "CyberHallPBR": -0.14666058632731827,
+          "ObjMuseum": -0.10721894156749387,
+          "BotanicalAtrium": -0.191919669170303,
+          "NordicFoundry": -0.13451898828929004
+        },
+        "unseen2_delta": -0.16321932872979655,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.13451898828929004,
+        "foundry_a_lt_b": 4
+      },
+      "total_ms": {
+        "mean_delta": 3.389375694444444,
+        "median_delta": 3.2206249999999983,
+        "mean_pct": 12.399035884781995,
+        "cluster_boot_ci95": [
+          1.954511883680555,
+          4.748945607638888
+        ],
+        "scenes_a_lt_b": 1,
+        "n_scenes": 36,
+        "families_a_lt_b": 1,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 1.974178124999999,
+          "BunnyTeapotGallery": 5.510587500000001,
+          "InstancedColonnade1M": 2.294115624999999,
+          "TexturedVilla": 4.030671875000003,
+          "SkinnedArena": 5.766718749999998,
+          "CyberHallPBR": -0.5687656250000002,
+          "ObjMuseum": 6.529337499999998,
+          "BotanicalAtrium": 2.327384375000001,
+          "NordicFoundry": 2.640153125000001
+        },
+        "unseen2_delta": 2.483768750000001,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 2.640153125000001,
+        "foundry_a_lt_b": 0
+      }
+    },
+    "OfflineGen_ZeroShot - Null_Untrained_OfflineGen": {
+      "tm_mse": {
+        "mean_delta": -0.0747010731727548,
+        "median_delta": -0.060703450049838945,
+        "mean_pct": -89.31193683312227,
+        "cluster_boot_ci95": [
+          -0.10337832985030389,
+          -0.04613017295926401
+        ],
+        "scenes_a_lt_b": 36,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.08382549221802615,
+          "BunnyTeapotGallery": -0.12485426280551404,
+          "InstancedColonnade1M": -0.006208170364588401,
+          "TexturedVilla": -0.033602777475560834,
+          "SkinnedArena": -0.13066196818082362,
+          "CyberHallPBR": -0.05928655853695276,
+          "ObjMuseum": -0.1389552940227499,
+          "BotanicalAtrium": -0.04044561847083916,
+          "NordicFoundry": -0.05446951647973826
+        },
+        "unseen2_delta": -0.04745756747528871,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.05446951647973826,
+        "foundry_a_lt_b": 4
+      },
+      "hdr_mse": {
+        "mean_delta": -0.3718102402292395,
+        "median_delta": -0.32956103722089986,
+        "mean_pct": -45.45979536971037,
+        "cluster_boot_ci95": [
+          -0.4629807752760291,
+          -0.28563051740954637
+        ],
+        "scenes_a_lt_b": 36,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.3412580846057526,
+          "BunnyTeapotGallery": -0.5880216229397608,
+          "InstancedColonnade1M": -0.18600037581927303,
+          "TexturedVilla": -0.2703024610693878,
+          "SkinnedArena": -0.5424289612929692,
+          "CyberHallPBR": -0.3262328664352371,
+          "ObjMuseum": -0.5460262635015046,
+          "BotanicalAtrium": -0.26300593835543534,
+          "NordicFoundry": -0.2830155880438347
+        },
+        "unseen2_delta": -0.273010763199635,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.2830155880438347,
+        "foundry_a_lt_b": 4
+      },
+      "tm_ssim": {
+        "mean_delta": 0.28936066983883446,
+        "median_delta": 0.16078007138937964,
+        "mean_pct": 106.36765300096334,
+        "cluster_boot_ci95": [
+          0.14099864077331398,
+          0.4448788020780811
+        ],
+        "scenes_a_lt_b": 3,
+        "n_scenes": 36,
+        "families_a_lt_b": 1,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.1443725985048468,
+          "BunnyTeapotGallery": 0.5035747568231386,
+          "InstancedColonnade1M": -0.0023872669399610247,
+          "TexturedVilla": 0.17559208867003356,
+          "SkinnedArena": 0.6641780599350564,
+          "CyberHallPBR": 0.1398364238630717,
+          "ObjMuseum": 0.6743354319349005,
+          "BotanicalAtrium": 0.15865573714298162,
+          "NordicFoundry": 0.1460881986154418
+        },
+        "unseen2_delta": 0.1523719678792117,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.1460881986154418,
+        "foundry_a_lt_b": 0
+      },
+      "total_ms": {
+        "mean_delta": 0.42837916666666714,
+        "median_delta": 0.4111437500000026,
+        "mean_pct": 1.4139421023090155,
+        "cluster_boot_ci95": [
+          0.08783142361111138,
+          0.77747295138889
+        ],
+        "scenes_a_lt_b": 14,
+        "n_scenes": 36,
+        "families_a_lt_b": 3,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 1.2808124999999988,
+          "BunnyTeapotGallery": 0.6653874999999996,
+          "InstancedColonnade1M": -0.24552499999999977,
+          "TexturedVilla": 0.825809375000004,
+          "SkinnedArena": -0.1827906249999991,
+          "CyberHallPBR": 1.0839062500000018,
+          "ObjMuseum": 0.24451249999999813,
+          "BotanicalAtrium": 0.2824656249999995,
+          "NordicFoundry": -0.09916562499999859
+        },
+        "unseen2_delta": 0.09165000000000045,
+        "unseen2_a_lt_b": 4,
+        "foundry_delta": -0.09916562499999859,
+        "foundry_a_lt_b": 1
+      }
+    },
+    "OfflineGen_ZeroShot - Null_BlindZero_OfflineGen": {
+      "tm_mse": {
+        "mean_delta": -0.045895856860666405,
+        "median_delta": -0.038099805325051035,
+        "mean_pct": -83.69746418381385,
+        "cluster_boot_ci95": [
+          -0.07957281942881378,
+          -0.018415292939521245
+        ],
+        "scenes_a_lt_b": 36,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.007736136624976081,
+          "BunnyTeapotGallery": -0.005631709867766047,
+          "InstancedColonnade1M": -0.15265563276256833,
+          "TexturedVilla": -0.08929016086079516,
+          "SkinnedArena": -0.0032570049198397916,
+          "CyberHallPBR": -0.05570734252358679,
+          "ObjMuseum": -0.0010180257333761186,
+          "BotanicalAtrium": -0.06013724498174433,
+          "NordicFoundry": -0.037629453471345
+        },
+        "unseen2_delta": -0.048883349226544665,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.037629453471345,
+        "foundry_a_lt_b": 4
+      },
+      "hdr_mse": {
+        "mean_delta": -0.3131688225166003,
+        "median_delta": -0.14916388078374518,
+        "mean_pct": -41.24731061568742,
+        "cluster_boot_ci95": [
+          -0.5688550913832485,
+          -0.10664830817916947
+        ],
+        "scenes_a_lt_b": 36,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.03165604458399213,
+          "BunnyTeapotGallery": -0.04549670122662623,
+          "InstancedColonnade1M": -1.0990071532669883,
+          "TexturedVilla": -0.5007204965604015,
+          "SkinnedArena": -0.010174427256829441,
+          "CyberHallPBR": -0.6831756244497229,
+          "ObjMuseum": -0.011433024633584173,
+          "BotanicalAtrium": -0.287705636891327,
+          "NordicFoundry": -0.1491502937799311
+        },
+        "unseen2_delta": -0.21842796533562905,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.1491502937799311,
+        "foundry_a_lt_b": 4
+      },
+      "tm_ssim": {
+        "mean_delta": 0.21085329623724838,
+        "median_delta": 0.16092439294677074,
+        "mean_pct": 60.15003471986172,
+        "cluster_boot_ci95": [
+          0.11411875755745148,
+          0.31298063855454955
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.01583957916472975,
+          "BunnyTeapotGallery": 0.16072332076164203,
+          "InstancedColonnade1M": 0.3485699775519116,
+          "TexturedVilla": 0.5037166575669382,
+          "SkinnedArena": 0.07875846694916314,
+          "CyberHallPBR": 0.12372043732944024,
+          "ObjMuseum": 0.04212220546218429,
+          "BotanicalAtrium": 0.3441569326621431,
+          "NordicFoundry": 0.280072088687083
+        },
+        "unseen2_delta": 0.31211451067461304,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.280072088687083,
+        "foundry_a_lt_b": 0
+      },
+      "total_ms": {
+        "mean_delta": 0.36188124999999993,
+        "median_delta": 0.22527499999999812,
+        "mean_pct": 1.1918378834806813,
+        "cluster_boot_ci95": [
+          0.02116234374999937,
+          0.7015306770833335
+        ],
+        "scenes_a_lt_b": 15,
+        "n_scenes": 36,
+        "families_a_lt_b": 3,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.8790281249999996,
+          "BunnyTeapotGallery": 0.8790124999999991,
+          "InstancedColonnade1M": 0.1437312499999992,
+          "TexturedVilla": 1.1497718750000034,
+          "SkinnedArena": -0.17528125000000028,
+          "CyberHallPBR": 0.7744656250000022,
+          "ObjMuseum": 0.05342499999999806,
+          "BotanicalAtrium": -0.40225000000000133,
+          "NordicFoundry": -0.04497187500000077
+        },
+        "unseen2_delta": -0.22361093750000105,
+        "unseen2_a_lt_b": 2,
+        "foundry_delta": -0.04497187500000077,
+        "foundry_a_lt_b": 1
+      }
+    },
+    "OfflineGen_ZeroShot - PureNeural_Online": {
+      "tm_mse": {
+        "mean_delta": 0.0010704663271047254,
+        "median_delta": 0.0007931882201650791,
+        "mean_pct": 13.60341872932842,
+        "cluster_boot_ci95": [
+          -0.0006489232503877505,
+          0.0025760756314186727
+        ],
+        "scenes_a_lt_b": 4,
+        "n_scenes": 36,
+        "families_a_lt_b": 1,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.005373517951466306,
+          "BunnyTeapotGallery": 0.0005662204038951219,
+          "InstancedColonnade1M": 0.002220827652965784,
+          "TexturedVilla": 0.0027585437394089867,
+          "SkinnedArena": 0.00010921584810817588,
+          "CyberHallPBR": -0.004239974361280289,
+          "ObjMuseum": 0.0003025146170072256,
+          "BotanicalAtrium": 0.00074425598643047,
+          "NordicFoundry": 0.0017990751059407495
+        },
+        "unseen2_delta": 0.0012716655461856097,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.0017990751059407495,
+        "foundry_a_lt_b": 0
+      },
+      "hdr_mse": {
+        "mean_delta": -66.80751398254046,
+        "median_delta": -0.36869514071137205,
+        "mean_pct": -99.33672267644059,
+        "cluster_boot_ci95": [
+          -195.34315657711963,
+          -1.312578515710833
+        ],
+        "scenes_a_lt_b": 26,
+        "n_scenes": 36,
+        "families_a_lt_b": 6,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.0116135058628911,
+          "BunnyTeapotGallery": -5.54752738349715,
+          "InstancedColonnade1M": -6.889878710659236,
+          "TexturedVilla": 0.05857052061879642,
+          "SkinnedArena": -0.01093745397497866,
+          "CyberHallPBR": -575.6793751286149,
+          "ObjMuseum": 5.148898676294797e-05,
+          "BotanicalAtrium": -12.362508719208037,
+          "NordicFoundry": -0.847633962378354
+        },
+        "unseen2_delta": -6.605071340793196,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.847633962378354,
+        "foundry_a_lt_b": 4
+      },
+      "tm_ssim": {
+        "mean_delta": -0.03160704601576559,
+        "median_delta": -0.045142850305447735,
+        "mean_pct": -5.329971271241701,
+        "cluster_boot_ci95": [
+          -0.05533421191906669,
+          -0.00591296466277933
+        ],
+        "scenes_a_lt_b": 26,
+        "n_scenes": 36,
+        "families_a_lt_b": 6,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.08283248924654502,
+          "BunnyTeapotGallery": -0.01153655258557243,
+          "InstancedColonnade1M": 0.03448956566009667,
+          "TexturedVilla": -0.05355899387760524,
+          "SkinnedArena": 0.0043829529478462415,
+          "CyberHallPBR": 0.004038347496061814,
+          "ObjMuseum": -0.05070055115987607,
+          "BotanicalAtrium": -0.07260614664604995,
+          "NordicFoundry": -0.056139546730246404
+        },
+        "unseen2_delta": -0.06437284668814817,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.056139546730246404,
+        "foundry_a_lt_b": 4
+      },
+      "total_ms": {
+        "mean_delta": -2.712647569444444,
+        "median_delta": -1.9279812499999984,
+        "mean_pct": -8.112512348270938,
+        "cluster_boot_ci95": [
+          -4.225408333333332,
+          -1.6921231249999997
+        ],
+        "scenes_a_lt_b": 33,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -3.3172875,
+          "BunnyTeapotGallery": -2.8060968749999997,
+          "InstancedColonnade1M": -2.264065624999999,
+          "TexturedVilla": -1.371159374999995,
+          "SkinnedArena": -0.9680218750000007,
+          "CyberHallPBR": -8.026671874999998,
+          "ObjMuseum": -1.461259375,
+          "BotanicalAtrium": -1.8213500000000016,
+          "NordicFoundry": -2.377915624999999
+        },
+        "unseen2_delta": -2.0996328125000003,
+        "unseen2_a_lt_b": 7,
+        "foundry_delta": -2.377915624999999,
+        "foundry_a_lt_b": 4
+      }
+    },
+    "OfflineGen_OnlineAdapt - OfflineGen_ZeroShot": {
+      "tm_mse": {
+        "mean_delta": 0.15039655650820116,
+        "median_delta": 0.20650542603394578,
+        "mean_pct": 1682.3701243172113,
+        "cluster_boot_ci95": [
+          0.07622914549570031,
+          0.22450100430674316
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.0813688908134517,
+          "BunnyTeapotGallery": 0.00634715265289177,
+          "InstancedColonnade1M": 0.21007439196712083,
+          "TexturedVilla": 0.28358258729721497,
+          "SkinnedArena": 0.01317401426644973,
+          "CyberHallPBR": 0.2870555845521488,
+          "ObjMuseum": 0.0025839820009276888,
+          "BotanicalAtrium": 0.253493595196783,
+          "NordicFoundry": 0.2158888098268218
+        },
+        "unseen2_delta": 0.23469120251180242,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.2158888098268218,
+        "foundry_a_lt_b": 0
+      },
+      "hdr_mse": {
+        "mean_delta": 514766616.3133366,
+        "median_delta": 4315.877691570491,
+        "mean_pct": 115398387664.45848,
+        "cluster_boot_ci95": [
+          103542.91107521222,
+          1361722364.3949018
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 42.38435961095697,
+          "BunnyTeapotGallery": 0.02169611891543874,
+          "InstancedColonnade1M": 465900.6253693882,
+          "TexturedVilla": 5778.870884874514,
+          "SkinnedArena": 0.06672931019926014,
+          "CyberHallPBR": 820831515.7289811,
+          "ObjMuseum": 0.00531303719860263,
+          "BotanicalAtrium": 3811090687.306964,
+          "NordicFoundry": 505621.80973080714
+        },
+        "unseen2_delta": 1905798154.5583477,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 505621.80973080714,
+        "foundry_a_lt_b": 0
+      },
+      "tm_ssim": {
+        "mean_delta": -0.1881803827715885,
+        "median_delta": -0.18143067258975437,
+        "mean_pct": -33.5199064676556,
+        "cluster_boot_ci95": [
+          -0.23583286031056266,
+          -0.14277997581212817
+        ],
+        "scenes_a_lt_b": 36,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.09021036949926209,
+          "BunnyTeapotGallery": -0.09541305501452252,
+          "InstancedColonnade1M": -0.155063957302543,
+          "TexturedVilla": -0.3045340089317566,
+          "SkinnedArena": -0.29645034189301267,
+          "CyberHallPBR": -0.20968989339864677,
+          "ObjMuseum": -0.15679625478646825,
+          "BotanicalAtrium": -0.18810906824235202,
+          "NordicFoundry": -0.19735649587573248
+        },
+        "unseen2_delta": -0.19273278205904226,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.19735649587573248,
+        "foundry_a_lt_b": 4
+      },
+      "total_ms": {
+        "mean_delta": 13.936842013888889,
+        "median_delta": 14.11549375,
+        "mean_pct": 45.359681568590595,
+        "cluster_boot_ci95": [
+          13.657799331597221,
+          14.182946493055555
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 14.365496875000002,
+          "BunnyTeapotGallery": 13.911015624999997,
+          "InstancedColonnade1M": 13.388346875,
+          "TexturedVilla": 14.452631249999994,
+          "SkinnedArena": 13.167800000000002,
+          "CyberHallPBR": 13.97855625,
+          "ObjMuseum": 14.288812500000002,
+          "BotanicalAtrium": 13.846074999999999,
+          "NordicFoundry": 14.032843750000001
+        },
+        "unseen2_delta": 13.939459375,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 14.032843750000001,
+        "foundry_a_lt_b": 0
+      }
+    },
+    "OfflineGen_OnlineAdapt - PureNeural_Online": {
+      "tm_mse": {
+        "mean_delta": 0.15146702283530586,
+        "median_delta": 0.20889055697584158,
+        "mean_pct": 1924.8333956345327,
+        "cluster_boot_ci95": [
+          0.07729949916813322,
+          0.22559276318774726
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.086742408764918,
+          "BunnyTeapotGallery": 0.006913373056786892,
+          "InstancedColonnade1M": 0.2122952196200866,
+          "TexturedVilla": 0.286341131036624,
+          "SkinnedArena": 0.013283230114557905,
+          "CyberHallPBR": 0.28281561019086854,
+          "ObjMuseum": 0.0028864966179349147,
+          "BotanicalAtrium": 0.25423785118321346,
+          "NordicFoundry": 0.21768788493276253
+        },
+        "unseen2_delta": 0.235962868057988,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.21768788493276253,
+        "foundry_a_lt_b": 0
+      },
+      "hdr_mse": {
+        "mean_delta": 514766549.5058225,
+        "median_delta": 4315.965887453536,
+        "mean_pct": 765411237.7947762,
+        "cluster_boot_ci95": [
+          103540.1530422161,
+          1361722293.4120576
+        ],
+        "scenes_a_lt_b": 5,
+        "n_scenes": 36,
+        "families_a_lt_b": 1,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 42.39597311681986,
+          "BunnyTeapotGallery": -5.525831264581711,
+          "InstancedColonnade1M": 465893.7354906775,
+          "TexturedVilla": 5778.929455395133,
+          "SkinnedArena": 0.055791856224281476,
+          "CyberHallPBR": 820830940.0496061,
+          "ObjMuseum": 0.0053645261853655785,
+          "BotanicalAtrium": 3811090674.944455,
+          "NordicFoundry": 505620.96209684474
+        },
+        "unseen2_delta": 1905798147.953276,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 505620.96209684474,
+        "foundry_a_lt_b": 0
+      },
+      "tm_ssim": {
+        "mean_delta": -0.2197874287873541,
+        "median_delta": -0.21408175979342667,
+        "mean_pct": -37.06327635402416,
+        "cluster_boot_ci95": [
+          -0.2691059672202484,
+          -0.1704778562564492
+        ],
+        "scenes_a_lt_b": 36,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.1730428587458071,
+          "BunnyTeapotGallery": -0.10694960760009495,
+          "InstancedColonnade1M": -0.12057439164244632,
+          "TexturedVilla": -0.35809300280936185,
+          "SkinnedArena": -0.2920673889451665,
+          "CyberHallPBR": -0.20565154590258497,
+          "ObjMuseum": -0.20749680594634431,
+          "BotanicalAtrium": -0.260715214888402,
+          "NordicFoundry": -0.2534960426059789
+        },
+        "unseen2_delta": -0.2571056287471904,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.2534960426059789,
+        "foundry_a_lt_b": 4
+      },
+      "total_ms": {
+        "mean_delta": 11.224194444444445,
+        "median_delta": 11.796925000000002,
+        "mean_pct": 33.567359451931374,
+        "cluster_boot_ci95": [
+          9.722253255208335,
+          12.248611223958331
+        ],
+        "scenes_a_lt_b": 1,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 11.048209375,
+          "BunnyTeapotGallery": 11.10491875,
+          "InstancedColonnade1M": 11.124281250000001,
+          "TexturedVilla": 13.081471875,
+          "SkinnedArena": 12.199778125,
+          "CyberHallPBR": 5.951884375000001,
+          "ObjMuseum": 12.827553125000001,
+          "BotanicalAtrium": 12.024724999999998,
+          "NordicFoundry": 11.654928125000001
+        },
+        "unseen2_delta": 11.8398265625,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 11.654928125000001,
+        "foundry_a_lt_b": 0
+      }
+    },
+    "OfflineGen_OnlineAdapt - NBSRF5_NoShadowHead_HWRT": {
+      "tm_mse": {
+        "mean_delta": 0.15548268765786588,
+        "median_delta": 0.21417947870878884,
+        "mean_pct": 4034.913481918982,
+        "cluster_boot_ci95": [
+          0.0793220649322513,
+          0.2318860328461426
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 0.08853956031805998,
+          "BunnyTeapotGallery": 0.007361976757093672,
+          "InstancedColonnade1M": 0.2176698686516618,
+          "TexturedVilla": 0.2880034565631978,
+          "SkinnedArena": 0.013761002811962958,
+          "CyberHallPBR": 0.30223001400235955,
+          "ObjMuseum": 0.003021483575922752,
+          "BotanicalAtrium": 0.2580697164727169,
+          "NordicFoundry": 0.2206871097678175
+        },
+        "unseen2_delta": 0.2393784131202672,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 0.2206871097678175,
+        "foundry_a_lt_b": 0
+      },
+      "hdr_mse": {
+        "mean_delta": 514766616.38041264,
+        "median_delta": 4315.982804983964,
+        "mean_pct": 135821697290.6008,
+        "cluster_boot_ci95": [
+          103542.9654291441,
+          1361722364.5175679
+        ],
+        "scenes_a_lt_b": 2,
+        "n_scenes": 36,
+        "families_a_lt_b": 1,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 42.408034841397246,
+          "BunnyTeapotGallery": 0.039561264105308226,
+          "InstancedColonnade1M": 465900.8814093423,
+          "TexturedVilla": 5778.989564223935,
+          "SkinnedArena": 0.05633622735521721,
+          "CyberHallPBR": 820831515.808757,
+          "ObjMuseum": -0.08098230532609133,
+          "BotanicalAtrium": 3811090687.415376,
+          "NordicFoundry": 505621.9056563935
+        },
+        "unseen2_delta": 1905798154.6605163,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 505621.9056563935,
+        "foundry_a_lt_b": 0
+      },
+      "tm_ssim": {
+        "mean_delta": -0.31641894050262886,
+        "median_delta": -0.33245983131695467,
+        "mean_pct": -45.88192558788683,
+        "cluster_boot_ci95": [
+          -0.3612336078872295,
+          -0.2668521045387683
+        ],
+        "scenes_a_lt_b": 36,
+        "n_scenes": 36,
+        "families_a_lt_b": 9,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": -0.268695740764053,
+          "BunnyTeapotGallery": -0.1668228450721938,
+          "InstancedColonnade1M": -0.30016072135423644,
+          "TexturedVilla": -0.4280772785032589,
+          "SkinnedArena": -0.3517439811723132,
+          "CyberHallPBR": -0.356350479725965,
+          "ObjMuseum": -0.2640151963539621,
+          "BotanicalAtrium": -0.380028737412655,
+          "NordicFoundry": -0.33187548416502255
+        },
+        "unseen2_delta": -0.35595211078883876,
+        "unseen2_a_lt_b": 8,
+        "foundry_delta": -0.33187548416502255,
+        "foundry_a_lt_b": 4
+      },
+      "total_ms": {
+        "mean_delta": 17.326217708333335,
+        "median_delta": 17.274781249999997,
+        "mean_pct": 63.382880648284996,
+        "cluster_boot_ci95": [
+          15.878570677083333,
+          18.709075347222225
+        ],
+        "scenes_a_lt_b": 0,
+        "n_scenes": 36,
+        "families_a_lt_b": 0,
+        "n_families": 9,
+        "per_family_mean_delta": {
+          "CrytekSponza": 16.339675,
+          "BunnyTeapotGallery": 19.421603125,
+          "InstancedColonnade1M": 15.6824625,
+          "TexturedVilla": 18.483303125,
+          "SkinnedArena": 18.93451875,
+          "CyberHallPBR": 13.409790625,
+          "ObjMuseum": 20.818150000000003,
+          "BotanicalAtrium": 16.173459375,
+          "NordicFoundry": 16.672996875000003
+        },
+        "unseen2_delta": 16.423228125,
+        "unseen2_a_lt_b": 0,
+        "foundry_delta": 16.672996875000003,
+        "foundry_a_lt_b": 0
+      }
+    }
+  },
+  "_meta": {
+    "exp_id": "exp_024_paired_bootstrap",
+    "git_commit": "1064e7e23cb59a5726206b40bdab298621c13b93",
+    "git_dirty": true,
+    "seeds": [
+      30000,
+      30001,
+      30002,
+      30003,
+      30004,
+      30005,
+      30006,
+      30007,
+      30008,
+      30009,
+      30010,
+      30011,
+      30012,
+      30013,
+      30014,
+      30015,
+      30016,
+      30017,
+      30018,
+      30019,
+      30020,
+      30021,
+      30022,
+      30023,
+      30024,
+      30025,
+      30026,
+      30027,
+      30028,
+      30029,
+      30030,
+      30031,
+      30032,
+      30033,
+      30034,
+      30035
+    ],
+    "config": {
+      "bootstrap_replicates": 10000,
+      "n_families": 9
+    },
+    "command": "scripts/analyze_exp024_paired.py",
+    "timestamp_utc": "2026-12-17T05:17:23+00:00",
+    "python": "3.12.10",
+    "tuning_seeds": []
+  }
+}

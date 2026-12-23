@@ -285,6 +285,54 @@ To eliminate methodological confounds from `exp_015`–`exp_022` (unpaired `±1.
 
 ---
 
+## 11. Zero-Crutch Pure-Neural Online vs. Offline Generalizable U-Net Reconstruction (`exp_024`, Ledger `C65..C67`)
+
+To quantify directly how much of real-time neural GI accuracy comes from classical SVGF/TAA/ReSTIR/per-pixel CV crutches versus neural inference alone, `exp_024_pure_neural_vs_offline_gen` strips **all four classical GI crutches (`0` SVGF passes, `0` TAA passes, `0` ReSTIR spatial reuse, `0` per-pixel CV bounce rays)** — leaving only primary visibility/direct NEE and `1/16` jittered 4-bounce sparse probes (`55,062.2` GI bounce rays/frame, `16.0×` fewer than `MullerNRC_SVGF_HWRT`'s `880,548.5`) — and evaluates two contrasting neural-first paradigms across `TEST_SEEDS_EXP24 = 30000..30035` (`9 families × 4 seeds = 36` scenes @ `1280×720` vs `512-spp` 6-bounce MC ref, adding a **never-tuned 9th family `NordicFoundry`**):
+
+1. **Option 1 (`PureNeural_Online`, `gi_mode = 12`):** Zero offline training data. Couples `NeuralField64+` (`hash_neural_field.cu`, `672,390` FP32 params, `4×64` FP16 WMMA + `F=4` hash + 6-octave tri-wave + one-blob roughness/`|n·wo|`/`SpecFrac`) with an online leave-one-out self-supervised `OnlineNeuralRecon` (`708`-param `16→24→12` MLP outputting learned bilateral spatial/temporal filter parameters and `[0.65, 1.45]` pre-blend calibration, with block-shared SMEM gradient reduction). Selected strictly on `VAL_SEEDS_EXP24` (`n=14`): `cfg5_4x2048_lr010` (`4×2048`, `lr = 0.010`, `ema = 0.90`).
+2. **Option 3 (`OfflineGen_ZeroShot`, `gi_mode = 13`) & Option 3+ (`OfflineGen_OnlineAdapt`, `gi_mode = 14`):** `OfflineGenUNet` (`74,204` FP32 params, `12→32→48` 3-scale NCHW U-Net) trained strictly offline in PyTorch via 2-stage temporal bootstrapping on `120+16` disjoint procedural `SyntheticTrainRoom` scenes (`val_tm_mse = 0.00610` vs `0.08510` untrained on `n=16` `OfflineVal`) and executed bit-compatibly in `neural_recon_unet.cu` (zero-shot `gi_mode = 13` freezes weights; `gi_mode = 14` additionally blends online `NeuralField64+` predictions).
+
+![Official 9-Family Pure-Neural Showcase](../results/exp_024_pure_neural_vs_offline_gen/exp024_official_showcase.png)
+*Figure 8 (`exp_024`): `1280×720` comparison across 9 families including unseen `BotanicalAtrium` and never-tuned `NordicFoundry` (`PureMC_1spp`, `MullerNRC_SVGF`, `NBSRF5_NoShad`, `PureNeural_Online`, `OfflineGen_ZeroShot`, `OfflineGen_OnlineAdapt`, `512-spp` MC ref).*
+
+### Empirical Results & Honest Refutations (`n = 36`, 9-Family Cluster Bootstrap)
+
+- **Controlled Pure-Neural Reconstruction (`C66`):**
+  - **`PureNeural_Online` (`gi_mode = 12`)** reaches `tm_mse = 0.00787 ± 0.00323`, `tm_ssim = 0.5930 ± 0.0563`, `33.44 ± 1.53 ms` (`29.9 FPS`), cutting `tm_mse` by **`4.26×` vs `PureMC_EqualTime` (`0.03352 ± 0.00763`, `49.55 ms`)** and clearing **all 4 Option-1 null controls**: `Null_NoRecon_NeuralFieldOnly` (`0.00873`, delta `-0.000859`, `95% CI [-0.001732, -0.000142]`, `29/36` scenes, `8/8` `Unseen2`), `Null_BlindZero_PureNeural` (`0.01513`, `-48.0%`, `32/36`), `Null_Untrained_PureNeural` (`0.02933`, `-73.2%`, `36/36`), and `Null_RawSparseNoNet` (`0.05297`, `-85.1%`, `36/36`).
+  - **`OfflineGen_ZeroShot` (`gi_mode = 13`)** reaches `tm_mse = 0.00894 ± 0.00274`, **`hdr_mse = 0.4461` (`max_hdr = 63.9`)**, `tm_ssim = 0.5614 ± 0.0598`, **`30.73 ± 0.60 ms` (`32.5 FPS`)** — running **`-3.52 ms` (`-10.3%`, `CI [-6.31, -1.10] ms`, `29/36`)** faster than `MullerNRC_SVGF_HWRT` (`34.25 ms`) and `-2.71 ms` (`33/36`) faster than `PureNeural_Online` while beating `Null_Untrained_OfflineGen` (`0.08364`, `-89.3%`, `36/36`) and `Null_BlindZero_OfflineGen` (`0.05484`, `-83.7%`, `36/36`) and generalizing zero-shot to `Unseen2` (`0.00870`; `NordicFoundry 0.00941`).
+  - On brand-new never-tuned `NordicFoundry` (`n = 4`), `NBSRF5_NoShadowHead_HWRT` (`0.00461`, `SSIM 0.5543`, `hdr_mse 0.0770`, `27.46 ms`) leads `MullerNRC_SVGF_HWRT` (`0.00504`, `SSIM 0.5524`, `hdr_mse 0.0799`, `34.14 ms`).
+- **Pre-Registered Superiority Falsifiers Refuted (`C67: REFUTED`):**
+  1. *Falsifier 1 (Quality vs SVGF Baselines):* Neither pure-neural engine matches `MullerNRC_SVGF_HWRT` (`0.00406`, `SSIM 0.6944`) or `NBSRF5_NoShadowHead_HWRT` (`0.00385`, `SSIM 0.6896`; `0/36` wins for both Option 1 and Option 3). Moreover, without SVGF spatial outlier clamping, `PureNeural_Online` suffers unclipped specular/probe HDR spikes on glossy neon scenes (`CyberHallPBR` drives `hdr_mse = 67.25`, `max_hdr = 19,817.3`), whereas `OfflineGen_ZeroShot` keeps `hdr_mse = 0.4461` (`max_hdr = 63.9`) but exhibits `4×4`/`8×8` sparse-probe checkerboard artifacts.
+  2. *Falsifier 2 (`<= 20.0 ms` Speed Target):* `PureNeural_Online` (`33.44 ms`: `orecon` `18.29 ms` + `nf_train` `7.96 ms`) and `OfflineGen_ZeroShot` (`30.73 ms`: FP32 NCHW `UNet` `22.92 ms`) miss `<= 20.0 ms` and trail `NBSRF5_NoShadowHead_HWRT` (`27.34 ms`).
+  3. *Falsifier 3 (`OfflineGen_OnlineAdapt`, `gi_mode = 14`):* Feeding dense `NeuralField64+` irradiance (`16×` larger channel sum than sparse `1/16` probes) into frozen `OfflineGenUNet` triggers `expm1(softplus)` blowout (`tm_mse = 0.15934`, `hdr_mse = 5.15e8`, `44.66 ms`, `0/36` wins), demonstrating that dense online adaptation requires explicit fine-tuning or normalized residuals.
+
+---
+
+## 12. `NeuralPT_WMMA`: FP16 Tensor-Core Recurrent PixelUnshuffle U-Net + Adaptive Specular HWRT (`exp_025`, Ledger `C68..C70`)
+
+To address the three failures exposed in `exp_024`—the `22.9 ms` FP32 NCHW U-Net bottleneck, sparse `1/16` misses on glossy/mirror reflections, and `gi_mode = 14` input-scale blowout—`exp_025_neural_pt_wmma` evaluates **`NeuralPT_WMMA` (`gi_mode = 15`)**, still with **`0` SVGF passes, `0` Karis TAA passes, and `0` ReSTIR spatial reuse**:
+
+1. **Online `NeuralField64+` Co-Trained Into Input Features:** Sparse `1/16` multi-bounce probes (`55,198` diffuse rays/f) + online `NeuralField64+` predictions + `269,423` total bounce rays/f including full-res mirror (`rough < 0.07, sf > 0.25`) and `1/2` checkerboard glossy (`rough < 0.30, sf > 0.05`) 1-spp HWRT rays (`2.65×` fewer GI rays than `NBSRF5` and `3.28×` fewer than `MullerNRC_SVGF`).
+2. **`NeuralReconWMMA` (`neural_recon_wmma.cu`, `61,728` params):** Compresses `[24, H, W]` via `PixelUnshuffle(2)` + 16-ch motion-warped recurrent hidden state (`[H/2, W/2, 112]` NHWC FP16), executes `64×64` WMMA `1×1` pointwise and horizontal-reuse `half2` depthwise `3×3` layers captured in a single `CudaGraph` (`4.06 ms` total pack+graph+decode @ `1280×720`), and predicts bounded `expm1(softplus(clamp(raw, -12, 4.5))) + nn * (2 * sigmoid(g))`. Trained strictly offline via 4-frame truncated BPTT across `240+24` disjoint 4-archetype `SyntheticTrainWorld` sequences (`val_tm_mse = 0.00947` vs `0.04485` untrained on `n = 24`).
+
+![Unseen CathedralVault 2x2 Comparison](../results/exp_025_neural_pt_wmma/renders/CathedralVault_compare_2x2.png)
+*Figure 9 (`exp_025`): Native `1280×720` quads on never-tuned 10th family `CathedralVault` (`PureMC_1spp`, `NBSRF5_NoShad`, `NeuralPT_WMMA`, `512-spp` MC Ref).*
+
+| Method (`exp_025`, `n = 40`) | `tm_mse` (↓) ± 95% CI | `hdr_mse` (↓) | `tm_ssim` (↑) | `720p` ms (↓) | `Unseen3` / `Cathedral` `tm_mse` |
+|---|---|---|---|---|---|
+| **`NBSRF5_NoShadowHead_HWRT` (`m10`)** | **0.00370 ± 0.00127** | 0.3632 | 0.6880 | 26.24 ± 0.89 | **0.00341** / **0.00240** |
+| **`MullerNRC_SVGF_HWRT` (`m11`)** | 0.00395 ± 0.00127 | 0.3740 | **0.6916** | 33.05 ± 1.39 | 0.00367 / 0.00290 |
+| **`NeuralPT_WMMA` (`m15`, 0 SVGF/TAA)** | 0.00596 ± 0.00141 | **0.3233** | 0.6038 | **25.22 ± 0.63** | 0.00634 / 0.00709 |
+| `Null_NoOnlineNF_WMMA` (`nrc=0`) | 0.00995 ± 0.00251 | 0.4110 | 0.5539 | 20.98 ± 0.60 | 0.00980 / 0.01282 |
+| `Null_NoSpecRay_WMMA` (`dual=0`) | 0.01345 ± 0.00470 | 0.5555 | 0.5485 | 21.50 ± 0.41 | 0.01422 / 0.01428 |
+| `Null_Untrained_WMMA` / `BlindZero` | `0.03761 / 0.04294` | `0.6619 / 0.7581` | `0.3207 / 0.3680` | `20.86 / 23.50` | `0.02553 / 0.05461` (`Unseen3`) |
+| `PureMC_1spp` / `PureMC_EqualTime` | `0.04995 / 0.03795` | `2.4368 / 1.2213` | `0.2398 / 0.2766` | `25.28 / 49.28` | `0.07282 / 0.05527` (`Unseen3`) |
+
+- **What Improved (`C68`, `C69`):** `NeuralPT_WMMA` cuts `tm_mse` by `-33%` vs `exp_024` `OfflineGen_ZeroShot` (`0.00596 vs 0.00894`), eliminates HDR blowout (`hdr_mse = 0.3233`), beats `PureMC_EqualTime` (`-84.30%`, `6.37×`, `40/40`), beats `NBSRF5` on `BunnyTeapotGallery` (`4/4` seeds), runs faster than both `MullerNRC_SVGF_HWRT` (`-7.83 ms`, `40/40`) and `NBSRF5` (`-1.01 ms`, `27/40`), and both `NeuralField64+` (`-40.10%`, `40/40`) and adaptive specular HWRT (`-55.69%`, `39/40`) generalize across `10/10` families (`12/12` `Unseen3`).
+- **Pre-Registered Falsifiers (`C70: REFUTED`):** `NeuralPT_WMMA` still trails `NBSRF5` (`+0.00226` `tm_mse`, `CI [+0.00129, +0.00321]`, `4/40` wins; `tm_ssim -0.08416`, `0/40`) and misses `<= 22.0 ms` (`25.22 ms` w/ D2H readback) because predicting full direct+indirect irradiance through a `2×2` U-Net softens full-res shadow/texture contrast (`CrytekSponza`) and shifts warm indirect bounce tones (`CathedralVault`). ([results.json](../results/exp_025_neural_pt_wmma/results.json), [paired_analysis.json](../results/exp_025_neural_pt_wmma/paired_analysis.json))
+
+---
+
 1. Müller, T., Rousselle, F., Novák, J., & Keller, A. (2021). *Real-time Neural Radiance Caching for Path Tracing*. ACM Transactions on Graphics (SIGGRAPH), 40(4), 36:1–36:16.
 2. Müller, T., Evans, A., Schied, C., & Keller, A. (2022). *Instant Neural Graphics Primitives with a Multiresolution Hash Encoding*. ACM Transactions on Graphics (SIGGRAPH), 41(4), 102:1–102:15.
 3. Bitterli, B., Wyman, C., Pharr, M., Shirley, P., Lefohn, A., & Jarosz, W. (2020). *Spatiotemporal Reservoir Resampling for Real-Time Ray Tracing with Direct Lighting*. ACM Transactions on Graphics (SIGGRAPH), 39(4), 148:1–148:17.

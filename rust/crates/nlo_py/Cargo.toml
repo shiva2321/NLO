@@ -14,3 +14,9 @@ numpy = "0.24"
 nlo_core = { path = "../nlo_core" }
 nlo_cuda = { path = "../nlo_cuda" }
 nlo_vk = { path = "../nlo_vk" }
+
+# nlo_cuda is mostly thin cudarc launch glue + embedded cubins (all hot GPU math is nvcc -O3);
+# lowering LLVM opt-level avoids OOM on 8k+ line cuda_aaa_gi.rs under tight Windows commit limits.
+[profile.release.package.nlo_cuda]
+opt-level = 0
+codegen-units = 1

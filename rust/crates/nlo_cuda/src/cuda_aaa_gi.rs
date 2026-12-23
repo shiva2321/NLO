@@ -10,7 +10,7 @@
 //! - Optional Zero-Copy GPU RGBA8 Output Pointer for Vulkan `VK_KHR_external_memory_win32` Swapchain Viewer!
 
 use crate::{div_ceil, CudaEngine};
-use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, DriverError, LaunchConfig, PushKernelArg};
+use cudarc::driver::{result as cu_result, CudaFunction, CudaGraph, CudaModule, CudaSlice, DevicePtr, DriverError, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
 use nlo_core::bvh_mesh::EnvSkyFog;
 use nlo_core::mc_3d::McCamera3D;
@@ -24,8 +24,14 @@ const HASH_NBSRF_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_n
 const HASH_NBSRF_V3_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_nbsrf_v3.cubin"));
 const HASH_NBSRF_V4_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_nbsrf_v4.cubin"));
 const HASH_NBSRF_V5_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_nbsrf_v5.cubin"));
+const HASH_NBSRF_V6_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_nbsrf_v6.cubin"));
 const HASH_NRC_MULLER_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_nrc_muller.cubin"));
+const HASH_NEURAL_FIELD_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_neural_field.cubin"));
+const NEURAL_RECON_UNET_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/neural_recon_unet.cubin"));
+const NEURAL_RECON_WMMA_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/neural_recon_wmma.cubin"));
 const SVGF_DUAL_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/svgf_dual.cubin"));
+const ONLINE_KPN_REBLUR_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/online_kpn_reblur.cubin"));
+const KPCN_WMMA_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kpcn_wmma.cubin"));
 
 const QUERY_STRIDE: usize = 16;
 const MAX_TRAIN_DEPTH: usize = 3;
@@ -103,7 +109,15 @@ const V5_GUIDE_BASE: usize = V5_HEAD_SHAD_BASE + V5_MLP_PARAMS; // 801132
 const V5_GUIDE_W2_OFF: usize = 0;
 const V5_GUIDE_B2_OFF: usize = 192;
 pub const V5_TOTAL_PARAMS: usize = V5_GUIDE_BASE + 196; // 801328
-const V5_F16_WEIGHTS: usize = 3 * 2 * (V5_H_DIM * V5_H_DIM); // 13824 halfs
+const V5_F16_WEIGHTS: usize = 3 * 2 * (V5_H_DIM * V5_H_DIM); // 13824
+
+// N-BSRF 6.0 (exp_028): Balanced Prime Hash + SH2 Directional CV + Live HWRT Replay
+const V6_SH_BASE: usize = V5_TOTAL_PARAMS; // 801328
+const V6_SH_PARAMS: usize = (27 * V5_H_DIM) + 27; // 1323
+pub const V6_TOTAL_PARAMS: usize = V6_SH_BASE + V6_SH_PARAMS; // 802651
+const V6_SH_PACKED_U32: usize = 14;
+const V6_REPLAY_CAP: usize = 32768;
+const V6_HARVEST_MAX: usize = 4096;
 
 // Faithful Müller et al. (2021) 4x64 Area-Spread NRC layout (gi_mode = 11)
 const MULLER_GRID_PARAMS: usize = HASH_LEVELS * HASH_SIZE * F_DIM; // 327680
@@ -111,6 +125,68 @@ const MULLER_H_DIM: usize = 64;
 const MULLER_MLP_PARAMS: usize = 4 * (MULLER_H_DIM * MULLER_H_DIM + MULLER_H_DIM) + 3 * MULLER_H_DIM + 3; // 16835
 pub const MULLER_TOTAL_PARAMS: usize = MULLER_GRID_PARAMS + MULLER_MLP_PARAMS; // 344515
 const MULLER_F16_WEIGHTS: usize = 4 * MULLER_H_DIM * MULLER_H_DIM; // 16384 halfs
+
+// Pure Neural Engine (exp_024: NeuralField64+ + OnlineNeuralRecon + OfflineGen_UNet, gi_mode = 12..14)
+pub const NF_TOTAL_PARAMS: usize = (5 * 32768 * 4) + 4 * (64 * 64 + 64) + 6 * 64 + 6; // 672390
+const NF_F16_WEIGHTS: usize = 4 * 64 * 64; // 16384 halfs
+
+// Zero-Data Online Nonlinear Noise2Noise KPN + ReBLUR (exp_027: gi_mode = 17)
+const KPN_HASH_BUCKETS: usize = 2048;
+const KPN_HASH_LEVELS: usize = 2;
+const KPN_HASH_DIM: usize = 4;
+const KPN_HASH_PARAMS: usize = KPN_HASH_BUCKETS * KPN_HASH_LEVELS * KPN_HASH_DIM; // 16384
+const KPN_IN_DIM: usize = 20;
+const KPN_H_DIM: usize = 32;
+const KPN_OUT_DIM: usize = 8;
+const KPN_W2_OFF: usize = KPN_HASH_PARAMS + (KPN_H_DIM * KPN_IN_DIM + KPN_H_DIM) + (KPN_H_DIM * KPN_H_DIM + KPN_H_DIM); // 18112
+pub const KPN_TOTAL_PARAMS: usize = KPN_W2_OFF + KPN_OUT_DIM * KPN_H_DIM + KPN_OUT_DIM; // 18376
+const KPN_SPLIT_COUNT: usize = 512;
+pub const OR_TOTAL_PARAMS: usize = 16 * 24 + 24 + 24 * 12 + 12; // 708
+pub const UNET_TOTAL_PARAMS: usize = 74204;
+pub const UNET_IN_CH: usize = 24;
+pub const UNET_OUT_CH: usize = 12;
+// NeuralPT_WMMA (exp_025: gi_mode = 15) & NeuralPT_Res (exp_026: gi_mode = 16)
+pub const NRW_TOTAL_PARAMS: usize = 61728;
+pub const NRW_PW_WT_F16: usize = 56832;
+pub const NRW_IN_CH: usize = 24;
+pub const NRW_H_CH: usize = 16;
+pub const NRW_OUT_CH: usize = 8;
+pub const NRW2_AUX_CH: usize = 39;
+const NRW_PW_LAYERS: [(usize, usize, i32, i32); 12] = [
+    (0, 0, 112, 48),
+    (5904, 5376, 48, 48),
+    (8256, 7680, 48, 64),
+    (12032, 10752, 64, 64),
+    (16192, 14848, 64, 96),
+    (23392, 20992, 96, 96),
+    (33664, 30208, 96, 64),
+    (39872, 36352, 128, 64),
+    (48768, 44544, 64, 48),
+    (51888, 47616, 96, 48),
+    (57024, 52224, 48, 48),
+    (59376, 54528, 48, 48),
+];
+// KPCN-WMMA (exp_031: gi_mode = 19) — convex spatiotemporal kernel-predicting Tensor-Core U-Net
+pub const KPCN_TOTAL_PARAMS: usize = 65648;
+pub const KPCN_PW_WT_F16: usize = 60672;
+pub const KPCN_IN_CH: usize = 24;
+pub const KPCN_H_CH: usize = 16;
+pub const KPCN_OUT_CH: usize = 28;
+pub const KPCN_HEAD_CH: usize = 128;
+const KPCN_PW_LAYERS: [(usize, usize, i32, i32); 12] = [
+    (0, 0, 112, 48),
+    (5904, 5376, 48, 48),
+    (8256, 7680, 48, 64),
+    (12032, 10752, 64, 64),
+    (16192, 14848, 64, 96),
+    (23392, 20992, 96, 96),
+    (33664, 30208, 96, 64),
+    (39872, 36352, 128, 64),
+    (48768, 44544, 64, 48),
+    (51888, 47616, 96, 48),
+    (57024, 52224, 48, 48),
+    (59376, 54528, 48, 128),
+];
 
 #[derive(Clone, Copy, Debug)]
 pub struct AaaGiConfig {
@@ -197,13 +273,18 @@ pub struct CudaAaaGiKernels {
     _mod_v4: Arc<CudaModule>,
     _mod_v5: Arc<CudaModule>,
     _mod_muller: Arc<CudaModule>,
+    _mod_nf: Arc<CudaModule>,
+    _mod_unet: Arc<CudaModule>,
     _mod_svgf: Arc<CudaModule>,
+    _mod_kpn: Arc<CudaModule>,
+    _mod_kpcn: Arc<CudaModule>,
     fn_gbuffer: CudaFunction,
     fn_restir_init: CudaFunction,
     fn_restir_spatial: CudaFunction,
     fn_gi_query: CudaFunction,
     fn_collect_train: CudaFunction,
     fn_pure_mc: CudaFunction,
+    fn_pure_mc_decomp: CudaFunction,
     fn_restir_gi_init: CudaFunction,
     fn_restir_gi_spatial: CudaFunction,
     // Wavefront Vulkan HW RT bridge kernels
@@ -252,6 +333,11 @@ pub struct CudaAaaGiKernels {
     fn_collect_train_v5: CudaFunction,
     fn_v5_gi_emit_rays: CudaFunction,
     fn_v5_gi_shade_hits: CudaFunction,
+    fn_copy_ray_pair: CudaFunction,
+    fn_v5_mb3_shade_b1: CudaFunction,
+    fn_v5_mb3_shade_bnext: CudaFunction,
+    fn_v5_mb3_accum_shadow: CudaFunction,
+    fn_v5_mb3_finalize_cv: CudaFunction,
     fn_v5_sync_f16: CudaFunction,
     fn_v5_eval_primary: CudaFunction,
     fn_v5_eval_tail: CudaFunction,
@@ -259,6 +345,19 @@ pub struct CudaAaaGiKernels {
     fn_v5_eval_cv_bounce: CudaFunction,
     fn_v5_train_head_wmma: CudaFunction,
     fn_v5_adamw_ema: CudaFunction,
+    // EXP_028: N-BSRF 6.0 (SH2-CV + Live HWRT Harvest Replay + Energy-Conserving ReBLUR, gi_mode = 18)
+    fn_v6_gi_emit_rays: CudaFunction,
+    fn_v6_gi_shade_hits: CudaFunction,
+    fn_v6_sync_f16: CudaFunction,
+    fn_v6_eval_primary: CudaFunction,
+    fn_v6_eval_tail: CudaFunction,
+    fn_v6_backup_targets: CudaFunction,
+    fn_v6_finalize_harvest: CudaFunction,
+    fn_v6_push_replay: CudaFunction,
+    fn_v6_sample_replay: CudaFunction,
+    fn_v6_eval_cv_bounce: CudaFunction,
+    fn_v6_train_head_wmma: CudaFunction,
+    fn_v6_adamw_ema: CudaFunction,
     // Müller et al. (2021) 4x64 Area-Spread NRC Baseline (gi_mode = 11)
     fn_collect_train_muller: CudaFunction,
     fn_muller_gi_emit_b1: CudaFunction,
@@ -269,6 +368,49 @@ pub struct CudaAaaGiKernels {
     fn_muller_backup_targets: CudaFunction,
     fn_muller_train_wmma: CudaFunction,
     fn_muller_adamw_ema: CudaFunction,
+    // Pure Neural Engine (exp_024: gi_mode = 12, 13, 14)
+    fn_nf_collect_train: CudaFunction,
+    fn_sparse_probe_emit: CudaFunction,
+    fn_sparse_probe_finish: CudaFunction,
+    fn_npt_emit_hybrid: CudaFunction,
+    fn_npt_finish_hybrid: CudaFunction,
+    fn_nf_init_params: CudaFunction,
+    fn_nf_sync_f16: CudaFunction,
+    fn_nf_eval_primary: CudaFunction,
+    fn_nf_eval_tail: CudaFunction,
+    fn_nf_backup_targets: CudaFunction,
+    fn_nf_train_step: CudaFunction,
+    fn_nf_adamw_ema: CudaFunction,
+    fn_nf_merge_probes: CudaFunction,
+    fn_orecon_init: CudaFunction,
+    fn_orecon_train_probes: CudaFunction,
+    fn_orecon_adamw: CudaFunction,
+    fn_orecon_infer_composite: CudaFunction,
+    fn_unet_init_rand: CudaFunction,
+    fn_unet_pack_input: CudaFunction,
+    fn_unet_conv1x1: CudaFunction,
+    fn_unet_conv3x3: CudaFunction,
+    fn_unet_avgpool: CudaFunction,
+    fn_unet_upconcat_1x1: CudaFunction,
+    fn_unet_decode_composite: CudaFunction,
+    fn_unet_pack_aux10: CudaFunction,
+    // NeuralPT_WMMA (exp_025: gi_mode = 15)
+    fn_nrw_transpose_pw_to_f16: CudaFunction,
+    fn_nrw_init_rand: CudaFunction,
+    fn_nrw_pack_unshuffle_nhwc: CudaFunction,
+    fn_nrw_pack_nchw_to_nhwc: CudaFunction,
+    fn_nrw_pw_wmma_nhwc: CudaFunction,
+    fn_nrw_dw3x3_nhwc: CudaFunction,
+    fn_nrw_avgpool2x2_nhwc: CudaFunction,
+    fn_nrw_up2x_concat_nhwc: CudaFunction,
+    fn_nrw_unpack_head_to_nchw: CudaFunction,
+    fn_nrw_decode_composite: CudaFunction,
+    fn_nrw_pack_capture_nchw: CudaFunction,
+    // NeuralPT_Res (exp_026: gi_mode = 16)
+    fn_nrw2_pregather_full: CudaFunction,
+    fn_nrw2_pack_unshuffle_nhwc: CudaFunction,
+    fn_nrw2_decode_composite: CudaFunction,
+    fn_nrw2_capture_pack: CudaFunction,
     // Single-Head NRC (WMMA + FP32)
     fn_sync_f16: CudaFunction,
     fn_eval_wmma: CudaFunction,
@@ -299,6 +441,25 @@ pub struct CudaAaaGiKernels {
     fn_vol_smooth: CudaFunction,
     fn_dual_composite: CudaFunction,
     fn_taa_resolve: CudaFunction,
+    fn_kpcn_taa_unbiased: CudaFunction,
+    // Zero-Data Online Nonlinear-N2N KPN + NRD ReBLUR (exp_027: gi_mode = 17)
+    fn_tlas_kpn_collect: CudaFunction,
+    fn_kpn_predict: CudaFunction,
+    fn_kpn_temporal: CudaFunction,
+    fn_kpn_spatial: CudaFunction,
+    fn_kpn_direct: CudaFunction,
+    fn_kpn_train_grads: CudaFunction,
+    fn_kpn_adamw_ema: CudaFunction,
+    // Pre-trained Convex Spatiotemporal KPCN-WMMA (exp_031: gi_mode = 19)
+    fn_kpcn_init_rand: CudaFunction,
+    fn_kpcn_reproject: CudaFunction,
+    fn_kpcn_pack_nhwc: CudaFunction,
+    fn_kpcn_blend: CudaFunction,
+    fn_kpcn_spatial: CudaFunction,
+    fn_kpcn_composite: CudaFunction,
+    fn_kpcn_p0_tiled: CudaFunction,
+    fn_kpcn_p1_packed: CudaFunction,
+    fn_kpcn_p2_composite: CudaFunction,
 }
 
 impl CudaAaaGiKernels {
@@ -309,8 +470,14 @@ impl CudaAaaGiKernels {
         let mod_v3 = eng.ctx.load_module(Ptx::from_binary(HASH_NBSRF_V3_CUBIN.to_vec()))?;
         let mod_v4 = eng.ctx.load_module(Ptx::from_binary(HASH_NBSRF_V4_CUBIN.to_vec()))?;
         let mod_v5 = eng.ctx.load_module(Ptx::from_binary(HASH_NBSRF_V5_CUBIN.to_vec()))?;
+        let mod_v6 = eng.ctx.load_module(Ptx::from_binary(HASH_NBSRF_V6_CUBIN.to_vec()))?;
         let mod_muller = eng.ctx.load_module(Ptx::from_binary(HASH_NRC_MULLER_CUBIN.to_vec()))?;
+        let mod_nf = eng.ctx.load_module(Ptx::from_binary(HASH_NEURAL_FIELD_CUBIN.to_vec()))?;
+        let mod_unet = eng.ctx.load_module(Ptx::from_binary(NEURAL_RECON_UNET_CUBIN.to_vec()))?;
+        let mod_nrw = eng.ctx.load_module(Ptx::from_binary(NEURAL_RECON_WMMA_CUBIN.to_vec()))?;
         let mod_svgf = eng.ctx.load_module(Ptx::from_binary(SVGF_DUAL_CUBIN.to_vec()))?;
+        let mod_kpn = eng.ctx.load_module(Ptx::from_binary(ONLINE_KPN_REBLUR_CUBIN.to_vec()))?;
+        let mod_kpcn = eng.ctx.load_module(Ptx::from_binary(KPCN_WMMA_CUBIN.to_vec()))?;
         Ok(Self {
             fn_gbuffer: mod_tlas.load_function("tlas_gbuffer_kernel")?,
             fn_restir_init: mod_tlas.load_function("tlas_restir_initial_kernel")?,
@@ -318,6 +485,7 @@ impl CudaAaaGiKernels {
             fn_gi_query: mod_tlas.load_function("tlas_gi_query_kernel")?,
             fn_collect_train: mod_tlas.load_function("tlas_collect_train_paths_kernel")?,
             fn_pure_mc: mod_tlas.load_function("tlas_pure_mc_kernel")?,
+            fn_pure_mc_decomp: mod_tlas.load_function("tlas_pure_mc_decomp_kernel")?,
             fn_restir_gi_init: mod_tlas.load_function("tlas_restir_gi_initial_kernel")?,
             fn_restir_gi_spatial: mod_tlas.load_function("tlas_restir_gi_spatial_kernel")?,
             fn_hwrt_shade_gbuf: mod_tlas.load_function("tlas_shade_gbuffer_from_hwrt_kernel")?,
@@ -361,6 +529,11 @@ impl CudaAaaGiKernels {
             fn_collect_train_v5: mod_tlas.load_function("tlas_collect_v5_train_kernel")?,
             fn_v5_gi_emit_rays: mod_tlas.load_function("tlas_v5_gi_emit_rays_kernel")?,
             fn_v5_gi_shade_hits: mod_tlas.load_function("tlas_v5_gi_shade_hits_kernel")?,
+            fn_copy_ray_pair: mod_tlas.load_function("tlas_copy_ray_pair_kernel")?,
+            fn_v5_mb3_shade_b1: mod_tlas.load_function("tlas_v5_mb3_shade_b1_kernel")?,
+            fn_v5_mb3_shade_bnext: mod_tlas.load_function("tlas_v5_mb3_shade_bnext_kernel")?,
+            fn_v5_mb3_accum_shadow: mod_tlas.load_function("tlas_v5_mb3_accum_shadow_kernel")?,
+            fn_v5_mb3_finalize_cv: mod_tlas.load_function("tlas_v5_mb3_finalize_cv_kernel")?,
             fn_v5_sync_f16: mod_v5.load_function("hash_nbsrf_v5_sync_fp16_kernel")?,
             fn_v5_eval_primary: mod_v5.load_function("hash_nbsrf_v5_eval_primary_kernel")?,
             fn_v5_eval_tail: mod_v5.load_function("hash_nbsrf_v5_eval_tail_kernel")?,
@@ -368,6 +541,18 @@ impl CudaAaaGiKernels {
             fn_v5_eval_cv_bounce: mod_v5.load_function("hash_nbsrf_v5_eval_cv_bounce_kernel")?,
             fn_v5_train_head_wmma: mod_v5.load_function("hash_nbsrf_v5_train_head_wmma_kernel")?,
             fn_v5_adamw_ema: mod_v5.load_function("hash_nbsrf_v5_adamw_ema_step_kernel")?,
+            fn_v6_gi_emit_rays: mod_tlas.load_function("tlas_v6_gi_emit_rays_kernel")?,
+            fn_v6_gi_shade_hits: mod_tlas.load_function("tlas_v6_gi_shade_hits_kernel")?,
+            fn_v6_sync_f16: mod_v6.load_function("hash_nbsrf_v6_sync_fp16_kernel")?,
+            fn_v6_eval_primary: mod_v6.load_function("hash_nbsrf_v6_eval_primary_kernel")?,
+            fn_v6_eval_tail: mod_v6.load_function("hash_nbsrf_v6_eval_tail_kernel")?,
+            fn_v6_backup_targets: mod_v6.load_function("hash_nbsrf_v6_backup_targets_kernel")?,
+            fn_v6_finalize_harvest: mod_v6.load_function("hash_nbsrf_v6_finalize_harvest_kernel")?,
+            fn_v6_push_replay: mod_v6.load_function("hash_nbsrf_v6_push_replay_kernel")?,
+            fn_v6_sample_replay: mod_v6.load_function("hash_nbsrf_v6_sample_replay_kernel")?,
+            fn_v6_eval_cv_bounce: mod_v6.load_function("hash_nbsrf_v6_eval_cv_bounce_kernel")?,
+            fn_v6_train_head_wmma: mod_v6.load_function("hash_nbsrf_v6_train_head_wmma_kernel")?,
+            fn_v6_adamw_ema: mod_v6.load_function("hash_nbsrf_v6_adamw_ema_step_kernel")?,
             fn_collect_train_muller: mod_tlas.load_function("tlas_collect_muller_train_kernel")?,
             fn_muller_gi_emit_b1: mod_tlas.load_function("tlas_muller_gi_emit_b1_kernel")?,
             fn_muller_gi_finish_b1: mod_tlas.load_function("tlas_muller_gi_finish_b1_kernel")?,
@@ -377,6 +562,46 @@ impl CudaAaaGiKernels {
             fn_muller_backup_targets: mod_muller.load_function("hash_muller_backup_targets_kernel")?,
             fn_muller_train_wmma: mod_muller.load_function("hash_muller_train_wmma_kernel")?,
             fn_muller_adamw_ema: mod_muller.load_function("hash_muller_adamw_ema_step_kernel")?,
+            fn_nf_collect_train: mod_tlas.load_function("tlas_nf_collect_train_kernel")?,
+            fn_sparse_probe_emit: mod_tlas.load_function("tlas_sparse_probe_emit_kernel")?,
+            fn_sparse_probe_finish: mod_tlas.load_function("tlas_sparse_probe_finish_kernel")?,
+            fn_npt_emit_hybrid: mod_tlas.load_function("tlas_npt_emit_hybrid_kernel")?,
+            fn_npt_finish_hybrid: mod_tlas.load_function("tlas_npt_finish_hybrid_kernel")?,
+            fn_nf_init_params: mod_nf.load_function("nf_init_params_kernel")?,
+            fn_nf_sync_f16: mod_nf.load_function("nf_sync_fp16_kernel")?,
+            fn_nf_eval_primary: mod_nf.load_function("nf_eval_primary_gbuf_kernel")?,
+            fn_nf_eval_tail: mod_nf.load_function("nf_eval_tail_kernel")?,
+            fn_nf_backup_targets: mod_nf.load_function("nf_backup_targets_kernel")?,
+            fn_nf_train_step: mod_nf.load_function("nf_train_step_kernel")?,
+            fn_nf_adamw_ema: mod_nf.load_function("nf_adamw_ema_step_kernel")?,
+            fn_nf_merge_probes: mod_nf.load_function("nf_merge_probes_kernel")?,
+            fn_orecon_init: mod_nf.load_function("orecon_init_params_kernel")?,
+            fn_orecon_train_probes: mod_nf.load_function("orecon_train_probes_kernel")?,
+            fn_orecon_adamw: mod_nf.load_function("orecon_adamw_step_kernel")?,
+            fn_orecon_infer_composite: mod_nf.load_function("orecon_infer_composite_kernel")?,
+            fn_unet_init_rand: mod_unet.load_function("unet_init_random_weights_kernel")?,
+            fn_unet_pack_input: mod_unet.load_function("unet_pack_input_kernel")?,
+            fn_unet_conv1x1: mod_unet.load_function("unet_conv1x1_nchw_kernel")?,
+            fn_unet_conv3x3: mod_unet.load_function("unet_conv3x3_nchw_kernel")?,
+            fn_unet_avgpool: mod_unet.load_function("unet_avgpool2x2_nchw_kernel")?,
+            fn_unet_upconcat_1x1: mod_unet.load_function("unet_upconcat_conv1x1_relu_kernel")?,
+            fn_unet_decode_composite: mod_unet.load_function("unet_decode_composite_kernel")?,
+            fn_unet_pack_aux10: mod_unet.load_function("unet_pack_aux_meta_kernel")?,
+            fn_nrw_transpose_pw_to_f16: mod_nrw.load_function("nrw_transpose_pw_to_f16_kernel")?,
+            fn_nrw_init_rand: mod_nrw.load_function("nrw_init_random_weights_kernel")?,
+            fn_nrw_pack_unshuffle_nhwc: mod_nrw.load_function("nrw_pack_unshuffle_nhwc_kernel")?,
+            fn_nrw_pack_nchw_to_nhwc: mod_nrw.load_function("nrw_pack_nchw_to_nhwc_kernel")?,
+            fn_nrw_pw_wmma_nhwc: mod_nrw.load_function("nrw_pw_wmma_nhwc_kernel")?,
+            fn_nrw_dw3x3_nhwc: mod_nrw.load_function("nrw_dw3x3_nhwc_kernel")?,
+            fn_nrw_avgpool2x2_nhwc: mod_nrw.load_function("nrw_avgpool2x2_nhwc_kernel")?,
+            fn_nrw_up2x_concat_nhwc: mod_nrw.load_function("nrw_up2x_concat_nhwc_kernel")?,
+            fn_nrw_unpack_head_to_nchw: mod_nrw.load_function("nrw_unpack_head_to_nchw_kernel")?,
+            fn_nrw_decode_composite: mod_nrw.load_function("nrw_decode_composite_kernel")?,
+            fn_nrw_pack_capture_nchw: mod_nrw.load_function("nrw_pack_capture_nchw_kernel")?,
+            fn_nrw2_pregather_full: mod_nrw.load_function("nrw2_pregather_full_kernel")?,
+            fn_nrw2_pack_unshuffle_nhwc: mod_nrw.load_function("nrw2_pack_unshuffle_nhwc_kernel")?,
+            fn_nrw2_decode_composite: mod_nrw.load_function("nrw2_decode_composite_kernel")?,
+            fn_nrw2_capture_pack: mod_nrw.load_function("nrw2_capture_pack_kernel")?,
             fn_sync_f16: mod_wmma.load_function("hash_nrc_sync_fp16_weights_kernel")?,
             fn_eval_wmma: mod_wmma.load_function("hash_nrc_eval_wmma_kernel")?,
             fn_eval_fp32: mod_wmma.load_function("hash_nrc_eval_fp32_kernel")?,
@@ -404,6 +629,23 @@ impl CudaAaaGiKernels {
             fn_vol_smooth: mod_svgf.load_function("svgf_vol_smooth_kernel")?,
             fn_dual_composite: mod_svgf.load_function("svgf_dual_composite_kernel")?,
             fn_taa_resolve: mod_svgf.load_function("svgf_taa_resolve_kernel")?,
+            fn_kpcn_taa_unbiased: mod_svgf.load_function("kpcn_taa_unbiased_kernel")?,
+            fn_tlas_kpn_collect: mod_tlas.load_function("tlas_kpn_n2n_collect_targets_kernel")?,
+            fn_kpn_predict: mod_kpn.load_function("kpn_predict_controls_kernel")?,
+            fn_kpn_temporal: mod_kpn.load_function("kpn_reblur_temporal_kernel")?,
+            fn_kpn_spatial: mod_kpn.load_function("kpn_reblur_spatial_kernel")?,
+            fn_kpn_direct: mod_kpn.load_function("kpn_reblur_direct_kernel")?,
+            fn_kpn_train_grads: mod_kpn.load_function("kpn_n2n_train_grads_kernel")?,
+            fn_kpn_adamw_ema: mod_kpn.load_function("kpn_adamw_ema_kernel")?,
+            fn_kpcn_init_rand: mod_kpcn.load_function("kpcn_init_random_weights_kernel")?,
+            fn_kpcn_reproject: mod_kpcn.load_function("kpcn_temporal_reproject_kernel")?,
+            fn_kpcn_pack_nhwc: mod_kpcn.load_function("kpcn_pack_unshuffle_nhwc_kernel")?,
+            fn_kpcn_blend: mod_kpcn.load_function("kpcn_update_state_and_blend_kernel")?,
+            fn_kpcn_spatial: mod_kpcn.load_function("kpcn_convex_spatial_kernel")?,
+            fn_kpcn_composite: mod_kpcn.load_function("kpcn_composite_kernel")?,
+            fn_kpcn_p0_tiled: mod_kpcn.load_function("kpcn_spatial_p0_tiled_kernel")?,
+            fn_kpcn_p1_packed: mod_kpcn.load_function("kpcn_spatial_p1_packed_kernel")?,
+            fn_kpcn_p2_composite: mod_kpcn.load_function("kpcn_spatial_p2_composite_kernel")?,
             _mod_tlas: mod_tlas,
             _mod_wmma: mod_wmma,
             _mod_nbsrf: mod_nbsrf,
@@ -411,7 +653,11 @@ impl CudaAaaGiKernels {
             _mod_v4: mod_v4,
             _mod_v5: mod_v5,
             _mod_muller: mod_muller,
+            _mod_nf: mod_nf,
+            _mod_unet: mod_unet,
             _mod_svgf: mod_svgf,
+            _mod_kpn: mod_kpn,
+            _mod_kpcn: mod_kpcn,
         })
     }
 }
@@ -639,6 +885,13 @@ fn init_nbsrf_v5_params(seed: u64) -> Vec<f32> {
     p
 }
 
+fn init_nbsrf_v6_params(seed: u64) -> Vec<f32> {
+    let mut p = init_nbsrf_v5_params(seed);
+    p.resize(V6_TOTAL_PARAMS, 0.0);
+    // SH2 residual head initialized strictly to 0.0 so frame 0 equals isotropic base cleanly (convex linear regression).
+    p
+}
+
 fn init_muller_params(seed: u64) -> Vec<f32> {
     let mut p = vec![0.0f32; MULLER_TOTAL_PARAMS];
     let mut st = seed.wrapping_add(0x4D55_4C4C_6364_6539);
@@ -665,6 +918,43 @@ fn init_muller_params(seed: u64) -> Vec<f32> {
     let b4_off = w4_off + 3 * MULLER_H_DIM;
     for c in 0..3 {
         p[b4_off + c] = -2.2;
+    }
+    p
+}
+
+fn init_kpn_params(seed: u64, rand_out: bool) -> Vec<f32> {
+    let mut p = vec![0.0f32; KPN_TOTAL_PARAMS];
+    let mut st = seed.wrapping_add(0x4B50_4E31_6364_6539);
+    let mut next_u = || -> f32 {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((st >> 32) as u32 & 0x00FFFFFF) as f32 / 16777216.0 - 0.5
+    };
+    if rand_out {
+        for i in 0..KPN_HASH_PARAMS {
+            p[i] = next_u() * 0.25;
+        }
+    } else {
+        for i in 0..KPN_HASH_PARAMS {
+            p[i] = next_u() * 0.04;
+        }
+    }
+    let w0_off = KPN_HASH_PARAMS;
+    for i in 0..(KPN_H_DIM * KPN_IN_DIM) {
+        p[w0_off + i] = next_u() * 0.20;
+    }
+    let w1_off = w0_off + KPN_H_DIM * KPN_IN_DIM + KPN_H_DIM;
+    for i in 0..(KPN_H_DIM * KPN_H_DIM) {
+        p[w1_off + i] = next_u() * 0.20;
+    }
+    if rand_out {
+        for i in KPN_W2_OFF..KPN_TOTAL_PARAMS {
+            p[i] = next_u() * 0.65;
+        }
+    } else {
+        // Tiny nonzero W2 lets gradients reach W1/W0/Hash from frame 0 while starting near identity ctrl=1.0
+        for i in KPN_W2_OFF..(KPN_W2_OFF + KPN_OUT_DIM * KPN_H_DIM) {
+            p[i] = next_u() * 0.05;
+        }
     }
     p
 }
@@ -854,6 +1144,30 @@ pub struct CudaAaaGiWorkspace {
     d_v5_guide_pred: CudaSlice<f32>,
     d_v5_tail_aux: CudaSlice<f32>,
 
+    // N-BSRF 6.0 (exp_028: SH2-CV + Live HWRT Replay + Energy-Conserving ReBLUR, gi_mode = 18)
+    pub v6_adam_step: usize,
+    d_v6_params: CudaSlice<f32>,
+    d_v6_params_ema: CudaSlice<f32>,
+    d_v6_f16_t: CudaSlice<u16>,
+    d_v6_f16_nt: CudaSlice<u16>,
+    d_v6_ema_f16_t: CudaSlice<u16>,
+    d_v6_ema_f16_nt: CudaSlice<u16>,
+    d_v6_m: CudaSlice<f32>,
+    d_v6_v: CudaSlice<f32>,
+    d_v6_grads: CudaSlice<f32>,
+    d_v6_diff_base: CudaSlice<f32>,
+    d_v6_sh_h2: CudaSlice<u32>,
+    d_v6_replay_geom: CudaSlice<f32>,
+    d_v6_replay_tgt: CudaSlice<f32>,
+    d_v6_replay_aux: CudaSlice<f32>,
+    d_v6_replay_cursor: CudaSlice<i32>,
+    d_v6_hv_prim_geom: CudaSlice<f32>,
+    d_v6_hv_hit_geom: CudaSlice<f32>,
+    d_v6_hv_hit_aux: CudaSlice<f32>,
+    d_v6_hv_l1_wf: CudaSlice<f32>,
+    d_v6_hv_prim_aux: CudaSlice<f32>,
+    d_v6_hv_count: CudaSlice<i32>,
+
     // Faithful Müller et al. (2021) 4x64 Area-Spread NRC Baseline (gi_mode = 11)
     pub muller_adam_step: usize,
     d_muller_params: CudaSlice<f32>,
@@ -867,6 +1181,126 @@ pub struct CudaAaaGiWorkspace {
     d_muller_grads: CudaSlice<f32>,
     d_muller_q_count: CudaSlice<i32>,
     d_muller_q_pix_kind: CudaSlice<i32>,
+
+    // Pure Neural Engine (exp_024: NeuralField64+ + OnlineNeuralRecon + 1/16 Sparse Probes + OfflineGen_UNet)
+    pub nf_adam_step: usize,
+    d_nf_params: CudaSlice<f32>,
+    d_nf_params_ema: CudaSlice<f32>,
+    d_nf_f16_t: CudaSlice<u16>,
+    d_nf_f16_nt: CudaSlice<u16>,
+    d_nf_ema_f16_t: CudaSlice<u16>,
+    d_nf_ema_f16_nt: CudaSlice<u16>,
+    d_nf_m: CudaSlice<f32>,
+    d_nf_v: CudaSlice<f32>,
+    d_nf_grads: CudaSlice<f32>,
+    d_nf_step_info12: CudaSlice<f32>,
+    d_nf_tail_spec_k: CudaSlice<f32>,
+    d_nf_tr_tgt8: CudaSlice<f32>,
+    d_nf_diff_irrad: CudaSlice<f32>,
+    d_nf_spec_irrad: CudaSlice<f32>,
+    pub or_adam_step: usize,
+    d_or_params: CudaSlice<f32>,
+    d_or_m: CudaSlice<f32>,
+    d_or_v: CudaSlice<f32>,
+    d_or_grads: CudaSlice<f32>,
+    d_probe_diff: CudaSlice<f32>,
+    d_probe_spec: CudaSlice<f32>,
+    d_probe_mask: CudaSlice<f32>,
+    d_recon_diff_hist: [CudaSlice<f32>; 2],
+    d_recon_spec_hist: [CudaSlice<f32>; 2],
+    d_unet_weights: CudaSlice<f32>,
+    d_unet_in: CudaSlice<f32>,
+    d_unet_skip0: CudaSlice<f32>,
+    d_unet_tmp0: CudaSlice<f32>,
+    d_unet_pool0: CudaSlice<f32>,
+    d_unet_skip1: CudaSlice<f32>,
+    d_unet_tmp1: CudaSlice<f32>,
+    d_unet_pool1: CudaSlice<f32>,
+    d_unet_bot0: CudaSlice<f32>,
+    d_unet_bot1: CudaSlice<f32>,
+    d_unet_out12: CudaSlice<f32>,
+    d_unet_aux10: CudaSlice<f32>,
+
+    // NeuralPT_WMMA (exp_025: gi_mode = 15)
+    nrw_graph: Option<CudaGraph>,
+    d_nrw_weights: CudaSlice<f32>,
+    d_nrw_pw_wt_f16: CudaSlice<u16>,
+    d_nrw_h_hist: [CudaSlice<u16>; 2],
+    d_nrw_in0: CudaSlice<u16>,
+    d_nrw_s0: CudaSlice<u16>,
+    d_nrw_t0a: CudaSlice<u16>,
+    d_nrw_t0b: CudaSlice<u16>,
+    d_nrw_up0: CudaSlice<u16>,
+    d_nrw_p0: CudaSlice<u16>,
+    d_nrw_s1: CudaSlice<u16>,
+    d_nrw_t1: CudaSlice<u16>,
+    d_nrw_t1b: CudaSlice<u16>,
+    d_nrw_up1: CudaSlice<u16>,
+    d_nrw_p1: CudaSlice<u16>,
+    d_nrw_b0: CudaSlice<u16>,
+    d_nrw_b1: CudaSlice<u16>,
+    d_nrw_b2: CudaSlice<u16>,
+    d_nrw_pix24_tmp: CudaSlice<f32>,
+    d_nrw_h16_prev_tmp: CudaSlice<f32>,
+    d_nrw_raw8_tmp: CudaSlice<f32>,
+    d_nrw_h16_curr_tmp: CudaSlice<f32>,
+    d_nrw_aux16: CudaSlice<f32>,
+    d_nrw_warp_idx: CudaSlice<i32>,
+
+    // NeuralPT_Res (exp_026: gi_mode = 16)
+    nrw2_graph: Option<CudaGraph>,
+    d_nrw2_weights: CudaSlice<f32>,
+    d_nrw2_pw_wt_f16: CudaSlice<u16>,
+    d_nrw2_h_hist: [CudaSlice<u16>; 2],
+    d_nrw2_dir_d_hist: [CudaSlice<f32>; 2],
+    d_nrw2_dir_s_hist: [CudaSlice<f32>; 2],
+    d_nrw2_ind_d_hist: [CudaSlice<f32>; 2],
+    d_nrw2_spec_hist: [CudaSlice<f32>; 2],
+    d_nrw2_probe_gth: CudaSlice<f32>,
+    d_nrw2_dd_filt: CudaSlice<f32>,
+    d_nrw2_ds_filt: CudaSlice<f32>,
+    d_nrw2_spec_cb: CudaSlice<f32>,
+    d_nrw2_w_up: CudaSlice<f32>,
+    d_nrw2_warp_full: CudaSlice<i32>,
+    d_nrw2_spec_warp_full: CudaSlice<i32>,
+    d_nrw2_aux39: CudaSlice<f32>,
+
+    // Zero-Data Online Nonlinear-N2N KPN + NRD ReBLUR (exp_027: gi_mode = 17)
+    pub kpn_adam_step: usize,
+    d_kpn_params: CudaSlice<f32>,
+    d_kpn_params_ema: CudaSlice<f32>,
+    d_kpn_m: CudaSlice<f32>,
+    d_kpn_v: CudaSlice<f32>,
+    d_kpn_grads: CudaSlice<f32>,
+    d_kpn_ctrl0: CudaSlice<f32>,
+    d_kpn_ctrl1: CudaSlice<f32>,
+    d_kpn_split_pix: CudaSlice<i32>,
+    d_kpn_split_diff: CudaSlice<f32>,
+    d_kpn_split_spec: CudaSlice<f32>,
+    // Pre-trained Convex KPCN-WMMA buffers (exp_031: gi_mode = 19)
+    kpcn_graph: Option<CudaGraph>,
+    d_kpcn_weights: CudaSlice<f32>,
+    d_kpcn_pw_wt_f16: CudaSlice<u16>,
+    d_kpcn_head: CudaSlice<u16>,
+    d_kpcn_h_nhwc: [CudaSlice<u16>; 2],
+    d_kpcn_diff_cur: CudaSlice<f32>,
+    d_kpcn_spec_cur: CudaSlice<f32>,
+    d_kpcn_diff_prev_w: CudaSlice<f32>,
+    d_kpcn_spec_prev_w: CudaSlice<f32>,
+    d_kpcn_dir_prev_w: CudaSlice<f32>,
+    d_kpcn_diff_hist: [CudaSlice<f32>; 2],
+    d_kpcn_spec_hist: [CudaSlice<f32>; 2],
+    d_kpcn_dir_hist: [CudaSlice<f32>; 2],
+    d_kpcn_meta_prev_w: CudaSlice<f32>,
+    d_kpcn_meta_hist: [CudaSlice<f32>; 2],
+    d_kpcn_chat_d: CudaSlice<f32>,
+    d_kpcn_chat_s: CudaSlice<f32>,
+    d_kpcn_pack_gb: CudaSlice<u32>,
+    d_kpcn_d_f16: [CudaSlice<u16>; 2],
+    d_kpcn_s_f16: [CudaSlice<u16>; 2],
+    d_kpcn_r_f16: [CudaSlice<u16>; 2],
+    d_kpcn_warp_d: CudaSlice<i32>,
+    d_kpcn_warp_s: CudaSlice<i32>,
 
     // EXP_016/017: Dedicated Sun Blocker + Temporal Sun/Direct History + PCSS Direct Filter + CV-NBSRF Queues
     d_sun_vis: CudaSlice<f32>,
@@ -889,6 +1323,14 @@ pub struct CudaAaaGiWorkspace {
     d_cv_count: CudaSlice<i32>,
     d_q_cv_geom: CudaSlice<f32>,
     d_q_cv_thru: CudaSlice<f32>,
+    // exp_036: Pure-HWRT Wavefront MB3 queues
+    d_mb3_l_known: CudaSlice<f32>,
+    d_mb3_b_ray: CudaSlice<f32>,
+    d_mb3_b_w_pdf: [CudaSlice<f32>; 2],
+    d_mb3_b_cv_flags: [CudaSlice<u32>; 2],
+    d_mb3_sh_ray: CudaSlice<f32>,
+    d_mb3_sh_rgb_cv: CudaSlice<f32>,
+    d_mb3_counts: CudaSlice<i32>,
     d_sw_ray_in: CudaSlice<f32>,
     d_sw_hit_out: CudaSlice<f32>,
 
@@ -902,6 +1344,7 @@ pub struct CudaAaaGiWorkspace {
 
     prev_cam: Option<McCamera3D>,
     prev_jitter: (f32, f32),
+    cur_cam_pos: [f32; 3],
 }
 
 impl CudaAaaGiWorkspace {
@@ -973,6 +1416,14 @@ impl CudaAaaGiWorkspace {
         let mut d_v5_ema_f16_t = st.alloc_zeros::<u16>(V5_F16_WEIGHTS)?;
         let mut d_v5_ema_f16_nt = st.alloc_zeros::<u16>(V5_F16_WEIGHTS)?;
 
+        let init_v6 = init_nbsrf_v6_params(seed);
+        let d_v6_params = st.clone_htod(&init_v6)?;
+        let d_v6_params_ema = st.clone_htod(&init_v6)?;
+        let mut d_v6_f16_t = st.alloc_zeros::<u16>(V5_F16_WEIGHTS)?;
+        let mut d_v6_f16_nt = st.alloc_zeros::<u16>(V5_F16_WEIGHTS)?;
+        let mut d_v6_ema_f16_t = st.alloc_zeros::<u16>(V5_F16_WEIGHTS)?;
+        let mut d_v6_ema_f16_nt = st.alloc_zeros::<u16>(V5_F16_WEIGHTS)?;
+
         let init_muller = init_muller_params(seed);
         let d_muller_params = st.clone_htod(&init_muller)?;
         let d_muller_params_ema = st.clone_htod(&init_muller)?;
@@ -1035,6 +1486,12 @@ impl CudaAaaGiWorkspace {
             let mut b9 = st.launch_builder(&kernels.fn_v5_sync_f16);
             b9.arg(&d_v5_params_ema).arg(&mut d_v5_ema_f16_t).arg(&mut d_v5_ema_f16_nt);
             b9.launch(cfg_v5_f16)?;
+            let mut b6a = st.launch_builder(&kernels.fn_v6_sync_f16);
+            b6a.arg(&d_v6_params).arg(&mut d_v6_f16_t).arg(&mut d_v6_f16_nt);
+            b6a.launch(cfg_v5_f16)?;
+            let mut b6b = st.launch_builder(&kernels.fn_v6_sync_f16);
+            b6b.arg(&d_v6_params_ema).arg(&mut d_v6_ema_f16_t).arg(&mut d_v6_ema_f16_nt);
+            b6b.launch(cfg_v5_f16)?;
             let cfg_muller_f16 = LaunchConfig {
                 grid_dim: (div_ceil(MULLER_F16_WEIGHTS, 256), 1, 1),
                 block_dim: (256, 1, 1),
@@ -1051,6 +1508,94 @@ impl CudaAaaGiWorkspace {
         let max_train_rays = 4096usize;
         let max_train_rows = max_train_rays * MAX_TRAIN_DEPTH;
         let has_sun = (scene.env.sun_rad[0] + scene.env.sun_rad[1] + scene.env.sun_rad[2]) > 1e-4;
+
+        let mut d_nf_params = st.alloc_zeros::<f32>(NF_TOTAL_PARAMS)?;
+        let mut d_nf_params_ema = st.alloc_zeros::<f32>(NF_TOTAL_PARAMS)?;
+        let mut d_nf_f16_t = st.alloc_zeros::<u16>(NF_F16_WEIGHTS)?;
+        let mut d_nf_f16_nt = st.alloc_zeros::<u16>(NF_F16_WEIGHTS)?;
+        let mut d_nf_ema_f16_t = st.alloc_zeros::<u16>(NF_F16_WEIGHTS)?;
+        let mut d_nf_ema_f16_nt = st.alloc_zeros::<u16>(NF_F16_WEIGHTS)?;
+        let mut d_or_params = st.alloc_zeros::<f32>(OR_TOTAL_PARAMS)?;
+        let mut d_unet_weights = st.alloc_zeros::<f32>(UNET_TOTAL_PARAMS)?;
+        let mut d_nrw_weights = st.alloc_zeros::<f32>(NRW_TOTAL_PARAMS)?;
+        let mut d_nrw_pw_wt_f16 = st.alloc_zeros::<u16>(NRW_PW_WT_F16)?;
+        let mut d_nrw2_weights = st.alloc_zeros::<f32>(NRW_TOTAL_PARAMS)?;
+        let mut d_nrw2_pw_wt_f16 = st.alloc_zeros::<u16>(NRW_PW_WT_F16)?;
+        let mut d_kpcn_weights = st.alloc_zeros::<f32>(KPCN_TOTAL_PARAMS)?;
+        let mut d_kpcn_pw_wt_f16 = st.alloc_zeros::<u16>(KPCN_PW_WT_F16)?;
+        let init_kpn = init_kpn_params(seed, false);
+        let d_kpn_params = st.clone_htod(&init_kpn)?;
+        let d_kpn_params_ema = st.clone_htod(&init_kpn)?;
+        unsafe {
+            let cfg_nf_init = LaunchConfig { grid_dim: (div_ceil(NF_TOTAL_PARAMS, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut bi = st.launch_builder(&kernels.fn_nf_init_params);
+            bi.arg(&mut d_nf_params).arg(&mut d_nf_params_ema).arg(&seed);
+            bi.launch(cfg_nf_init)?;
+            let cfg_nf_f16 = LaunchConfig { grid_dim: (div_ceil(NF_F16_WEIGHTS, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut bs1 = st.launch_builder(&kernels.fn_nf_sync_f16);
+            bs1.arg(&d_nf_params).arg(&mut d_nf_f16_t).arg(&mut d_nf_f16_nt);
+            bs1.launch(cfg_nf_f16)?;
+            let mut bs2 = st.launch_builder(&kernels.fn_nf_sync_f16);
+            bs2.arg(&d_nf_params_ema).arg(&mut d_nf_ema_f16_t).arg(&mut d_nf_ema_f16_nt);
+            bs2.launch(cfg_nf_f16)?;
+            let cfg_or_init = LaunchConfig { grid_dim: (div_ceil(OR_TOTAL_PARAMS, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut bo = st.launch_builder(&kernels.fn_orecon_init);
+            bo.arg(&mut d_or_params).arg(&seed);
+            bo.launch(cfg_or_init)?;
+            let cfg_un_init = LaunchConfig { grid_dim: (div_ceil(UNET_TOTAL_PARAMS, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut bu = st.launch_builder(&kernels.fn_unet_init_rand);
+            bu.arg(&mut d_unet_weights).arg(&seed);
+            bu.launch(cfg_un_init)?;
+            let cfg_nrw_init = LaunchConfig { grid_dim: (div_ceil(NRW_TOTAL_PARAMS, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut bnrw = st.launch_builder(&kernels.fn_nrw_init_rand);
+            bnrw.arg(&mut d_nrw_weights).arg(&seed);
+            bnrw.launch(cfg_nrw_init)?;
+            for &(w_off, wt_off, ci, co) in &NRW_PW_LAYERS {
+                let nw = (ci as usize) * (co as usize);
+                let wv = d_nrw_weights.slice(w_off..w_off + nw);
+                let mut wtv = d_nrw_pw_wt_f16.slice_mut(wt_off..wt_off + nw);
+                let cfg_t = LaunchConfig { grid_dim: (div_ceil(nw, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut bt = st.launch_builder(&kernels.fn_nrw_transpose_pw_to_f16);
+                bt.arg(&wv).arg(&mut wtv).arg(&ci).arg(&co);
+                bt.launch(cfg_t)?;
+            }
+            let mut bnrw2 = st.launch_builder(&kernels.fn_nrw_init_rand);
+            let s2 = seed ^ 0xA5A5_2626_u64;
+            bnrw2.arg(&mut d_nrw2_weights).arg(&s2);
+            bnrw2.launch(cfg_nrw_init)?;
+            for &(w_off, wt_off, ci, co) in &NRW_PW_LAYERS {
+                let nw = (ci as usize) * (co as usize);
+                let wv = d_nrw2_weights.slice(w_off..w_off + nw);
+                let mut wtv = d_nrw2_pw_wt_f16.slice_mut(wt_off..wt_off + nw);
+                let cfg_t = LaunchConfig { grid_dim: (div_ceil(nw, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut bt = st.launch_builder(&kernels.fn_nrw_transpose_pw_to_f16);
+                bt.arg(&wv).arg(&mut wtv).arg(&ci).arg(&co);
+                bt.launch(cfg_t)?;
+            }
+            let cfg_kpcn_init = LaunchConfig { grid_dim: (div_ceil(KPCN_TOTAL_PARAMS, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut bkpcn = st.launch_builder(&kernels.fn_kpcn_init_rand);
+            let s_kpcn = seed ^ 0xC0DE_0031_u64;
+            bkpcn.arg(&mut d_kpcn_weights).arg(&s_kpcn);
+            bkpcn.launch(cfg_kpcn_init)?;
+            for &(w_off, wt_off, ci, co) in &KPCN_PW_LAYERS {
+                let nw = (ci as usize) * (co as usize);
+                let wv = d_kpcn_weights.slice(w_off..w_off + nw);
+                let mut wtv = d_kpcn_pw_wt_f16.slice_mut(wt_off..wt_off + nw);
+                let cfg_t = LaunchConfig { grid_dim: (div_ceil(nw, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut bt = st.launch_builder(&kernels.fn_nrw_transpose_pw_to_f16);
+                bt.arg(&wv).arg(&mut wtv).arg(&ci).arg(&co);
+                bt.launch(cfg_t)?;
+            }
+        }
+        let w1 = (width / 2).max(1);
+        let h1 = (height / 2).max(1);
+        let w2 = (w1 / 2).max(1);
+        let h2 = (h1 / 2).max(1);
+        let w4 = (w2 / 2).max(1);
+        let h4 = (h2 / 2).max(1);
+        let total1 = w1 * h1;
+        let total2 = w2 * h2;
+        let total4 = w4 * h4;
 
         Ok(Self {
             width,
@@ -1201,6 +1746,29 @@ impl CudaAaaGiWorkspace {
             d_v5_guide_pred: st.alloc_zeros::<f32>(total * 4)?,
             d_v5_tail_aux: st.alloc_zeros::<f32>(max_train_rays * 2)?,
 
+            v6_adam_step: 0,
+            d_v6_params,
+            d_v6_params_ema,
+            d_v6_f16_t,
+            d_v6_f16_nt,
+            d_v6_ema_f16_t,
+            d_v6_ema_f16_nt,
+            d_v6_m: st.alloc_zeros::<f32>(V6_TOTAL_PARAMS)?,
+            d_v6_v: st.alloc_zeros::<f32>(V6_TOTAL_PARAMS)?,
+            d_v6_grads: st.alloc_zeros::<f32>(V6_TOTAL_PARAMS)?,
+            d_v6_diff_base: st.alloc_zeros::<f32>(total * 4)?,
+            d_v6_sh_h2: st.alloc_zeros::<u32>(total * V6_SH_PACKED_U32)?,
+            d_v6_replay_geom: st.alloc_zeros::<f32>(V6_REPLAY_CAP * QUERY_STRIDE)?,
+            d_v6_replay_tgt: st.alloc_zeros::<f32>(V6_REPLAY_CAP * 3)?,
+            d_v6_replay_aux: st.alloc_zeros::<f32>(V6_REPLAY_CAP * 4)?,
+            d_v6_replay_cursor: st.alloc_zeros::<i32>(1)?,
+            d_v6_hv_prim_geom: st.alloc_zeros::<f32>(V6_HARVEST_MAX * QUERY_STRIDE)?,
+            d_v6_hv_hit_geom: st.alloc_zeros::<f32>(V6_HARVEST_MAX * QUERY_STRIDE)?,
+            d_v6_hv_hit_aux: st.alloc_zeros::<f32>(V6_HARVEST_MAX * 2)?,
+            d_v6_hv_l1_wf: st.alloc_zeros::<f32>(V6_HARVEST_MAX * 4)?,
+            d_v6_hv_prim_aux: st.alloc_zeros::<f32>(V6_HARVEST_MAX * 4)?,
+            d_v6_hv_count: st.alloc_zeros::<i32>(1)?,
+
             muller_adam_step: 0,
             d_muller_params,
             d_muller_params_ema,
@@ -1213,6 +1781,121 @@ impl CudaAaaGiWorkspace {
             d_muller_grads: st.alloc_zeros::<f32>(MULLER_TOTAL_PARAMS)?,
             d_muller_q_count: st.alloc_zeros::<i32>(1)?,
             d_muller_q_pix_kind: st.alloc_zeros::<i32>(total * 2)?,
+
+            nf_adam_step: 0,
+            d_nf_params,
+            d_nf_params_ema,
+            d_nf_f16_t,
+            d_nf_f16_nt,
+            d_nf_ema_f16_t,
+            d_nf_ema_f16_nt,
+            d_nf_m: st.alloc_zeros::<f32>(NF_TOTAL_PARAMS)?,
+            d_nf_v: st.alloc_zeros::<f32>(NF_TOTAL_PARAMS)?,
+            d_nf_grads: st.alloc_zeros::<f32>(NF_TOTAL_PARAMS)?,
+            d_nf_step_info12: st.alloc_zeros::<f32>(max_train_rays * MAX_TRAIN_DEPTH * 16)?,
+            d_nf_tail_spec_k: st.alloc_zeros::<f32>(max_train_rays * 3)?,
+            d_nf_tr_tgt8: st.alloc_zeros::<f32>(max_train_rows * 8)?,
+            d_nf_diff_irrad: st.alloc_zeros::<f32>(total * 4)?,
+            d_nf_spec_irrad: st.alloc_zeros::<f32>(total * 4)?,
+            or_adam_step: 0,
+            d_or_params,
+            d_or_m: st.alloc_zeros::<f32>(OR_TOTAL_PARAMS)?,
+            d_or_v: st.alloc_zeros::<f32>(OR_TOTAL_PARAMS)?,
+            d_or_grads: st.alloc_zeros::<f32>(OR_TOTAL_PARAMS)?,
+            d_probe_diff: st.alloc_zeros::<f32>(total * 4)?,
+            d_probe_spec: st.alloc_zeros::<f32>(total * 4)?,
+            d_probe_mask: st.alloc_zeros::<f32>(total)?,
+            d_recon_diff_hist: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_recon_spec_hist: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_unet_weights,
+            d_unet_in: st.alloc_zeros::<f32>(UNET_IN_CH * total)?,
+            d_unet_skip0: st.alloc_zeros::<f32>(12 * total)?,
+            d_unet_tmp0: st.alloc_zeros::<f32>(16 * total)?,
+            d_unet_pool0: st.alloc_zeros::<f32>(12 * total1)?,
+            d_unet_skip1: st.alloc_zeros::<f32>(32 * total1)?,
+            d_unet_tmp1: st.alloc_zeros::<f32>(32 * total1)?,
+            d_unet_pool1: st.alloc_zeros::<f32>(32 * total2)?,
+            d_unet_bot0: st.alloc_zeros::<f32>(48 * total2)?,
+            d_unet_bot1: st.alloc_zeros::<f32>(48 * total2)?,
+            d_unet_out12: st.alloc_zeros::<f32>(UNET_OUT_CH * total)?,
+            d_unet_aux10: st.alloc_zeros::<f32>(10 * total)?,
+
+            nrw_graph: None,
+            d_nrw_weights,
+            d_nrw_pw_wt_f16,
+            d_nrw_h_hist: [st.alloc_zeros::<u16>(total1 * NRW_H_CH)?, st.alloc_zeros::<u16>(total1 * NRW_H_CH)?],
+            d_nrw_in0: st.alloc_zeros::<u16>(total1 * 112)?,
+            d_nrw_s0: st.alloc_zeros::<u16>(total1 * 48)?,
+            d_nrw_t0a: st.alloc_zeros::<u16>(total1 * 48)?,
+            d_nrw_t0b: st.alloc_zeros::<u16>(total1 * 48)?,
+            d_nrw_up0: st.alloc_zeros::<u16>(total1 * 96)?,
+            d_nrw_p0: st.alloc_zeros::<u16>(total2 * 48)?,
+            d_nrw_s1: st.alloc_zeros::<u16>(total2 * 64)?,
+            d_nrw_t1: st.alloc_zeros::<u16>(total2 * 64)?,
+            d_nrw_t1b: st.alloc_zeros::<u16>(total2 * 64)?,
+            d_nrw_up1: st.alloc_zeros::<u16>(total2 * 128)?,
+            d_nrw_p1: st.alloc_zeros::<u16>(total4 * 64)?,
+            d_nrw_b0: st.alloc_zeros::<u16>(total4 * 96)?,
+            d_nrw_b1: st.alloc_zeros::<u16>(total4 * 96)?,
+            d_nrw_b2: st.alloc_zeros::<u16>(total4 * 96)?,
+            d_nrw_pix24_tmp: st.alloc_zeros::<f32>(NRW_IN_CH * total)?,
+            d_nrw_h16_prev_tmp: st.alloc_zeros::<f32>(NRW_H_CH * total1)?,
+            d_nrw_raw8_tmp: st.alloc_zeros::<f32>(NRW_OUT_CH * total)?,
+            d_nrw_h16_curr_tmp: st.alloc_zeros::<f32>(NRW_H_CH * total1)?,
+            d_nrw_aux16: st.alloc_zeros::<f32>(16 * total)?,
+            d_nrw_warp_idx: st.alloc_zeros::<i32>(total1)?,
+
+            nrw2_graph: None,
+            d_nrw2_weights,
+            d_nrw2_pw_wt_f16,
+            d_nrw2_h_hist: [st.alloc_zeros::<u16>(total1 * NRW_H_CH)?, st.alloc_zeros::<u16>(total1 * NRW_H_CH)?],
+            d_nrw2_dir_d_hist: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_nrw2_dir_s_hist: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_nrw2_ind_d_hist: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_nrw2_spec_hist: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_nrw2_probe_gth: st.alloc_zeros::<f32>(total * 4)?,
+            d_nrw2_dd_filt: st.alloc_zeros::<f32>(total * 4)?,
+            d_nrw2_ds_filt: st.alloc_zeros::<f32>(total * 4)?,
+            d_nrw2_spec_cb: st.alloc_zeros::<f32>(total * 4)?,
+            d_nrw2_w_up: st.alloc_zeros::<f32>(total * 4)?,
+            d_nrw2_warp_full: st.alloc_zeros::<i32>(total)?,
+            d_nrw2_spec_warp_full: st.alloc_zeros::<i32>(total)?,
+            d_nrw2_aux39: st.alloc_zeros::<f32>(NRW2_AUX_CH * total)?,
+
+            kpn_adam_step: 0,
+            d_kpn_params,
+            d_kpn_params_ema,
+            d_kpn_m: st.alloc_zeros::<f32>(KPN_TOTAL_PARAMS)?,
+            d_kpn_v: st.alloc_zeros::<f32>(KPN_TOTAL_PARAMS)?,
+            d_kpn_grads: st.alloc_zeros::<f32>(KPN_TOTAL_PARAMS)?,
+            d_kpn_ctrl0: st.alloc_zeros::<f32>(total * 4)?,
+            d_kpn_ctrl1: st.alloc_zeros::<f32>(total * 4)?,
+            d_kpn_split_pix: st.alloc_zeros::<i32>(KPN_SPLIT_COUNT)?,
+            d_kpn_split_diff: st.alloc_zeros::<f32>(KPN_SPLIT_COUNT * 4)?,
+            d_kpn_split_spec: st.alloc_zeros::<f32>(KPN_SPLIT_COUNT * 4)?,
+            kpcn_graph: None,
+            d_kpcn_weights,
+            d_kpcn_pw_wt_f16,
+            d_kpcn_head: st.alloc_zeros::<u16>(total1.max(1) * KPCN_HEAD_CH)?,
+            d_kpcn_h_nhwc: [st.alloc_zeros::<u16>(total1.max(1) * KPCN_H_CH)?, st.alloc_zeros::<u16>(total1.max(1) * KPCN_H_CH)?],
+            d_kpcn_diff_cur: st.alloc_zeros::<f32>(total * 4)?,
+            d_kpcn_spec_cur: st.alloc_zeros::<f32>(total * 4)?,
+            d_kpcn_diff_prev_w: st.alloc_zeros::<f32>(total * 4)?,
+            d_kpcn_spec_prev_w: st.alloc_zeros::<f32>(total * 4)?,
+            d_kpcn_dir_prev_w: st.alloc_zeros::<f32>(total * 4)?,
+            d_kpcn_diff_hist: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_kpcn_spec_hist: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_kpcn_dir_hist: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_kpcn_meta_prev_w: st.alloc_zeros::<f32>(total * 4)?,
+            d_kpcn_meta_hist: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_kpcn_chat_d: st.alloc_zeros::<f32>(total * 4)?,
+            d_kpcn_chat_s: st.alloc_zeros::<f32>(total * 4)?,
+            d_kpcn_pack_gb: st.alloc_zeros::<u32>(total * 4)?,
+            d_kpcn_d_f16: [st.alloc_zeros::<u16>(total * 4)?, st.alloc_zeros::<u16>(total * 4)?],
+            d_kpcn_s_f16: [st.alloc_zeros::<u16>(total * 4)?, st.alloc_zeros::<u16>(total * 4)?],
+            d_kpcn_r_f16: [st.alloc_zeros::<u16>(total * 4)?, st.alloc_zeros::<u16>(total * 4)?],
+            d_kpcn_warp_d: st.alloc_zeros::<i32>(total)?,
+            d_kpcn_warp_s: st.alloc_zeros::<i32>(total)?,
 
             d_sun_vis: st.alloc_zeros::<f32>(total * 4)?,
             d_sun_hist: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
@@ -1234,6 +1917,13 @@ impl CudaAaaGiWorkspace {
             d_cv_count: st.alloc_zeros::<i32>(1)?,
             d_q_cv_geom: st.alloc_zeros::<f32>(total * 2 * QUERY_STRIDE)?,
             d_q_cv_thru: st.alloc_zeros::<f32>(total * 2 * 5)?,
+            d_mb3_l_known: st.alloc_zeros::<f32>(total * 2 * 4)?,
+            d_mb3_b_ray: st.alloc_zeros::<f32>(total * 8)?,
+            d_mb3_b_w_pdf: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_mb3_b_cv_flags: [st.alloc_zeros::<u32>(total)?, st.alloc_zeros::<u32>(total)?],
+            d_mb3_sh_ray: st.alloc_zeros::<f32>(total * 3 * 8)?,
+            d_mb3_sh_rgb_cv: st.alloc_zeros::<f32>(total * 3 * 4)?,
+            d_mb3_counts: st.alloc_zeros::<i32>(4)?,
             d_sw_ray_in: st.alloc_zeros::<f32>(total * 2 * 8)?,
             d_sw_hit_out: st.alloc_zeros::<f32>(total * 2 * 8)?,
 
@@ -1247,6 +1937,7 @@ impl CudaAaaGiWorkspace {
 
             prev_cam: None,
             prev_jitter: (0.0, 0.0),
+            cur_cam_pos: [0.0, 0.0, 0.0],
         })
     }
 
@@ -1329,6 +2020,16 @@ impl CudaAaaGiWorkspace {
         st.memset_zeros(&mut self.d_v5_v)?;
         self.v5_adam_step = 0;
 
+        let init_v6 = init_nbsrf_v6_params(seed);
+        st.memcpy_htod(&init_v6, &mut self.d_v6_params)?;
+        st.memcpy_htod(&init_v6, &mut self.d_v6_params_ema)?;
+        st.memset_zeros(&mut self.d_v6_m)?;
+        st.memset_zeros(&mut self.d_v6_v)?;
+        st.memset_zeros(&mut self.d_v6_replay_cursor)?;
+        st.memset_zeros(&mut self.d_v6_hv_count)?;
+        st.memset_zeros(&mut self.d_v6_sh_h2)?;
+        self.v6_adam_step = 0;
+
         let init_muller = init_muller_params(seed);
         st.memcpy_htod(&init_muller, &mut self.d_muller_params)?;
         st.memcpy_htod(&init_muller, &mut self.d_muller_params_ema)?;
@@ -1389,6 +2090,12 @@ impl CudaAaaGiWorkspace {
             let mut b9 = st.launch_builder(&kernels.fn_v5_sync_f16);
             b9.arg(&self.d_v5_params_ema).arg(&mut self.d_v5_ema_f16_t).arg(&mut self.d_v5_ema_f16_nt);
             b9.launch(cfg_v5_f16)?;
+            let mut b6a = st.launch_builder(&kernels.fn_v6_sync_f16);
+            b6a.arg(&self.d_v6_params).arg(&mut self.d_v6_f16_t).arg(&mut self.d_v6_f16_nt);
+            b6a.launch(cfg_v5_f16)?;
+            let mut b6b = st.launch_builder(&kernels.fn_v6_sync_f16);
+            b6b.arg(&self.d_v6_params_ema).arg(&mut self.d_v6_ema_f16_t).arg(&mut self.d_v6_ema_f16_nt);
+            b6b.launch(cfg_v5_f16)?;
             let cfg_muller_f16 = LaunchConfig {
                 grid_dim: (div_ceil(MULLER_F16_WEIGHTS, 256), 1, 1),
                 block_dim: (256, 1, 1),
@@ -1400,7 +2107,51 @@ impl CudaAaaGiWorkspace {
             let mut bm2 = st.launch_builder(&kernels.fn_muller_sync_f16);
             bm2.arg(&self.d_muller_params_ema).arg(&mut self.d_muller_ema_f16_t).arg(&mut self.d_muller_ema_f16_nt);
             bm2.launch(cfg_muller_f16)?;
+
+            let cfg_nf_init = LaunchConfig { grid_dim: (div_ceil(NF_TOTAL_PARAMS, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut bi = st.launch_builder(&kernels.fn_nf_init_params);
+            bi.arg(&mut self.d_nf_params).arg(&mut self.d_nf_params_ema).arg(&seed);
+            bi.launch(cfg_nf_init)?;
+            st.memset_zeros(&mut self.d_nf_m)?;
+            st.memset_zeros(&mut self.d_nf_v)?;
+            self.nf_adam_step = 0;
+            let cfg_nf_f16 = LaunchConfig { grid_dim: (div_ceil(NF_F16_WEIGHTS, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut bs1 = st.launch_builder(&kernels.fn_nf_sync_f16);
+            bs1.arg(&self.d_nf_params).arg(&mut self.d_nf_f16_t).arg(&mut self.d_nf_f16_nt);
+            bs1.launch(cfg_nf_f16)?;
+            let mut bs2 = st.launch_builder(&kernels.fn_nf_sync_f16);
+            bs2.arg(&self.d_nf_params_ema).arg(&mut self.d_nf_ema_f16_t).arg(&mut self.d_nf_ema_f16_nt);
+            bs2.launch(cfg_nf_f16)?;
+
+            let cfg_or_init = LaunchConfig { grid_dim: (div_ceil(OR_TOTAL_PARAMS, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut bo = st.launch_builder(&kernels.fn_orecon_init);
+            bo.arg(&mut self.d_or_params).arg(&seed);
+            bo.launch(cfg_or_init)?;
+            st.memset_zeros(&mut self.d_or_m)?;
+            st.memset_zeros(&mut self.d_or_v)?;
+            self.or_adam_step = 0;
+            st.memset_zeros(&mut self.d_recon_diff_hist[0])?;
+            st.memset_zeros(&mut self.d_recon_diff_hist[1])?;
+            st.memset_zeros(&mut self.d_recon_spec_hist[0])?;
+            st.memset_zeros(&mut self.d_recon_spec_hist[1])?;
+
+            let init_kpn = init_kpn_params(seed, false);
+            st.memcpy_htod(&init_kpn, &mut self.d_kpn_params)?;
+            st.memcpy_htod(&init_kpn, &mut self.d_kpn_params_ema)?;
+            st.memset_zeros(&mut self.d_kpn_m)?;
+            st.memset_zeros(&mut self.d_kpn_v)?;
+            self.kpn_adam_step = 0;
         }
+        Ok(())
+    }
+
+    pub fn randomize_kpn_weights(&mut self, eng: &CudaEngine, seed: u64) -> Result<(), DriverError> {
+        let init_r = init_kpn_params(seed, true);
+        eng.stream.memcpy_htod(&init_r, &mut self.d_kpn_params)?;
+        eng.stream.memcpy_htod(&init_r, &mut self.d_kpn_params_ema)?;
+        eng.stream.memset_zeros(&mut self.d_kpn_m)?;
+        eng.stream.memset_zeros(&mut self.d_kpn_v)?;
+        self.kpn_adam_step = 0;
         Ok(())
     }
 
@@ -1418,7 +2169,7 @@ impl CudaAaaGiWorkspace {
         cfg: AaaGiConfig,
         seed: u64,
     ) -> Result<(), DriverError> {
-        if !cfg.use_nrc || cfg.train_steps == 0 || cfg.gi_mode == 3 {
+        if !cfg.use_nrc || cfg.train_steps == 0 || cfg.gi_mode == 3 || cfg.gi_mode == 13 {
             return Ok(());
         }
         let st = &eng.stream;
@@ -1429,7 +2180,9 @@ impl CudaAaaGiWorkspace {
         let max_lvls_i = cfg.max_hash_levels.clamp(1, HASH_LEVELS) as i32;
         let max_lvls_v3_i = cfg.max_hash_levels.clamp(1, HASH_LEVELS) as i32;
         let ntex_i = self.num_textures as i32;
-        let use_v5 = cfg.gi_mode == 10;
+        let use_nf = cfg.gi_mode == 12 || cfg.gi_mode == 14 || cfg.gi_mode == 15 || cfg.gi_mode == 16;
+        let use_v6 = cfg.gi_mode == 18;
+        let use_v5 = cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 19;
         let use_muller = cfg.gi_mode == 11;
         let use_v4 = cfg.gi_mode == 8;
         let use_v3 = cfg.gi_mode == 7 || cfg.gi_mode == 9;
@@ -1478,11 +2231,287 @@ impl CudaAaaGiWorkspace {
             shared_mem_bytes: 0,
         };
 
+        // N-BSRF 6.0 (gi_mode == 18): Anchored SW grounding + Live HWRT Ring Replay + Convex SH2 Head
+        // unc_mode: 0=Full SH2+Replay+EC, 1=SH0+Replay+EC, 2=SH1+Replay+EC, 3=SH2+NoReplay+EC,
+        //           4=SH2+Replay+OldReBLUR, 5=SH2+RawCV, 6=Null_Untrained_V6, 7=SH0+RawCV
+        if use_v6 {
+            if cfg.unc_mode == 6 || cfg.train_steps == 0 {
+                return Ok(());
+            }
+            let sh_order_i: i32 = match cfg.unc_mode {
+                1 | 7 => 0,
+                2 => 1,
+                _ => 2,
+            };
+            let do_replay = cfg.unc_mode != 3;
+            let loss_eps: f32 = if cfg.tau_unc > 0.0 && cfg.tau_unc < 0.20 { cfg.tau_unc } else { 0.04 };
+            let replay_cap_i = V6_REPLAY_CAP as i32;
+            let cfg_v6_adam = LaunchConfig {
+                grid_dim: (div_ceil(V6_TOTAL_PARAMS, 256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let cfg_v6_f16 = LaunchConfig {
+                grid_dim: (div_ceil(V5_F16_WEIGHTS, 256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+
+            if do_replay {
+                let s_anc = seed ^ ((self.frame_idx as u64).wrapping_mul(0xD1B54A32D192ED03));
+                let use_tail_i = if self.v6_adam_step >= 2 { 1i32 } else { 0i32 };
+                st.memset_zeros(&mut self.d_tr_count)?;
+                unsafe {
+                    let mut bc = st.launch_builder(&kernels.fn_collect_train_v5);
+                    bc.arg(&self.d_tlas_nodes)
+                        .arg(&self.d_tlas_instances)
+                        .arg(&self.d_blas_nodes)
+                        .arg(&self.d_blas_tri_isect)
+                        .arg(&self.d_blas_tri_shade)
+                        .arg(&self.d_mats)
+                        .arg(&self.d_atlas_ar)
+                        .arg(&self.d_atlas_nm)
+                        .arg(&ntex_i)
+                        .arg(&self.d_emissives)
+                        .arg(&self.d_emissive_alias)
+                        .arg(&nem_i).arg(&use_alias_i)
+                        .arg(&self.d_env)
+                        .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                        .arg(&f_v[0]).arg(&f_v[1]).arg(&f_v[2])
+                        .arg(&r_v[0]).arg(&r_v[1]).arg(&r_v[2])
+                        .arg(&u_v[0]).arg(&u_v[1]).arg(&u_v[2])
+                        .arg(&mut self.d_step_geom)
+                        .arg(&mut self.d_step_dw)
+                        .arg(&mut self.d_v4_step_aux)
+                        .arg(&mut self.d_tail_geom)
+                        .arg(&mut self.d_v5_tail_aux)
+                        .arg(&m_rays_i).arg(&s_anc);
+                    bc.launch(cfg_rays)?;
+
+                    if use_tail_i != 0 {
+                        let mut bt = st.launch_builder(&kernels.fn_v6_eval_tail);
+                        bt.arg(&self.d_tail_geom)
+                            .arg(&self.d_v5_tail_aux)
+                            .arg(&self.d_v6_params_ema)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_tail_raw3)
+                            .arg(&m_rays_i).arg(&blind_i).arg(&max_lvls_v3_i);
+                        bt.launch(cfg_rays)?;
+                    }
+                    let mut bb = st.launch_builder(&kernels.fn_v6_backup_targets);
+                    bb.arg(&self.d_step_geom)
+                        .arg(&self.d_step_dw)
+                        .arg(&self.d_v4_step_aux)
+                        .arg(&self.d_tail_geom)
+                        .arg(&self.d_tail_raw3)
+                        .arg(&mut self.d_tr_geom)
+                        .arg(&mut self.d_tr_tgt)
+                        .arg(&mut self.d_v4_tr_aux)
+                        .arg(&mut self.d_tr_count)
+                        .arg(&m_rays_i).arg(&max_rows_i).arg(&use_tail_i);
+                    bb.launch(cfg_rays)?;
+
+                    let cfg_push = LaunchConfig {
+                        grid_dim: (div_ceil(max_rows_i as usize, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut bp = st.launch_builder(&kernels.fn_v6_push_replay);
+                    bp.arg(&self.d_tr_geom)
+                        .arg(&self.d_tr_tgt)
+                        .arg(&self.d_v4_tr_aux)
+                        .arg(&self.d_tr_count)
+                        .arg(&mut self.d_v6_replay_geom)
+                        .arg(&mut self.d_v6_replay_tgt)
+                        .arg(&mut self.d_v6_replay_aux)
+                        .arg(&mut self.d_v6_replay_cursor)
+                        .arg(&max_rows_i).arg(&replay_cap_i);
+                    bp.launch(cfg_push)?;
+                }
+
+                let batch_sz = m_rays.min(max_rows_i as usize);
+                let batch_sz_i = batch_sz as i32;
+                let cfg_sample = LaunchConfig {
+                    grid_dim: (div_ceil(batch_sz, 256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let cfg_train_v6 = LaunchConfig {
+                    grid_dim: (div_ceil(batch_sz, 32), 1, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                for step in 0..cfg.train_steps {
+                    let s_smp = seed
+                        ^ ((self.frame_idx as u64).wrapping_mul(0x9E3779B97F4A7C15))
+                        ^ ((step as u64).wrapping_mul(0x94D049BB133111EB));
+                    st.memset_zeros(&mut self.d_v6_grads)?;
+                    st.memset_zeros(&mut self.d_loss_acc)?;
+                    unsafe {
+                        let mut bsmp = st.launch_builder(&kernels.fn_v6_sample_replay);
+                        bsmp.arg(&self.d_v6_replay_geom)
+                            .arg(&self.d_v6_replay_tgt)
+                            .arg(&self.d_v6_replay_aux)
+                            .arg(&self.d_v6_replay_cursor)
+                            .arg(&mut self.d_tr_geom)
+                            .arg(&mut self.d_tr_tgt)
+                            .arg(&mut self.d_v4_tr_aux)
+                            .arg(&mut self.d_tr_count)
+                            .arg(&batch_sz_i).arg(&replay_cap_i).arg(&s_smp);
+                        bsmp.launch(cfg_sample)?;
+
+                        for head_id in [0i32, 1i32] {
+                            let sh_arg = if head_id == 0 { sh_order_i } else { 0i32 };
+                            let mut bf = st.launch_builder(&kernels.fn_v6_train_head_wmma);
+                            bf.arg(&self.d_tr_geom)
+                                .arg(&self.d_tr_tgt)
+                                .arg(&self.d_v4_tr_aux)
+                                .arg(&self.d_tr_count)
+                                .arg(&self.d_v6_params)
+                                .arg(&self.d_v6_f16_t)
+                                .arg(&self.d_v6_f16_nt)
+                                .arg(&self.d_world_box)
+                                .arg(&self.d_env)
+                                .arg(&mut self.d_v6_grads)
+                                .arg(&mut self.d_loss_acc)
+                                .arg(&head_id)
+                                .arg(&batch_sz_i).arg(&blind_i).arg(&max_lvls_v3_i).arg(&sh_arg).arg(&loss_eps);
+                            bf.launch(cfg_train_v6)?;
+                        }
+
+                        self.v6_adam_step += 1;
+                        let step_i = self.v6_adam_step as i32;
+                        let lr_grid = cfg.lr * 1.35f32;
+                        let lr_mlp = cfg.lr * 0.85f32;
+                        let mut ba = st.launch_builder(&kernels.fn_v6_adamw_ema);
+                        ba.arg(&mut self.d_v6_params)
+                            .arg(&mut self.d_v6_params_ema)
+                            .arg(&mut self.d_v6_m)
+                            .arg(&mut self.d_v6_v)
+                            .arg(&self.d_v6_grads)
+                            .arg(&lr_grid).arg(&lr_mlp).arg(&cfg.ema_decay).arg(&step_i);
+                        ba.launch(cfg_v6_adam)?;
+
+                        let mut bs1 = st.launch_builder(&kernels.fn_v6_sync_f16);
+                        bs1.arg(&self.d_v6_params).arg(&mut self.d_v6_f16_t).arg(&mut self.d_v6_f16_nt);
+                        bs1.launch(cfg_v6_f16)?;
+                        if step + 1 == cfg.train_steps {
+                            let mut bs2 = st.launch_builder(&kernels.fn_v6_sync_f16);
+                            bs2.arg(&self.d_v6_params_ema).arg(&mut self.d_v6_ema_f16_t).arg(&mut self.d_v6_ema_f16_nt);
+                            bs2.launch(cfg_v6_f16)?;
+                        }
+                    }
+                }
+            } else {
+                for step in 0..cfg.train_steps {
+                    let s_tr = seed
+                        ^ ((self.frame_idx as u64).wrapping_mul(0xD1B54A32D192ED03))
+                        ^ ((step as u64).wrapping_mul(0x94D049BB133111EB));
+                    let use_tail_i = if self.v6_adam_step >= 2 { 1i32 } else { 0i32 };
+                    st.memset_zeros(&mut self.d_tr_count)?;
+                    st.memset_zeros(&mut self.d_loss_acc)?;
+                    st.memset_zeros(&mut self.d_v6_grads)?;
+                    unsafe {
+                        let mut bc = st.launch_builder(&kernels.fn_collect_train_v5);
+                        bc.arg(&self.d_tlas_nodes)
+                            .arg(&self.d_tlas_instances)
+                            .arg(&self.d_blas_nodes)
+                            .arg(&self.d_blas_tri_isect)
+                            .arg(&self.d_blas_tri_shade)
+                            .arg(&self.d_mats)
+                            .arg(&self.d_atlas_ar)
+                            .arg(&self.d_atlas_nm)
+                            .arg(&ntex_i)
+                            .arg(&self.d_emissives)
+                            .arg(&self.d_emissive_alias)
+                            .arg(&nem_i).arg(&use_alias_i)
+                            .arg(&self.d_env)
+                            .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                            .arg(&f_v[0]).arg(&f_v[1]).arg(&f_v[2])
+                            .arg(&r_v[0]).arg(&r_v[1]).arg(&r_v[2])
+                            .arg(&u_v[0]).arg(&u_v[1]).arg(&u_v[2])
+                            .arg(&mut self.d_step_geom)
+                            .arg(&mut self.d_step_dw)
+                            .arg(&mut self.d_v4_step_aux)
+                            .arg(&mut self.d_tail_geom)
+                            .arg(&mut self.d_v5_tail_aux)
+                            .arg(&m_rays_i).arg(&s_tr);
+                        bc.launch(cfg_rays)?;
+
+                        if use_tail_i != 0 {
+                            let mut bt = st.launch_builder(&kernels.fn_v6_eval_tail);
+                            bt.arg(&self.d_tail_geom)
+                                .arg(&self.d_v5_tail_aux)
+                                .arg(&self.d_v6_params_ema)
+                                .arg(&self.d_world_box)
+                                .arg(&mut self.d_tail_raw3)
+                                .arg(&m_rays_i).arg(&blind_i).arg(&max_lvls_v3_i);
+                            bt.launch(cfg_rays)?;
+                        }
+                        let mut bb = st.launch_builder(&kernels.fn_v6_backup_targets);
+                        bb.arg(&self.d_step_geom)
+                            .arg(&self.d_step_dw)
+                            .arg(&self.d_v4_step_aux)
+                            .arg(&self.d_tail_geom)
+                            .arg(&self.d_tail_raw3)
+                            .arg(&mut self.d_tr_geom)
+                            .arg(&mut self.d_tr_tgt)
+                            .arg(&mut self.d_v4_tr_aux)
+                            .arg(&mut self.d_tr_count)
+                            .arg(&m_rays_i).arg(&max_rows_i).arg(&use_tail_i);
+                        bb.launch(cfg_rays)?;
+
+                        for head_id in [0i32, 1i32] {
+                            let sh_arg = if head_id == 0 { sh_order_i } else { 0i32 };
+                            let mut bf = st.launch_builder(&kernels.fn_v6_train_head_wmma);
+                            bf.arg(&self.d_tr_geom)
+                                .arg(&self.d_tr_tgt)
+                                .arg(&self.d_v4_tr_aux)
+                                .arg(&self.d_tr_count)
+                                .arg(&self.d_v6_params)
+                                .arg(&self.d_v6_f16_t)
+                                .arg(&self.d_v6_f16_nt)
+                                .arg(&self.d_world_box)
+                                .arg(&self.d_env)
+                                .arg(&mut self.d_v6_grads)
+                                .arg(&mut self.d_loss_acc)
+                                .arg(&head_id)
+                                .arg(&max_rows_i).arg(&blind_i).arg(&max_lvls_v3_i).arg(&sh_arg).arg(&loss_eps);
+                            bf.launch(cfg_train_v3_wmma)?;
+                        }
+
+                        self.v6_adam_step += 1;
+                        let step_i = self.v6_adam_step as i32;
+                        let lr_grid = cfg.lr * 1.35f32;
+                        let lr_mlp = cfg.lr * 0.85f32;
+                        let mut ba = st.launch_builder(&kernels.fn_v6_adamw_ema);
+                        ba.arg(&mut self.d_v6_params)
+                            .arg(&mut self.d_v6_params_ema)
+                            .arg(&mut self.d_v6_m)
+                            .arg(&mut self.d_v6_v)
+                            .arg(&self.d_v6_grads)
+                            .arg(&lr_grid).arg(&lr_mlp).arg(&cfg.ema_decay).arg(&step_i);
+                        ba.launch(cfg_v6_adam)?;
+
+                        let mut bs1 = st.launch_builder(&kernels.fn_v6_sync_f16);
+                        bs1.arg(&self.d_v6_params).arg(&mut self.d_v6_f16_t).arg(&mut self.d_v6_f16_nt);
+                        bs1.launch(cfg_v6_f16)?;
+                        let mut bs2 = st.launch_builder(&kernels.fn_v6_sync_f16);
+                        bs2.arg(&self.d_v6_params_ema).arg(&mut self.d_v6_ema_f16_t).arg(&mut self.d_v6_ema_f16_nt);
+                        bs2.launch(cfg_v6_f16)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         for step in 0..cfg.train_steps {
             let s_tr = seed
                 ^ ((self.frame_idx as u64).wrapping_mul(0xD1B54A32D192ED03))
                 ^ ((step as u64).wrapping_mul(0x94D049BB133111EB));
-            let cur_step = if use_v5 {
+            let cur_step = if use_nf {
+                self.nf_adam_step
+            } else if use_v5 {
                 self.v5_adam_step
             } else if use_muller {
                 self.muller_adam_step
@@ -1495,7 +2524,7 @@ impl CudaAaaGiWorkspace {
             } else {
                 self.adam_step
             };
-            let use_tail_i = if use_v4 || use_v5 || use_muller {
+            let use_tail_i = if use_nf || use_v4 || use_v5 || use_muller {
                 if cur_step >= 2 { 1i32 } else { 0i32 }
             } else if cur_step >= 4 {
                 1i32
@@ -1507,6 +2536,109 @@ impl CudaAaaGiWorkspace {
             st.memset_zeros(&mut self.d_loss_acc)?;
 
             unsafe {
+                if use_nf {
+                    let mut bc = st.launch_builder(&kernels.fn_nf_collect_train);
+                    bc.arg(&self.d_tlas_nodes)
+                        .arg(&self.d_tlas_instances)
+                        .arg(&self.d_blas_nodes)
+                        .arg(&self.d_blas_tri_isect)
+                        .arg(&self.d_blas_tri_shade)
+                        .arg(&self.d_mats)
+                        .arg(&self.d_atlas_ar)
+                        .arg(&self.d_atlas_nm)
+                        .arg(&ntex_i)
+                        .arg(&self.d_emissives)
+                        .arg(&self.d_emissive_alias)
+                        .arg(&nem_i).arg(&use_alias_i)
+                        .arg(&self.d_env)
+                        .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                        .arg(&f_v[0]).arg(&f_v[1]).arg(&f_v[2])
+                        .arg(&r_v[0]).arg(&r_v[1]).arg(&r_v[2])
+                        .arg(&u_v[0]).arg(&u_v[1]).arg(&u_v[2])
+                        .arg(&mut self.d_step_geom)
+                        .arg(&mut self.d_nf_step_info12)
+                        .arg(&mut self.d_tail_geom)
+                        .arg(&mut self.d_nf_tail_spec_k)
+                        .arg(&m_rays_i).arg(&s_tr);
+                    bc.launch(cfg_rays)?;
+
+                    st.memset_zeros(&mut self.d_nf_grads)?;
+                    if use_tail_i != 0 {
+                        let cfg_nf_tail = LaunchConfig {
+                            grid_dim: (div_ceil(m_rays, 128), 1, 1),
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut bt = st.launch_builder(&kernels.fn_nf_eval_tail);
+                        bt.arg(&self.d_tail_geom)
+                            .arg(&self.d_nf_tail_spec_k)
+                            .arg(&self.d_nf_params_ema)
+                            .arg(&self.d_nf_ema_f16_t)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_tail_raw3)
+                            .arg(&m_rays_i).arg(&blind_i).arg(&max_lvls_i);
+                        bt.launch(cfg_nf_tail)?;
+                    }
+                    let mut bb = st.launch_builder(&kernels.fn_nf_backup_targets);
+                    bb.arg(&self.d_step_geom)
+                        .arg(&self.d_nf_step_info12)
+                        .arg(&self.d_tail_geom)
+                        .arg(&self.d_tail_raw3)
+                        .arg(&mut self.d_tr_geom)
+                        .arg(&mut self.d_nf_tr_tgt8)
+                        .arg(&mut self.d_tr_count)
+                        .arg(&m_rays_i).arg(&max_rows_i).arg(&use_tail_i);
+                    bb.launch(cfg_rays)?;
+
+                    let n_valid_i = st.clone_dtoh(&self.d_tr_count)?[0].clamp(1, max_rows_i);
+                    let cfg_nf_wmma = LaunchConfig {
+                        grid_dim: (div_ceil(max_rows_i as usize, 32), 1, 1),
+                        block_dim: (64, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut bf = st.launch_builder(&kernels.fn_nf_train_step);
+                    bf.arg(&self.d_tr_geom)
+                        .arg(&self.d_nf_tr_tgt8)
+                        .arg(&self.d_nf_params)
+                        .arg(&self.d_nf_f16_t)
+                        .arg(&self.d_nf_f16_nt)
+                        .arg(&self.d_world_box)
+                        .arg(&mut self.d_nf_grads)
+                        .arg(&mut self.d_loss_acc)
+                        .arg(&max_rows_i).arg(&n_valid_i).arg(&blind_i).arg(&max_lvls_i);
+                    bf.launch(cfg_nf_wmma)?;
+
+                    self.nf_adam_step += 1;
+                    let step_i = self.nf_adam_step as i32;
+                    let lr_grid = cfg.lr * 1.4f32;
+                    let lr_mlp = cfg.lr;
+                    let cfg_nf_adam = LaunchConfig {
+                        grid_dim: (div_ceil(NF_TOTAL_PARAMS, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut ba = st.launch_builder(&kernels.fn_nf_adamw_ema);
+                    ba.arg(&mut self.d_nf_params)
+                        .arg(&mut self.d_nf_params_ema)
+                        .arg(&mut self.d_nf_m)
+                        .arg(&mut self.d_nf_v)
+                        .arg(&self.d_nf_grads)
+                        .arg(&lr_grid).arg(&lr_mlp).arg(&cfg.ema_decay).arg(&step_i);
+                    ba.launch(cfg_nf_adam)?;
+
+                    let cfg_nf_f16 = LaunchConfig {
+                        grid_dim: (div_ceil(NF_F16_WEIGHTS, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut bm1 = st.launch_builder(&kernels.fn_nf_sync_f16);
+                    bm1.arg(&self.d_nf_params).arg(&mut self.d_nf_f16_t).arg(&mut self.d_nf_f16_nt);
+                    bm1.launch(cfg_nf_f16)?;
+                    let mut bm2 = st.launch_builder(&kernels.fn_nf_sync_f16);
+                    bm2.arg(&self.d_nf_params_ema).arg(&mut self.d_nf_ema_f16_t).arg(&mut self.d_nf_ema_f16_nt);
+                    bm2.launch(cfg_nf_f16)?;
+                    continue;
+                }
                 if use_v5 {
                     let mut bc = st.launch_builder(&kernels.fn_collect_train_v5);
                     bc.arg(&self.d_tlas_nodes)
@@ -2307,6 +3439,55 @@ impl CudaAaaGiWorkspace {
         Ok(())
     }
 
+    /// Run N-BSRF 6.0 (gi_mode == 18) primary G-buffer eval with exact fp16-quantized SH2 residual.
+    pub fn run_v6_primary_eval(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+    ) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        let total = self.width * self.height;
+        let cur = self.frame_idx & 1;
+        let w_i = self.width as i32;
+        let h_i = self.height as i32;
+        let blind_i = if cfg.blind_zero { 1i32 } else { 0i32 };
+        let max_lvls_v6_i = cfg.max_hash_levels.clamp(1, HASH_LEVELS) as i32;
+        let use_shad_i = if cfg.use_shadow_head && self.has_sun { 1i32 } else { 0i32 };
+        let sh_order_i: i32 = match cfg.unc_mode {
+            1 | 7 => 0,
+            2 => 1,
+            _ => 2,
+        };
+        let cfg_eval_v6 = LaunchConfig {
+            grid_dim: (div_ceil(total, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut be = st.launch_builder(&kernels.fn_v6_eval_primary);
+            be.arg(&self.d_g_pos_t[cur])
+                .arg(&self.d_g_norm_r[cur])
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&self.d_v6_params_ema)
+                .arg(&self.d_v6_ema_f16_t)
+                .arg(&self.d_world_box)
+                .arg(&self.d_env)
+                .arg(&mut self.d_v5_diff_pred_unc)
+                .arg(&mut self.d_v6_diff_base)
+                .arg(&mut self.d_v6_sh_h2)
+                .arg(&mut self.d_v5_spec_pred_unc)
+                .arg(&mut self.d_v5_shad_pred_unc)
+                .arg(&mut self.d_v5_guide_pred)
+                .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                .arg(&w_i).arg(&h_i).arg(&blind_i).arg(&max_lvls_v6_i).arg(&use_shad_i).arg(&sh_order_i);
+            be.launch(cfg_eval_v6)?;
+        }
+        Ok(())
+    }
+
     /// Execute one real-time frame on GPU. If `ext_rgba8_dev_ptr != 0`, writes ACES sRGB RGBA8 directly
     /// into that external CUDA/Vulkan shared VRAM address (zero host-RAM copy!).
     /// If `readback_hdr == true`, copies linear HDR RGB back to host in `AaaFrameResult.hdr`.
@@ -2406,14 +3587,16 @@ impl CudaAaaGiWorkspace {
 
         let mut pre_train_ms = 0.0f64;
         let mut pre_eval_ms = 0.0f64;
-        if cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+        if cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 18 || cfg.gi_mode == 19 {
             let t_tr3 = Instant::now();
             self.run_online_training(eng, kernels, cam, cfg, seed)?;
             if prof { st.synchronize()?; }
             pre_train_ms = if prof { t_tr3.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
 
             let t_ev3 = Instant::now();
-            if cfg.gi_mode == 10 {
+            if cfg.gi_mode == 18 {
+                self.run_v6_primary_eval(eng, kernels, cam, cfg)?;
+            } else if cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 19 {
                 self.run_v5_primary_eval(eng, kernels, cam, cfg)?;
             } else if cfg.gi_mode == 8 {
                 self.run_v4_primary_eval(eng, kernels, cam, cfg)?;
@@ -2428,12 +3611,13 @@ impl CudaAaaGiWorkspace {
         let t1 = Instant::now();
         let nem_i = self.num_emissives as i32;
         let use_alias_i = if cfg.use_alias_table { 1i32 } else { 0i32 };
-        let use_restir_i = if cfg.use_restir { cfg.restir_mode as i32 } else { 0i32 };
+        let is_pure_neural = (12..=16).contains(&cfg.gi_mode);
+        let use_restir_i = if cfg.use_restir && !is_pure_neural { cfg.restir_mode as i32 } else { 0i32 };
         let dual_i = if cfg.dual_lobe { 1i32 } else { 0i32 };
         let gi_mode_i = cfg.gi_mode as i32;
         let w_i = w as i32;
         let h_i = h as i32;
-        let separate_sun_i = if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 { 1i32 } else { 0i32 };
+        let separate_sun_i = if cfg.gi_mode >= 6 { 1i32 } else { 0i32 };
         let use_shad_i = if cfg.use_shadow_head { 1i32 } else { 0i32 };
         let frame_idx_i = self.frame_idx as i32;
         let null_ptr: u64 = 0;
@@ -2441,7 +3625,7 @@ impl CudaAaaGiWorkspace {
             let s1 = seed ^ ((self.frame_idx as u64).wrapping_mul(0x9E3779B97F4A7C15));
             let s2 = s1.wrapping_add(0xBF58476D1CE4E5B9);
             unsafe {
-                if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
+                if cfg.gi_mode >= 6 {
                     if cfg.gi_mode == 8 {
                         st.memset_zeros(&mut self.d_shad_stats)?;
                         let mut bs = st.launch_builder(&kernels.fn_v4_sun_sw);
@@ -2458,9 +3642,9 @@ impl CudaAaaGiWorkspace {
                             .arg(&mut self.d_shad_stats)
                             .arg(&w_i).arg(&h_i).arg(&frame_idx_i).arg(&use_shad_i).arg(&blind_i).arg(&s1);
                         bs.launch(grid_pix)?;
-                    } else if cfg.gi_mode == 7 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+                    } else if cfg.gi_mode == 7 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 18 || cfg.gi_mode == 19 {
                         st.memset_zeros(&mut self.d_shad_stats)?;
-                        let shad_buf = if cfg.gi_mode == 10 { &self.d_v5_shad_pred_unc } else { &self.d_v3_shad_pred_unc };
+                        let shad_buf = if cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 18 || cfg.gi_mode == 19 { &self.d_v5_shad_pred_unc } else { &self.d_v3_shad_pred_unc };
                         let mut bs = st.launch_builder(&kernels.fn_v3_sun_sw);
                         bs.arg(&self.d_tlas_nodes)
                             .arg(&self.d_tlas_instances)
@@ -2490,22 +3674,24 @@ impl CudaAaaGiWorkspace {
                         bs.launch(grid_pix)?;
                     }
 
-                    let (sha, shb) = self.d_sun_hist.split_at_mut(1);
-                    let (sun_hp, sun_hc) = if cur == 0 { (&shb[0], &mut sha[0]) } else { (&sha[0], &mut shb[0]) };
-                    let mut bst = st.launch_builder(&kernels.fn_sun_vis_temporal);
-                    bst.arg(&self.d_sun_vis)
-                        .arg(&self.d_g_pos_t[cur])
-                        .arg(&self.d_g_norm_r[cur])
-                        .arg(&self.d_g_mat_id[cur])
-                        .arg(&self.d_g_motion)
-                        .arg(sun_hp)
-                        .arg(&self.d_g_pos_t[prv])
-                        .arg(&self.d_g_norm_r[prv])
-                        .arg(&self.d_g_mat_id[prv])
-                        .arg(sun_hc)
-                        .arg(&mut self.d_sun_filtered)
-                        .arg(&w_i).arg(&h_i).arg(&has_prev);
-                    bst.launch(grid_pix)?;
+                    if !is_pure_neural {
+                        let (sha, shb) = self.d_sun_hist.split_at_mut(1);
+                        let (sun_hp, sun_hc) = if cur == 0 { (&shb[0], &mut sha[0]) } else { (&sha[0], &mut shb[0]) };
+                        let mut bst = st.launch_builder(&kernels.fn_sun_vis_temporal);
+                        bst.arg(&self.d_sun_vis)
+                            .arg(&self.d_g_pos_t[cur])
+                            .arg(&self.d_g_norm_r[cur])
+                            .arg(&self.d_g_mat_id[cur])
+                            .arg(&self.d_g_motion)
+                            .arg(sun_hp)
+                            .arg(&self.d_g_pos_t[prv])
+                            .arg(&self.d_g_norm_r[prv])
+                            .arg(&self.d_g_mat_id[prv])
+                            .arg(sun_hc)
+                            .arg(&mut self.d_sun_filtered)
+                            .arg(&w_i).arg(&h_i).arg(&has_prev);
+                        bst.launch(grid_pix)?;
+                    }
                 }
 
                 let mut b = st.launch_builder(&kernels.fn_restir_init);
@@ -2552,7 +3738,9 @@ impl CudaAaaGiWorkspace {
                     .arg(&mut self.d_res_b[cur])
                     .arg(&mut self.d_diff_raw)
                     .arg(&mut self.d_spec_raw);
-                if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
+                if is_pure_neural {
+                    b2.arg(&self.d_sun_vis).arg(&mut self.d_direct_diff).arg(&mut self.d_vol_shaft);
+                } else if cfg.gi_mode >= 6 {
                     b2.arg(&self.d_sun_filtered).arg(&mut self.d_direct_diff).arg(&mut self.d_vol_shaft);
                 } else {
                     b2.arg(&null_ptr).arg(&null_ptr).arg(&null_ptr);
@@ -2566,7 +3754,7 @@ impl CudaAaaGiWorkspace {
         let restir_ms = if prof { t1.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
 
         // 3. Online Self-Supervised Suffix Training via Fused sm_86 FP16 WMMA Tensor-Core Kernel (modes 0..6)
-        let nrc_train_ms = if cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+        let nrc_train_ms = if cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 18 || cfg.gi_mode == 19 {
             pre_train_ms
         } else {
             let t2 = Instant::now();
@@ -2582,12 +3770,140 @@ impl CudaAaaGiWorkspace {
         let total_i = total as i32;
         let half_i = self.half_total as i32;
 
-        if cfg.gi_mode == 4 || cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
+        if cfg.gi_mode >= 4 {
             st.memset_zeros(&mut self.d_adaptive_stats)?;
         }
 
         unsafe {
-            if cfg.gi_mode == 11 {
+            if (12..=16).contains(&cfg.gi_mode) {
+                if cfg.gi_mode == 12 || cfg.gi_mode == 14 || cfg.gi_mode == 15 || cfg.gi_mode == 16 {
+                    self.run_nf_primary_eval(eng, kernels, cam, cfg, cur)?;
+                }
+                st.memset_zeros(&mut self.d_cv_count)?;
+                let max_cv_i = self.max_cv_rays as i32;
+                let frame_idx_i = self.frame_idx as i32;
+                if cfg.gi_mode == 15 || cfg.gi_mode == 16 {
+                    let probe_stride = if cfg.gi_mode == 16 { 3i32 } else { 4i32 };
+                    let jx_p = if cfg.gi_mode == 16 { (self.frame_idx % 3) as i32 } else { (self.frame_idx & 3) as i32 };
+                    let jy_p = if cfg.gi_mode == 16 { ((self.frame_idx / 3) % 3) as i32 } else { ((self.frame_idx >> 2) & 3) as i32 };
+                    let emit_spec_i = if cfg.dual_lobe { 1i32 } else { 0i32 };
+                    let mut bem = st.launch_builder(&kernels.fn_npt_emit_hybrid);
+                    bem.arg(&self.d_env)
+                        .arg(&self.d_g_pos_t[cur])
+                        .arg(&self.d_g_norm_r[cur])
+                        .arg(&self.d_g_diff_alb)
+                        .arg(&self.d_g_spec_alb)
+                        .arg(&mut self.d_probe_diff)
+                        .arg(&mut self.d_probe_spec)
+                        .arg(&mut self.d_probe_mask)
+                        .arg(&mut self.d_spec_hit_t)
+                        .arg(&mut self.d_sw_ray_in)
+                        .arg(&mut self.d_cv_meta_w_p)
+                        .arg(&mut self.d_cv_lhat_pdf)
+                        .arg(&mut self.d_cv_pix_kind)
+                        .arg(&mut self.d_cv_count)
+                        .arg(&mut self.d_adaptive_stats)
+                        .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                        .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&frame_idx_i).arg(&jx_p).arg(&jy_p).arg(&probe_stride).arg(&emit_spec_i).arg(&s_gi);
+                    bem.launch(grid_pix)?;
+                } else {
+                    let jx_p = (self.frame_idx & 3) as i32;
+                    let jy_p = ((self.frame_idx >> 2) & 3) as i32;
+                    let mut bem = st.launch_builder(&kernels.fn_sparse_probe_emit);
+                    bem.arg(&self.d_env)
+                        .arg(&self.d_g_pos_t[cur])
+                        .arg(&self.d_g_norm_r[cur])
+                        .arg(&self.d_g_diff_alb)
+                        .arg(&self.d_g_spec_alb)
+                        .arg(&mut self.d_probe_diff)
+                        .arg(&mut self.d_probe_spec)
+                        .arg(&mut self.d_probe_mask)
+                        .arg(&mut self.d_sw_ray_in)
+                        .arg(&mut self.d_cv_meta_w_p)
+                        .arg(&mut self.d_cv_lhat_pdf)
+                        .arg(&mut self.d_cv_pix_kind)
+                        .arg(&mut self.d_cv_count)
+                        .arg(&mut self.d_adaptive_stats)
+                        .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                        .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&frame_idx_i).arg(&jx_p).arg(&jy_p).arg(&s_gi);
+                    bem.launch(grid_pix)?;
+                }
+
+                let b1_n = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as usize;
+                if b1_n > 0 {
+                    let grid_b1 = LaunchConfig {
+                        grid_dim: (div_ceil(b1_n, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut bt = st.launch_builder(&kernels.fn_trace_batch_sw);
+                    bt.arg(&self.d_tlas_nodes)
+                        .arg(&self.d_tlas_instances)
+                        .arg(&self.d_blas_nodes)
+                        .arg(&self.d_blas_tri_isect)
+                        .arg(&self.d_blas_tri_shade)
+                        .arg(&self.d_sw_ray_in)
+                        .arg(&mut self.d_sw_hit_out)
+                        .arg(&self.d_cv_count)
+                        .arg(&max_cv_i);
+                    bt.launch(grid_b1)?;
+
+                    if cfg.gi_mode == 15 || cfg.gi_mode == 16 {
+                        let mut bfin = st.launch_builder(&kernels.fn_npt_finish_hybrid);
+                        bfin.arg(&self.d_sw_ray_in)
+                            .arg(&self.d_sw_hit_out)
+                            .arg(&self.d_cv_meta_w_p)
+                            .arg(&self.d_cv_lhat_pdf)
+                            .arg(&self.d_cv_pix_kind)
+                            .arg(&self.d_cv_count)
+                            .arg(&self.d_tlas_nodes)
+                            .arg(&self.d_tlas_instances)
+                            .arg(&self.d_blas_nodes)
+                            .arg(&self.d_blas_tri_isect)
+                            .arg(&self.d_blas_tri_shade)
+                            .arg(&self.d_mats)
+                            .arg(&self.d_atlas_ar)
+                            .arg(&self.d_atlas_nm)
+                            .arg(&ntex_i)
+                            .arg(&self.d_emissives)
+                            .arg(&self.d_emissive_alias)
+                            .arg(&nem_i).arg(&use_alias_i)
+                            .arg(&self.d_env)
+                            .arg(&mut self.d_probe_diff)
+                            .arg(&mut self.d_probe_spec)
+                            .arg(&mut self.d_probe_mask)
+                            .arg(&mut self.d_spec_hit_t)
+                            .arg(&max_cv_i).arg(&s_gi);
+                        bfin.launch(grid_b1)?;
+                    } else {
+                        let mut bfin = st.launch_builder(&kernels.fn_sparse_probe_finish);
+                        bfin.arg(&self.d_sw_ray_in)
+                            .arg(&self.d_sw_hit_out)
+                            .arg(&self.d_cv_meta_w_p)
+                            .arg(&self.d_cv_lhat_pdf)
+                            .arg(&self.d_cv_pix_kind)
+                            .arg(&self.d_cv_count)
+                            .arg(&self.d_tlas_nodes)
+                            .arg(&self.d_tlas_instances)
+                            .arg(&self.d_blas_nodes)
+                            .arg(&self.d_blas_tri_isect)
+                            .arg(&self.d_blas_tri_shade)
+                            .arg(&self.d_mats)
+                            .arg(&self.d_atlas_ar)
+                            .arg(&self.d_atlas_nm)
+                            .arg(&ntex_i)
+                            .arg(&self.d_emissives)
+                            .arg(&self.d_emissive_alias)
+                            .arg(&nem_i).arg(&use_alias_i)
+                            .arg(&self.d_env)
+                            .arg(&mut self.d_probe_diff)
+                            .arg(&mut self.d_probe_spec)
+                            .arg(&mut self.d_probe_mask)
+                            .arg(&max_cv_i).arg(&s_gi);
+                        bfin.launch(grid_b1)?;
+                    }
+                }
+            } else if cfg.gi_mode == 11 {
                 st.memset_zeros(&mut self.d_cv_count)?;
                 st.memset_zeros(&mut self.d_muller_q_count)?;
                 let max_cv_i = self.max_cv_rays as i32;
@@ -2681,10 +3997,152 @@ impl CudaAaaGiWorkspace {
                         bev.launch(grid_muller_wmma)?;
                     }
                 }
-            } else if cfg.gi_mode == 10 {
+            } else if cfg.gi_mode == 18 {
+                st.memset_zeros(&mut self.d_cv_count)?;
+                st.memset_zeros(&mut self.d_v6_hv_count)?;
+                let max_cv_i = self.max_cv_rays as i32;
+                let max_hv_i = V6_HARVEST_MAX as i32;
+                let sh_order_i: i32 = match cfg.unc_mode {
+                    1 | 7 => 0,
+                    2 => 1,
+                    _ => 2,
+                };
+                let do_harvest_i: i32 = if cfg.unc_mode != 3 && cfg.unc_mode != 6 && !cfg.blind_zero { 1 } else { 0 };
+                let replay_cap_i = V6_REPLAY_CAP as i32;
+                let unc_mode_i = cfg.unc_mode as i32;
+                let mut bem = st.launch_builder(&kernels.fn_v6_gi_emit_rays);
+                bem.arg(&self.d_env)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_v5_diff_pred_unc)
+                    .arg(&self.d_v6_diff_base)
+                    .arg(&self.d_v6_sh_h2)
+                    .arg(&self.d_v5_spec_pred_unc)
+                    .arg(&self.d_v5_guide_pred)
+                    .arg(&mut self.d_diff_raw)
+                    .arg(&mut self.d_spec_raw)
+                    .arg(&mut self.d_spec_hit_t)
+                    .arg(&mut self.d_sw_ray_in)
+                    .arg(&mut self.d_cv_meta_w_p)
+                    .arg(&mut self.d_cv_lhat_pdf)
+                    .arg(&mut self.d_cv_pix_kind)
+                    .arg(&mut self.d_cv_count)
+                    .arg(&mut self.d_adaptive_stats)
+                    .arg(&cfg.tau_unc).arg(&unc_mode_i).arg(&sh_order_i)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&frame_idx_i).arg(&s_gi);
+                bem.launch(grid_pix)?;
+
+                let cv_n = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as usize;
+                if cv_n > 0 {
+                    let grid_cv = LaunchConfig {
+                        grid_dim: (div_ceil(cv_n, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut bt = st.launch_builder(&kernels.fn_trace_batch_sw);
+                    bt.arg(&self.d_tlas_nodes)
+                        .arg(&self.d_tlas_instances)
+                        .arg(&self.d_blas_nodes)
+                        .arg(&self.d_blas_tri_isect)
+                        .arg(&self.d_blas_tri_shade)
+                        .arg(&self.d_sw_ray_in)
+                        .arg(&mut self.d_sw_hit_out)
+                        .arg(&self.d_cv_count)
+                        .arg(&max_cv_i);
+                    bt.launch(grid_cv)?;
+
+                    let mut bsh = st.launch_builder(&kernels.fn_v6_gi_shade_hits);
+                    bsh.arg(&self.d_sw_ray_in)
+                        .arg(&self.d_sw_hit_out)
+                        .arg(&self.d_cv_meta_w_p)
+                        .arg(&self.d_cv_lhat_pdf)
+                        .arg(&self.d_cv_pix_kind)
+                        .arg(&self.d_cv_count)
+                        .arg(&self.d_tlas_nodes)
+                        .arg(&self.d_tlas_instances)
+                        .arg(&self.d_blas_nodes)
+                        .arg(&self.d_blas_tri_isect)
+                        .arg(&self.d_blas_tri_shade)
+                        .arg(&self.d_mats)
+                        .arg(&self.d_atlas_ar)
+                        .arg(&self.d_atlas_nm)
+                        .arg(&ntex_i)
+                        .arg(&self.d_emissives)
+                        .arg(&self.d_emissive_alias)
+                        .arg(&nem_i).arg(&use_alias_i)
+                        .arg(&self.d_env)
+                        .arg(&self.d_g_pos_t[cur])
+                        .arg(&self.d_g_norm_r[cur])
+                        .arg(&self.d_g_diff_alb)
+                        .arg(&self.d_g_spec_alb)
+                        .arg(&mut self.d_diff_raw)
+                        .arg(&mut self.d_spec_raw)
+                        .arg(&mut self.d_spec_hit_t)
+                        .arg(&mut self.d_q_cv_geom)
+                        .arg(&mut self.d_q_cv_thru)
+                        .arg(&mut self.d_v6_hv_prim_geom)
+                        .arg(&mut self.d_v6_hv_hit_geom)
+                        .arg(&mut self.d_v6_hv_hit_aux)
+                        .arg(&mut self.d_v6_hv_l1_wf)
+                        .arg(&mut self.d_v6_hv_prim_aux)
+                        .arg(&mut self.d_v6_hv_count)
+                        .arg(&max_hv_i).arg(&do_harvest_i)
+                        .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                        .arg(&max_cv_i).arg(&s_gi);
+                    bsh.launch(grid_cv)?;
+
+                    if cfg.use_nrc {
+                        let grid_cv_wmma = LaunchConfig {
+                            grid_dim: (div_ceil(cv_n, 256), 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut bev = st.launch_builder(&kernels.fn_v6_eval_cv_bounce);
+                        bev.arg(&self.d_q_cv_geom)
+                            .arg(&self.d_q_cv_thru)
+                            .arg(&self.d_cv_pix_kind)
+                            .arg(&self.d_cv_count)
+                            .arg(&self.d_v6_params_ema)
+                            .arg(&self.d_v6_ema_f16_t)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_diff_raw)
+                            .arg(&mut self.d_spec_raw)
+                            .arg(&max_cv_i).arg(&blind_i).arg(&max_lvls_v3_i);
+                        bev.launch(grid_cv_wmma)?;
+                    }
+
+                    if do_harvest_i != 0 {
+                        let use_tail_hv_i = if self.v6_adam_step >= 2 { 1i32 } else { 0i32 };
+                        let grid_hv = LaunchConfig {
+                            grid_dim: (div_ceil(V6_HARVEST_MAX, 128), 1, 1),
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut bfh = st.launch_builder(&kernels.fn_v6_finalize_harvest);
+                        bfh.arg(&self.d_v6_hv_prim_geom)
+                            .arg(&self.d_v6_hv_hit_geom)
+                            .arg(&self.d_v6_hv_hit_aux)
+                            .arg(&self.d_v6_hv_l1_wf)
+                            .arg(&self.d_v6_hv_prim_aux)
+                            .arg(&self.d_v6_hv_count)
+                            .arg(&self.d_v6_params_ema)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_v6_replay_geom)
+                            .arg(&mut self.d_v6_replay_tgt)
+                            .arg(&mut self.d_v6_replay_aux)
+                            .arg(&mut self.d_v6_replay_cursor)
+                            .arg(&max_hv_i).arg(&replay_cap_i).arg(&blind_i).arg(&max_lvls_v3_i).arg(&use_tail_hv_i);
+                        bfh.launch(grid_hv)?;
+                    }
+                }
+            } else if cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 19 {
                 st.memset_zeros(&mut self.d_cv_count)?;
                 let max_cv_i = self.max_cv_rays as i32;
-                let unc_mode_i = cfg.unc_mode as i32;
+                let unc_mode_i = if cfg.gi_mode == 17 || cfg.gi_mode == 19 { 0i32 } else { cfg.unc_mode as i32 };
+                let sw_zero_env_i: i32 = 0;
                 let mut bem = st.launch_builder(&kernels.fn_v5_gi_emit_rays);
                 bem.arg(&self.d_env)
                     .arg(&self.d_g_pos_t[cur])
@@ -2705,7 +4163,8 @@ impl CudaAaaGiWorkspace {
                     .arg(&mut self.d_adaptive_stats)
                     .arg(&cfg.tau_unc).arg(&unc_mode_i)
                     .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
-                    .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&frame_idx_i).arg(&s_gi);
+                    .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&frame_idx_i).arg(&s_gi).arg(&gi_mode_i)
+                    .arg(&sw_zero_env_i);
                 bem.launch(grid_pix)?;
 
                 let cv_n = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as usize;
@@ -3275,6 +4734,7 @@ impl CudaAaaGiWorkspace {
             cur,
             prv,
             has_prev,
+            seed,
             ext_rgba8_dev_ptr,
         )?;
         nrc_eval_ms += extra_nrc_ms;
@@ -3285,13 +4745,13 @@ impl CudaAaaGiWorkspace {
         self.frame_idx += 1;
 
         let (glossy_rays_skipped, glossy_rays_traced, diffuse_rays_skipped, diffuse_rays_traced) =
-            if cfg.gi_mode == 4 || cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
+            if cfg.gi_mode >= 4 {
                 let st_v = st.clone_dtoh(&self.d_adaptive_stats)?;
                 (st_v[0], st_v[1], st_v[2], st_v[3])
             } else {
                 (0, 0, 0, 0)
             };
-        let (shad_rays_skipped, shad_rays_traced) = if cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+        let (shad_rays_skipped, shad_rays_traced) = if cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 18 || cfg.gi_mode == 19 {
             let ss = st.clone_dtoh(&self.d_shad_stats)?;
             (ss[0], ss[1])
         } else {
@@ -3333,6 +4793,7 @@ impl CudaAaaGiWorkspace {
         cur: usize,
         prv: usize,
         has_prev: i32,
+        seed: u64,
         ext_rgba8_dev_ptr: u64,
     ) -> Result<(f64, f64), DriverError> {
         let st = &eng.stream;
@@ -3346,7 +4807,7 @@ impl CudaAaaGiWorkspace {
         let blind_i = if cfg.blind_zero { 1i32 } else { 0i32 };
         let max_lvls_i = cfg.max_hash_levels.clamp(1, HASH_LEVELS) as i32;
         let use_nbsrf = cfg.gi_mode == 4 || cfg.gi_mode == 5 || cfg.gi_mode == 6;
-        let is_split_direct = cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11;
+        let is_split_direct = cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 || cfg.gi_mode == 17 || cfg.gi_mode == 18 || cfg.gi_mode == 19;
         let null_ptr: u64 = 0;
         let prof = cfg.profile_stages;
         let pcam = self.prev_cam.unwrap_or(*cam);
@@ -3365,6 +4826,52 @@ impl CudaAaaGiWorkspace {
         };
 
         let t4 = Instant::now();
+        if cfg.gi_mode == 19 {
+            self.run_kpcn_wmma_and_composite(
+                eng,
+                kernels,
+                cam,
+                cfg,
+                cur,
+                prv,
+                has_prev,
+                ext_rgba8_dev_ptr,
+            )?;
+            if prof { st.synchronize()?; }
+            let recon_ms = if prof { t4.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
+            return Ok((recon_ms, 0.0));
+        }
+        if cfg.gi_mode == 17 || cfg.gi_mode == 18 {
+            self.run_kpn_reblur_and_composite(
+                eng,
+                kernels,
+                cam,
+                cfg,
+                cur,
+                prv,
+                has_prev,
+                seed,
+                ext_rgba8_dev_ptr,
+            )?;
+            if prof { st.synchronize()?; }
+            let recon_ms = if prof { t4.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
+            return Ok((recon_ms, 0.0));
+        }
+        if (12..=16).contains(&cfg.gi_mode) {
+            self.run_pure_neural_recon_and_composite(
+                eng,
+                kernels,
+                cam,
+                cfg,
+                cur,
+                prv,
+                has_prev,
+                ext_rgba8_dev_ptr,
+            )?;
+            if prof { st.synchronize()?; }
+            let recon_ms = if prof { t4.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
+            return Ok((recon_ms, 0.0));
+        }
         let mut extra_nrc_ms = 0.0f64;
         let eval_diff_after_svgf =
             cfg.use_nrc && cfg.use_svgf && cfg.gi_mode != 1 && cfg.gi_mode != 3 && cfg.gi_mode != 6 && cfg.gi_mode != 7 && cfg.gi_mode != 8 && cfg.gi_mode != 9 && cfg.gi_mode != 10 && cfg.gi_mode != 11;
@@ -3874,7 +5381,8 @@ impl CudaAaaGiWorkspace {
         let cur = self.frame_idx & 1;
         let nem_i = self.num_emissives as i32;
         let use_alias_i = if cfg.use_alias_table { 1i32 } else { 0i32 };
-        let use_restir_i = if cfg.use_restir { cfg.restir_mode as i32 } else { 0i32 };
+        let is_pure_neural = (12..=16).contains(&cfg.gi_mode);
+        let use_restir_i = if cfg.use_restir && !is_pure_neural { cfg.restir_mode as i32 } else { 0i32 };
         let w_i = self.width as i32;
         let h_i = self.height as i32;
         let s1 = seed ^ ((self.frame_idx as u64).wrapping_mul(0x9E3779B97F4A7C15));
@@ -3883,7 +5391,7 @@ impl CudaAaaGiWorkspace {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        let separate_sun_i = if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 { 1i32 } else { 0i32 };
+        let separate_sun_i = if cfg.gi_mode >= 6 { 1i32 } else { 0i32 };
         unsafe {
             let mut b = st.launch_builder(&kernels.fn_hwrt_restir_init_emit);
             b.arg(&self.d_emissives)
@@ -3940,9 +5448,9 @@ impl CudaAaaGiWorkspace {
                     .arg(&mut self.d_shad_stats)
                     .arg(&w_i).arg(&h_i).arg(&frame_idx_i).arg(&use_shad_i).arg(&blind_i).arg(&s1);
                 b.launch(grid_pix)?;
-            } else if cfg.gi_mode == 7 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+            } else if cfg.gi_mode == 7 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 18 || cfg.gi_mode == 19 {
                 st.memset_zeros(&mut self.d_shad_stats)?;
-                let shad_buf = if cfg.gi_mode == 10 { &self.d_v5_shad_pred_unc } else { &self.d_v3_shad_pred_unc };
+                let shad_buf = if cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 18 || cfg.gi_mode == 19 { &self.d_v5_shad_pred_unc } else { &self.d_v3_shad_pred_unc };
                 let mut b = st.launch_builder(&kernels.fn_v3_sun_emit);
                 b.arg(&self.d_env)
                     .arg(&self.d_g_pos_t[cur])
@@ -4032,7 +5540,7 @@ impl CudaAaaGiWorkspace {
         let prv = 1 - cur;
         let has_prev = if self.prev_cam.is_some() { 1i32 } else { 0i32 };
         let nem_i = self.num_emissives as i32;
-        let use_restir_i = if cfg.use_restir { cfg.restir_mode as i32 } else { 0i32 };
+        let use_restir_i = if cfg.use_restir && !(12..=16).contains(&cfg.gi_mode) { cfg.restir_mode as i32 } else { 0i32 };
         let w_i = self.width as i32;
         let h_i = self.height as i32;
         let s1 = seed ^ ((self.frame_idx as u64).wrapping_mul(0x9E3779B97F4A7C15));
@@ -4132,7 +5640,9 @@ impl CudaAaaGiWorkspace {
                 .arg(&mut self.d_res_b[cur])
                 .arg(&mut self.d_diff_raw)
                 .arg(&mut self.d_spec_raw);
-            if cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
+            if (12..=16).contains(&cfg.gi_mode) {
+                bf.arg(&self.d_sun_vis).arg(&mut self.d_direct_diff).arg(&mut self.d_vol_shaft);
+            } else if cfg.gi_mode >= 6 {
                 bf.arg(&self.d_sun_filtered).arg(&mut self.d_direct_diff).arg(&mut self.d_vol_shaft);
             } else {
                 bf.arg(&null_ptr).arg(&null_ptr).arg(&null_ptr);
@@ -4142,7 +5652,7 @@ impl CudaAaaGiWorkspace {
             bf.launch(grid_pix)?;
         }
 
-        let train_ms = if cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+        let train_ms = if cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 18 || cfg.gi_mode == 19 {
             0.0 // Online V3/V4/V3.5/V5 training & primary triple-head eval run cleanly before Sun Shadow in Stage 1B!
         } else {
             let t_tr = Instant::now();
@@ -4151,13 +5661,67 @@ impl CudaAaaGiWorkspace {
             if cfg.profile_stages { t_tr.elapsed().as_secs_f64() * 1000.0 } else { 0.0 }
         };
 
-        if cfg.gi_mode == 4 || cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
+        if cfg.gi_mode >= 4 {
             st.memset_zeros(&mut self.d_adaptive_stats)?;
         }
 
         let mut dispatch_rays = 0u32;
         unsafe {
-            if cfg.gi_mode == 11 {
+            if (12..=16).contains(&cfg.gi_mode) {
+                if cfg.gi_mode == 12 || cfg.gi_mode == 14 || cfg.gi_mode == 15 || cfg.gi_mode == 16 {
+                    self.run_nf_primary_eval(eng, kernels, cam, cfg, cur)?;
+                }
+                st.memset_zeros(&mut self.d_cv_count)?;
+                let max_cv_i = self.max_cv_rays as i32;
+                let frame_idx_i = self.frame_idx as i32;
+                if cfg.gi_mode == 15 || cfg.gi_mode == 16 {
+                    let probe_stride = if cfg.gi_mode == 16 { 3i32 } else { 4i32 };
+                    let jx_p = if cfg.gi_mode == 16 { (self.frame_idx % 3) as i32 } else { (self.frame_idx & 3) as i32 };
+                    let jy_p = if cfg.gi_mode == 16 { ((self.frame_idx / 3) % 3) as i32 } else { ((self.frame_idx >> 2) & 3) as i32 };
+                    let emit_spec_i = if cfg.dual_lobe { 1i32 } else { 0i32 };
+                    let mut bem = st.launch_builder(&kernels.fn_npt_emit_hybrid);
+                    bem.arg(&self.d_env)
+                        .arg(&self.d_g_pos_t[cur])
+                        .arg(&self.d_g_norm_r[cur])
+                        .arg(&self.d_g_diff_alb)
+                        .arg(&self.d_g_spec_alb)
+                        .arg(&mut self.d_probe_diff)
+                        .arg(&mut self.d_probe_spec)
+                        .arg(&mut self.d_probe_mask)
+                        .arg(&mut self.d_spec_hit_t)
+                        .arg(&shared_ray_in_ptr)
+                        .arg(&mut self.d_cv_meta_w_p)
+                        .arg(&mut self.d_cv_lhat_pdf)
+                        .arg(&mut self.d_cv_pix_kind)
+                        .arg(&mut self.d_cv_count)
+                        .arg(&mut self.d_adaptive_stats)
+                        .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                        .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&frame_idx_i).arg(&jx_p).arg(&jy_p).arg(&probe_stride).arg(&emit_spec_i).arg(&s_gi);
+                    bem.launch(grid_pix)?;
+                } else {
+                    let jx_p = (self.frame_idx & 3) as i32;
+                    let jy_p = ((self.frame_idx >> 2) & 3) as i32;
+                    let mut bem = st.launch_builder(&kernels.fn_sparse_probe_emit);
+                    bem.arg(&self.d_env)
+                        .arg(&self.d_g_pos_t[cur])
+                        .arg(&self.d_g_norm_r[cur])
+                        .arg(&self.d_g_diff_alb)
+                        .arg(&self.d_g_spec_alb)
+                        .arg(&mut self.d_probe_diff)
+                        .arg(&mut self.d_probe_spec)
+                        .arg(&mut self.d_probe_mask)
+                        .arg(&shared_ray_in_ptr)
+                        .arg(&mut self.d_cv_meta_w_p)
+                        .arg(&mut self.d_cv_lhat_pdf)
+                        .arg(&mut self.d_cv_pix_kind)
+                        .arg(&mut self.d_cv_count)
+                        .arg(&mut self.d_adaptive_stats)
+                        .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                        .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&frame_idx_i).arg(&jx_p).arg(&jy_p).arg(&s_gi);
+                    bem.launch(grid_pix)?;
+                }
+                dispatch_rays = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as u32;
+            } else if cfg.gi_mode == 11 {
                 st.memset_zeros(&mut self.d_cv_count)?;
                 st.memset_zeros(&mut self.d_muller_q_count)?;
                 let max_cv_i = self.max_cv_rays as i32;
@@ -4181,10 +5745,48 @@ impl CudaAaaGiWorkspace {
                     .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&frame_idx_i).arg(&s_gi);
                 bem.launch(grid_pix)?;
                 dispatch_rays = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as u32;
-            } else if cfg.gi_mode == 10 {
+            } else if cfg.gi_mode == 18 {
+                st.memset_zeros(&mut self.d_cv_count)?;
+                st.memset_zeros(&mut self.d_v6_hv_count)?;
+                let max_cv_i = self.max_cv_rays as i32;
+                let frame_idx_i = self.frame_idx as i32;
+                let sh_order_i: i32 = match cfg.unc_mode {
+                    1 | 7 => 0,
+                    2 => 1,
+                    _ => 2,
+                };
+                let mut bem = st.launch_builder(&kernels.fn_v6_gi_emit_rays);
+                bem.arg(&self.d_env)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_v5_diff_pred_unc)
+                    .arg(&self.d_v6_diff_base)
+                    .arg(&self.d_v6_sh_h2)
+                    .arg(&self.d_v5_spec_pred_unc)
+                    .arg(&self.d_v5_guide_pred)
+                    .arg(&mut self.d_diff_raw)
+                    .arg(&mut self.d_spec_raw)
+                    .arg(&mut self.d_spec_hit_t)
+                    .arg(&shared_ray_in_ptr)
+                    .arg(&mut self.d_cv_meta_w_p)
+                    .arg(&mut self.d_cv_lhat_pdf)
+                    .arg(&mut self.d_cv_pix_kind)
+                    .arg(&mut self.d_cv_count)
+                    .arg(&mut self.d_adaptive_stats)
+                    .arg(&cfg.tau_unc).arg(&unc_mode_i).arg(&sh_order_i)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&frame_idx_i).arg(&s_gi);
+                bem.launch(grid_pix)?;
+                dispatch_rays = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as u32;
+            } else if cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 19 {
                 st.memset_zeros(&mut self.d_cv_count)?;
                 let max_cv_i = self.max_cv_rays as i32;
                 let frame_idx_i = self.frame_idx as i32;
+                let v5_unc_i = if cfg.gi_mode == 17 || cfg.gi_mode == 19 { 0i32 } else { unc_mode_i };
+                self.cur_cam_pos = cam.pos;
+                let use_envbrdf_i: i32 = if cfg.gi_mode == 19 && (cfg.unc_mode == 7 || cfg.unc_mode == 8) { 1 } else { 0 };
                 let mut bem = st.launch_builder(&kernels.fn_v5_gi_emit_rays);
                 bem.arg(&self.d_env)
                     .arg(&self.d_g_pos_t[cur])
@@ -4203,9 +5805,10 @@ impl CudaAaaGiWorkspace {
                     .arg(&mut self.d_cv_pix_kind)
                     .arg(&mut self.d_cv_count)
                     .arg(&mut self.d_adaptive_stats)
-                    .arg(&cfg.tau_unc).arg(&unc_mode_i)
+                    .arg(&cfg.tau_unc).arg(&v5_unc_i)
                     .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
-                    .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&frame_idx_i).arg(&s_gi);
+                    .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&frame_idx_i).arg(&s_gi).arg(&gi_mode_i)
+                    .arg(&use_envbrdf_i);
                 bem.launch(grid_pix)?;
                 dispatch_rays = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as u32;
             } else if cfg.gi_mode == 8 {
@@ -4345,6 +5948,249 @@ impl CudaAaaGiWorkspace {
         Ok((train_ms, dispatch_rays))
     }
 
+    /// exp_036: Pure-HWRT Wavefront MB3 bounce-1 shading + bounce-2 & shadow ray emission (zero SW-BVH).
+    pub fn hwrt_mb3_shade_b1(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cfg: AaaGiConfig,
+        seed: u64,
+        shared_ray_in_ptr: u64,
+        shared_hit_out_ptr: u64,
+    ) -> Result<(u32, u32, u32), DriverError> {
+        let st = &eng.stream;
+        let max_cv_i = self.max_cv_rays as i32;
+        let max_b_i = (self.width * self.height) as i32;
+        let max_sh_i = (self.width * self.height * 3) as i32;
+        let ntex_i = self.num_textures as i32;
+        let nem_i = self.num_emissives as i32;
+        let use_alias_i = if cfg.use_alias_table { 1i32 } else { 0i32 };
+        let s_gi = seed ^ ((self.frame_idx as u64).wrapping_mul(0x632BE59BD9B4E019));
+        let cur_g = self.frame_idx & 1;
+        let use_envbrdf_i: i32 = if cfg.gi_mode == 19 && (cfg.unc_mode == 7 || cfg.unc_mode == 8) { 1 } else { 0 };
+        let cv_n = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as usize;
+        st.memset_zeros(&mut self.d_mb3_counts)?;
+        if cv_n == 0 {
+            return Ok((0, 0, 0));
+        }
+        let grid_cv = LaunchConfig {
+            grid_dim: (div_ceil(cv_n, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut b1 = st.launch_builder(&kernels.fn_v5_mb3_shade_b1);
+            b1.arg(&shared_ray_in_ptr)
+                .arg(&shared_hit_out_ptr)
+                .arg(&self.d_cv_meta_w_p)
+                .arg(&self.d_cv_lhat_pdf)
+                .arg(&self.d_cv_pix_kind)
+                .arg(&self.d_cv_count)
+                .arg(&self.d_tlas_instances)
+                .arg(&self.d_blas_tri_isect)
+                .arg(&self.d_blas_tri_shade)
+                .arg(&self.d_mats)
+                .arg(&self.d_atlas_ar)
+                .arg(&self.d_atlas_nm)
+                .arg(&ntex_i)
+                .arg(&self.d_emissives)
+                .arg(&self.d_emissive_alias)
+                .arg(&nem_i).arg(&use_alias_i)
+                .arg(&self.d_env)
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&mut self.d_spec_hit_t)
+                .arg(&mut self.d_q_cv_geom)
+                .arg(&mut self.d_q_cv_thru)
+                .arg(&mut self.d_mb3_l_known)
+                .arg(&mut self.d_mb3_b_ray)
+                .arg(&mut self.d_mb3_b_w_pdf[0])
+                .arg(&mut self.d_mb3_b_cv_flags[0])
+                .arg(&mut self.d_mb3_sh_ray)
+                .arg(&mut self.d_mb3_sh_rgb_cv)
+                .arg(&mut self.d_mb3_counts)
+                .arg(&max_cv_i).arg(&max_b_i).arg(&max_sh_i).arg(&s_gi)
+                .arg(&self.d_g_pos_t[cur_g]).arg(&self.d_g_norm_r[cur_g])
+                .arg(&self.cur_cam_pos[0]).arg(&self.cur_cam_pos[1]).arg(&self.cur_cam_pos[2])
+                .arg(&use_envbrdf_i);
+            b1.launch(grid_cv)?;
+        }
+        let cnts = st.clone_dtoh(&self.d_mb3_counts)?;
+        Ok((cv_n as u32, cnts[0].clamp(0, max_b_i) as u32, cnts[2].clamp(0, max_sh_i) as u32))
+    }
+
+    pub fn hwrt_mb3_copy_b_rays(&self, eng: &CudaEngine, kernels: &CudaAaaGiKernels, shared_ray_in_ptr: u64, n_b: u32) -> Result<(), DriverError> {
+        if n_b == 0 { return Ok(()); }
+        let n_i = n_b as i32;
+        let grid = LaunchConfig { grid_dim: (div_ceil(n_b as usize, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            let mut bc = eng.stream.launch_builder(&kernels.fn_copy_ray_pair);
+            bc.arg(&self.d_mb3_b_ray).arg(&shared_ray_in_ptr).arg(&n_i);
+            bc.launch(grid)?;
+        }
+        Ok(())
+    }
+
+    pub fn hwrt_mb3_copy_sh_rays(&self, eng: &CudaEngine, kernels: &CudaAaaGiKernels, shared_ray_in_ptr: u64, n_sh: u32) -> Result<(), DriverError> {
+        if n_sh == 0 { return Ok(()); }
+        let n_i = n_sh as i32;
+        let grid = LaunchConfig { grid_dim: (div_ceil(n_sh as usize, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            let mut bc = eng.stream.launch_builder(&kernels.fn_copy_ray_pair);
+            bc.arg(&self.d_mb3_sh_ray).arg(&shared_ray_in_ptr).arg(&n_i);
+            bc.launch(grid)?;
+        }
+        Ok(())
+    }
+
+    pub fn hwrt_mb3_shade_bnext(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cfg: AaaGiConfig,
+        seed: u64,
+        bounce_id: i32,
+        n_b: u32,
+        shared_ray_in_ptr: u64,
+        shared_hit_out_ptr: u64,
+    ) -> Result<(u32, u32), DriverError> {
+        if n_b == 0 { return Ok((0, 0)); }
+        let st = &eng.stream;
+        let max_cv_i = self.max_cv_rays as i32;
+        let max_b_i = (self.width * self.height) as i32;
+        let max_sh_i = (self.width * self.height * 3) as i32;
+        let ntex_i = self.num_textures as i32;
+        let nem_i = self.num_emissives as i32;
+        let use_alias_i = if cfg.use_alias_table { 1i32 } else { 0i32 };
+        let s_gi = seed ^ ((self.frame_idx as u64).wrapping_mul(0x632BE59BD9B4E019));
+        let cur_g = self.frame_idx & 1;
+        let use_envbrdf_i: i32 = if cfg.gi_mode == 19 && (cfg.unc_mode == 7 || cfg.unc_mode == 8) { 1 } else { 0 };
+        let n_b_i = n_b as i32;
+        let grid_b = LaunchConfig { grid_dim: (div_ceil(n_b as usize, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            let (wp_a, wp_b) = self.d_mb3_b_w_pdf.split_at_mut(1);
+            let (cf_a, cf_b) = self.d_mb3_b_cv_flags.split_at_mut(1);
+            let (wp_in, wp_out): (&CudaSlice<f32>, &mut CudaSlice<f32>) = if bounce_id == 2 { (&wp_a[0], &mut wp_b[0]) } else { (&wp_b[0], &mut wp_a[0]) };
+            let (cf_in, cf_out): (&CudaSlice<u32>, &mut CudaSlice<u32>) = if bounce_id == 2 { (&cf_a[0], &mut cf_b[0]) } else { (&cf_b[0], &mut cf_a[0]) };
+            let mut bn = st.launch_builder(&kernels.fn_v5_mb3_shade_bnext);
+            bn.arg(&shared_ray_in_ptr)
+                .arg(&shared_hit_out_ptr)
+                .arg(wp_in)
+                .arg(cf_in)
+                .arg(&n_b_i).arg(&bounce_id)
+                .arg(&self.d_cv_meta_w_p)
+                .arg(&self.d_cv_pix_kind)
+                .arg(&self.d_tlas_instances)
+                .arg(&self.d_blas_tri_isect)
+                .arg(&self.d_blas_tri_shade)
+                .arg(&self.d_mats)
+                .arg(&self.d_atlas_ar)
+                .arg(&self.d_atlas_nm)
+                .arg(&ntex_i)
+                .arg(&self.d_emissives)
+                .arg(&self.d_emissive_alias)
+                .arg(&nem_i).arg(&use_alias_i)
+                .arg(&self.d_env)
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&mut self.d_q_cv_geom)
+                .arg(&mut self.d_q_cv_thru)
+                .arg(&mut self.d_mb3_l_known)
+                .arg(&mut self.d_mb3_b_ray)
+                .arg(wp_out)
+                .arg(cf_out)
+                .arg(&mut self.d_mb3_sh_ray)
+                .arg(&mut self.d_mb3_sh_rgb_cv)
+                .arg(&mut self.d_mb3_counts)
+                .arg(&max_cv_i).arg(&max_b_i).arg(&max_sh_i).arg(&s_gi)
+                .arg(&self.d_g_pos_t[cur_g]).arg(&self.d_g_norm_r[cur_g])
+                .arg(&self.cur_cam_pos[0]).arg(&self.cur_cam_pos[1]).arg(&self.cur_cam_pos[2])
+                .arg(&use_envbrdf_i);
+            bn.launch(grid_b)?;
+        }
+        let cnts = st.clone_dtoh(&self.d_mb3_counts)?;
+        Ok((cnts[1].clamp(0, max_b_i) as u32, cnts[2].clamp(0, max_sh_i) as u32))
+    }
+
+    pub fn hwrt_mb3_finalize_and_composite(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        seed: u64,
+        cv_n: u32,
+        n_sh: u32,
+        shared_hit_out_ptr: u64,
+        ext_rgba8_dev_ptr: u64,
+        readback_hdr: bool,
+    ) -> Result<(Vec<f32>, f64, f64, u32, u32, u32, u32, u32, u32), DriverError> {
+        let st = &eng.stream;
+        let cur = self.frame_idx & 1;
+        let prv = 1 - cur;
+        let has_prev = if self.prev_cam.is_some() { 1i32 } else { 0i32 };
+        let (jx, jy) = self.current_frame_jitter(cfg);
+        let max_cv_i = self.max_cv_rays as i32;
+        let blind_i = if cfg.blind_zero { 1i32 } else { 0i32 };
+        let max_lvls_v3_i = cfg.max_hash_levels.clamp(1, HASH_LEVELS) as i32;
+        let t_ev = Instant::now();
+        unsafe {
+            if n_sh > 0 {
+                let n_sh_i = n_sh as i32;
+                let grid_sh = LaunchConfig { grid_dim: (div_ceil(n_sh as usize, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut ba = st.launch_builder(&kernels.fn_v5_mb3_accum_shadow);
+                ba.arg(&shared_hit_out_ptr).arg(&self.d_mb3_sh_rgb_cv).arg(&mut self.d_mb3_l_known).arg(&n_sh_i);
+                ba.launch(grid_sh)?;
+            }
+            if cv_n > 0 {
+                let cv_n_i = cv_n as i32;
+                let grid_cv = LaunchConfig { grid_dim: (div_ceil(cv_n as usize, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut bf = st.launch_builder(&kernels.fn_v5_mb3_finalize_cv);
+                let use_envbrdf_i: i32 = if cfg.gi_mode == 19 && (cfg.unc_mode == 7 || cfg.unc_mode == 8) { 1 } else { 0 };
+                bf.arg(&self.d_cv_meta_w_p)
+                    .arg(&self.d_cv_lhat_pdf)
+                    .arg(&self.d_cv_pix_kind)
+                    .arg(&self.d_mb3_l_known)
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&mut self.d_diff_raw)
+                    .arg(&mut self.d_spec_raw)
+                    .arg(&cv_n_i)
+                    .arg(&self.d_g_pos_t[cur]).arg(&self.d_g_norm_r[cur])
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&use_envbrdf_i);
+                bf.launch(grid_cv)?;
+                if cfg.use_nrc {
+                    let mut bev = st.launch_builder(&kernels.fn_v5_eval_cv_bounce);
+                    bev.arg(&self.d_q_cv_geom)
+                        .arg(&self.d_q_cv_thru)
+                        .arg(&self.d_cv_pix_kind)
+                        .arg(&self.d_cv_count)
+                        .arg(&self.d_v5_params_ema)
+                        .arg(&self.d_v5_ema_f16_t)
+                        .arg(&self.d_world_box)
+                        .arg(&mut self.d_diff_raw)
+                        .arg(&mut self.d_spec_raw)
+                        .arg(&max_cv_i).arg(&blind_i).arg(&max_lvls_v3_i);
+                    bev.launch(grid_cv)?;
+                }
+            }
+        }
+        if cfg.profile_stages { st.synchronize()?; }
+        let mut eval_ms = if cfg.profile_stages { t_ev.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
+        let (svgf_ms, extra_nrc_ms) = self.run_svgf_and_composite(
+            eng, kernels, cam, cfg, cur, prv, has_prev, seed, ext_rgba8_dev_ptr,
+        )?;
+        eval_ms += extra_nrc_ms;
+        self.prev_cam = Some(*cam);
+        self.prev_jitter = (jx, jy);
+        self.frame_idx += 1;
+        let v = st.clone_dtoh(&self.d_adaptive_stats)?;
+        let ss = st.clone_dtoh(&self.d_shad_stats)?;
+        let hdr = if readback_hdr { st.clone_dtoh(&self.d_out_rgb)? } else { Vec::new() };
+        Ok((hdr, eval_ms, svgf_ms, v[0], v[1], v[2], v[3], ss[0], ss[1]))
+    }
+
     /// Stage 4B + 5 (HW RT): Consume HW RT GI Hits -> Dual-Head N-BSRF Bounce Eval -> PCSS Direct + Dual SVGF -> Composite!
     pub fn hwrt_finish_spec_and_composite(
         &mut self,
@@ -4386,7 +6232,71 @@ impl CudaAaaGiWorkspace {
 
         let t_ev = Instant::now();
         unsafe {
-            if cfg.gi_mode == 11 {
+            if (12..=16).contains(&cfg.gi_mode) {
+                let max_cv_i = self.max_cv_rays as i32;
+                let b1_n = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as usize;
+                if b1_n > 0 {
+                    let grid_b1 = LaunchConfig {
+                        grid_dim: (div_ceil(b1_n, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    if cfg.gi_mode == 15 || cfg.gi_mode == 16 {
+                        let mut bfin = st.launch_builder(&kernels.fn_npt_finish_hybrid);
+                        bfin.arg(&shared_ray_in_ptr)
+                            .arg(&shared_hit_out_ptr)
+                            .arg(&self.d_cv_meta_w_p)
+                            .arg(&self.d_cv_lhat_pdf)
+                            .arg(&self.d_cv_pix_kind)
+                            .arg(&self.d_cv_count)
+                            .arg(&self.d_tlas_nodes)
+                            .arg(&self.d_tlas_instances)
+                            .arg(&self.d_blas_nodes)
+                            .arg(&self.d_blas_tri_isect)
+                            .arg(&self.d_blas_tri_shade)
+                            .arg(&self.d_mats)
+                            .arg(&self.d_atlas_ar)
+                            .arg(&self.d_atlas_nm)
+                            .arg(&ntex_i)
+                            .arg(&self.d_emissives)
+                            .arg(&self.d_emissive_alias)
+                            .arg(&nem_i).arg(&use_alias_i)
+                            .arg(&self.d_env)
+                            .arg(&mut self.d_probe_diff)
+                            .arg(&mut self.d_probe_spec)
+                            .arg(&mut self.d_probe_mask)
+                            .arg(&mut self.d_spec_hit_t)
+                            .arg(&max_cv_i).arg(&s_gi);
+                        bfin.launch(grid_b1)?;
+                    } else {
+                        let mut bfin = st.launch_builder(&kernels.fn_sparse_probe_finish);
+                        bfin.arg(&shared_ray_in_ptr)
+                            .arg(&shared_hit_out_ptr)
+                            .arg(&self.d_cv_meta_w_p)
+                            .arg(&self.d_cv_lhat_pdf)
+                            .arg(&self.d_cv_pix_kind)
+                            .arg(&self.d_cv_count)
+                            .arg(&self.d_tlas_nodes)
+                            .arg(&self.d_tlas_instances)
+                            .arg(&self.d_blas_nodes)
+                            .arg(&self.d_blas_tri_isect)
+                            .arg(&self.d_blas_tri_shade)
+                            .arg(&self.d_mats)
+                            .arg(&self.d_atlas_ar)
+                            .arg(&self.d_atlas_nm)
+                            .arg(&ntex_i)
+                            .arg(&self.d_emissives)
+                            .arg(&self.d_emissive_alias)
+                            .arg(&nem_i).arg(&use_alias_i)
+                            .arg(&self.d_env)
+                            .arg(&mut self.d_probe_diff)
+                            .arg(&mut self.d_probe_spec)
+                            .arg(&mut self.d_probe_mask)
+                            .arg(&max_cv_i).arg(&s_gi);
+                        bfin.launch(grid_b1)?;
+                    }
+                }
+            } else if cfg.gi_mode == 11 {
                 let max_cv_i = self.max_cv_rays as i32;
                 let use_nrc_i = if cfg.use_nrc { 1i32 } else { 0i32 };
                 let b1_n = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as usize;
@@ -4446,7 +6356,103 @@ impl CudaAaaGiWorkspace {
                         bev.launch(grid_muller_wmma)?;
                     }
                 }
-            } else if cfg.gi_mode == 10 {
+            } else if cfg.gi_mode == 18 {
+                let max_cv_i = self.max_cv_rays as i32;
+                let max_hv_i = V6_HARVEST_MAX as i32;
+                let do_harvest_i: i32 = if cfg.unc_mode != 3 && cfg.unc_mode != 6 && !cfg.blind_zero { 1 } else { 0 };
+                let replay_cap_i = V6_REPLAY_CAP as i32;
+                let cv_n = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as usize;
+                if cv_n > 0 {
+                    let grid_cv = LaunchConfig {
+                        grid_dim: (div_ceil(cv_n, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut bsh = st.launch_builder(&kernels.fn_v6_gi_shade_hits);
+                    bsh.arg(&shared_ray_in_ptr)
+                        .arg(&shared_hit_out_ptr)
+                        .arg(&self.d_cv_meta_w_p)
+                        .arg(&self.d_cv_lhat_pdf)
+                        .arg(&self.d_cv_pix_kind)
+                        .arg(&self.d_cv_count)
+                        .arg(&self.d_tlas_nodes)
+                        .arg(&self.d_tlas_instances)
+                        .arg(&self.d_blas_nodes)
+                        .arg(&self.d_blas_tri_isect)
+                        .arg(&self.d_blas_tri_shade)
+                        .arg(&self.d_mats)
+                        .arg(&self.d_atlas_ar)
+                        .arg(&self.d_atlas_nm)
+                        .arg(&ntex_i)
+                        .arg(&self.d_emissives)
+                        .arg(&self.d_emissive_alias)
+                        .arg(&nem_i).arg(&use_alias_i)
+                        .arg(&self.d_env)
+                        .arg(&self.d_g_pos_t[cur])
+                        .arg(&self.d_g_norm_r[cur])
+                        .arg(&self.d_g_diff_alb)
+                        .arg(&self.d_g_spec_alb)
+                        .arg(&mut self.d_diff_raw)
+                        .arg(&mut self.d_spec_raw)
+                        .arg(&mut self.d_spec_hit_t)
+                        .arg(&mut self.d_q_cv_geom)
+                        .arg(&mut self.d_q_cv_thru)
+                        .arg(&mut self.d_v6_hv_prim_geom)
+                        .arg(&mut self.d_v6_hv_hit_geom)
+                        .arg(&mut self.d_v6_hv_hit_aux)
+                        .arg(&mut self.d_v6_hv_l1_wf)
+                        .arg(&mut self.d_v6_hv_prim_aux)
+                        .arg(&mut self.d_v6_hv_count)
+                        .arg(&max_hv_i).arg(&do_harvest_i)
+                        .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                        .arg(&max_cv_i).arg(&s_gi);
+                    bsh.launch(grid_cv)?;
+
+                    if cfg.use_nrc {
+                        let grid_cv_wmma = LaunchConfig {
+                            grid_dim: (div_ceil(cv_n, 256), 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut bev = st.launch_builder(&kernels.fn_v6_eval_cv_bounce);
+                        bev.arg(&self.d_q_cv_geom)
+                            .arg(&self.d_q_cv_thru)
+                            .arg(&self.d_cv_pix_kind)
+                            .arg(&self.d_cv_count)
+                            .arg(&self.d_v6_params_ema)
+                            .arg(&self.d_v6_ema_f16_t)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_diff_raw)
+                            .arg(&mut self.d_spec_raw)
+                            .arg(&max_cv_i).arg(&blind_i).arg(&max_lvls_v3_i);
+                        bev.launch(grid_cv_wmma)?;
+                    }
+
+                    if do_harvest_i != 0 {
+                        let use_tail_hv_i = if self.v6_adam_step >= 2 { 1i32 } else { 0i32 };
+                        let grid_hv = LaunchConfig {
+                            grid_dim: (div_ceil(V6_HARVEST_MAX, 128), 1, 1),
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut bfh = st.launch_builder(&kernels.fn_v6_finalize_harvest);
+                        bfh.arg(&self.d_v6_hv_prim_geom)
+                            .arg(&self.d_v6_hv_hit_geom)
+                            .arg(&self.d_v6_hv_hit_aux)
+                            .arg(&self.d_v6_hv_l1_wf)
+                            .arg(&self.d_v6_hv_prim_aux)
+                            .arg(&self.d_v6_hv_count)
+                            .arg(&self.d_v6_params_ema)
+                            .arg(&self.d_world_box)
+                            .arg(&mut self.d_v6_replay_geom)
+                            .arg(&mut self.d_v6_replay_tgt)
+                            .arg(&mut self.d_v6_replay_aux)
+                            .arg(&mut self.d_v6_replay_cursor)
+                            .arg(&max_hv_i).arg(&replay_cap_i).arg(&blind_i).arg(&max_lvls_v3_i).arg(&use_tail_hv_i);
+                        bfh.launch(grid_hv)?;
+                    }
+                }
+            } else if cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 19 {
                 let max_cv_i = self.max_cv_rays as i32;
                 let cv_n = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as usize;
                 if cv_n > 0 {
@@ -4749,6 +6755,7 @@ impl CudaAaaGiWorkspace {
             cur,
             prv,
             has_prev,
+            seed,
             ext_rgba8_dev_ptr,
         )?;
         eval_ms += extra_nrc_ms;
@@ -4757,13 +6764,13 @@ impl CudaAaaGiWorkspace {
         self.prev_jitter = (jx, jy);
         self.frame_idx += 1;
 
-        let (skipped, traced, diff_sk, diff_tr) = if cfg.gi_mode == 4 || cfg.gi_mode == 6 || cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 11 {
+        let (skipped, traced, diff_sk, diff_tr) = if cfg.gi_mode >= 4 {
             let v = st.clone_dtoh(&self.d_adaptive_stats)?;
             (v[0], v[1], v[2], v[3])
         } else {
             (0, 0, 0, 0)
         };
-        let (shad_sk, shad_tr) = if cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 {
+        let (shad_sk, shad_tr) = if cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 18 || cfg.gi_mode == 19 {
             let ss = st.clone_dtoh(&self.d_shad_stats)?;
             (ss[0], ss[1])
         } else {
@@ -4786,6 +6793,2078 @@ impl CudaAaaGiWorkspace {
         seed: u64,
     ) -> Result<AaaFrameResult, DriverError> {
         self.render_frame_ex(eng, kernels, cam, cfg, seed, 0, true)
+    }
+
+    pub fn set_offline_unet_weights(&mut self, eng: &CudaEngine, weights: &[f32]) -> Result<(), String> {
+        if weights.len() != UNET_TOTAL_PARAMS {
+            return Err(format!("expected {} UNet weights, got {}", UNET_TOTAL_PARAMS, weights.len()));
+        }
+        eng.stream
+            .memcpy_htod(weights, &mut self.d_unet_weights)
+            .map_err(|e| format!("upload UNet weights failed: {e:?}"))
+    }
+
+    pub fn clear_offline_unet_weights(&mut self, eng: &CudaEngine, kernels: &CudaAaaGiKernels, seed: u64) -> Result<(), DriverError> {
+        let cfg_un_init = LaunchConfig {
+            grid_dim: (div_ceil(UNET_TOTAL_PARAMS, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut bu = eng.stream.launch_builder(&kernels.fn_unet_init_rand);
+            bu.arg(&mut self.d_unet_weights).arg(&seed);
+            bu.launch(cfg_un_init)?;
+        }
+        Ok(())
+    }
+
+    fn sync_pw_wt_f16_buf(
+        st: &Arc<cudarc::driver::CudaStream>,
+        kernels: &CudaAaaGiKernels,
+        src_w: &CudaSlice<f32>,
+        dst_wt: &mut CudaSlice<u16>,
+    ) -> Result<(), DriverError> {
+        unsafe {
+            for &(w_off, wt_off, ci, co) in &NRW_PW_LAYERS {
+                let nw = (ci as usize) * (co as usize);
+                let wv = src_w.slice(w_off..w_off + nw);
+                let mut wtv = dst_wt.slice_mut(wt_off..wt_off + nw);
+                let cfg_t = LaunchConfig { grid_dim: (div_ceil(nw, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut bt = st.launch_builder(&kernels.fn_nrw_transpose_pw_to_f16);
+                bt.arg(&wv).arg(&mut wtv).arg(&ci).arg(&co);
+                bt.launch(cfg_t)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_wmma_unet_weights(&mut self, eng: &CudaEngine, kernels: &CudaAaaGiKernels, weights: &[f32]) -> Result<(), String> {
+        if weights.len() != NRW_TOTAL_PARAMS {
+            return Err(format!("expected {} WMMA UNet weights, got {}", NRW_TOTAL_PARAMS, weights.len()));
+        }
+        eng.stream
+            .memcpy_htod(weights, &mut self.d_nrw_weights)
+            .map_err(|e| format!("upload WMMA UNet weights failed: {e:?}"))?;
+        Self::sync_pw_wt_f16_buf(&eng.stream, kernels, &self.d_nrw_weights, &mut self.d_nrw_pw_wt_f16)
+            .map_err(|e| format!("sync WMMA FP16 weights failed: {e:?}"))
+    }
+
+    pub fn clear_wmma_unet_weights(&mut self, eng: &CudaEngine, kernels: &CudaAaaGiKernels, seed: u64) -> Result<(), DriverError> {
+        let cfg_nrw_init = LaunchConfig {
+            grid_dim: (div_ceil(NRW_TOTAL_PARAMS, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut bnrw = eng.stream.launch_builder(&kernels.fn_nrw_init_rand);
+            bnrw.arg(&mut self.d_nrw_weights).arg(&seed);
+            bnrw.launch(cfg_nrw_init)?;
+        }
+        Self::sync_pw_wt_f16_buf(&eng.stream, kernels, &self.d_nrw_weights, &mut self.d_nrw_pw_wt_f16)
+    }
+
+    pub fn set_wmma2_unet_weights(&mut self, eng: &CudaEngine, kernels: &CudaAaaGiKernels, weights: &[f32]) -> Result<(), String> {
+        if weights.len() != NRW_TOTAL_PARAMS {
+            return Err(format!("expected {} WMMA2 UNet weights, got {}", NRW_TOTAL_PARAMS, weights.len()));
+        }
+        eng.stream
+            .memcpy_htod(weights, &mut self.d_nrw2_weights)
+            .map_err(|e| format!("upload WMMA2 UNet weights failed: {e:?}"))?;
+        Self::sync_pw_wt_f16_buf(&eng.stream, kernels, &self.d_nrw2_weights, &mut self.d_nrw2_pw_wt_f16)
+            .map_err(|e| format!("sync WMMA2 FP16 weights failed: {e:?}"))
+    }
+
+    pub fn clear_wmma2_unet_weights(&mut self, eng: &CudaEngine, kernels: &CudaAaaGiKernels, seed: u64) -> Result<(), DriverError> {
+        let cfg_nrw_init = LaunchConfig {
+            grid_dim: (div_ceil(NRW_TOTAL_PARAMS, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut bnrw = eng.stream.launch_builder(&kernels.fn_nrw_init_rand);
+            bnrw.arg(&mut self.d_nrw2_weights).arg(&seed);
+            bnrw.launch(cfg_nrw_init)?;
+        }
+        Self::sync_pw_wt_f16_buf(&eng.stream, kernels, &self.d_nrw2_weights, &mut self.d_nrw2_pw_wt_f16)
+    }
+
+    fn run_nf_primary_eval(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        cur: usize,
+    ) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let blind_i = if cfg.blind_zero { 1i32 } else { 0i32 };
+        let max_lvls_i = cfg.max_hash_levels.clamp(1, HASH_LEVELS) as i32;
+        let use_nrc_i = if cfg.use_nrc { 1i32 } else { 0i32 };
+        let grid_wmma_full = LaunchConfig {
+            grid_dim: (div_ceil(self.width, 16), div_ceil(self.height, 8), 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut be = st.launch_builder(&kernels.fn_nf_eval_primary);
+            be.arg(&self.d_g_pos_t[cur])
+                .arg(&self.d_g_norm_r[cur])
+                .arg(&self.d_g_spec_alb)
+                .arg(&self.d_nf_params_ema)
+                .arg(&self.d_nf_ema_f16_t)
+                .arg(&self.d_world_box)
+                .arg(&mut self.d_nf_diff_irrad)
+                .arg(&mut self.d_nf_spec_irrad)
+                .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                .arg(&w).arg(&h).arg(&blind_i).arg(&max_lvls_i).arg(&use_nrc_i);
+            be.launch(grid_wmma_full)?;
+        }
+        Ok(())
+    }
+
+    fn run_unet_forward_device(&mut self, eng: &CudaEngine, kernels: &CudaAaaGiKernels) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let hw = (self.width * self.height) as i32;
+        let w1 = (self.width / 2).max(1) as i32;
+        let h1 = (self.height / 2).max(1) as i32;
+        let w2 = ((self.width / 2).max(1) / 2).max(1) as i32;
+        let h2 = ((self.height / 2).max(1) / 2).max(1) as i32;
+
+        let launch_conv1x1 = |inp: &CudaSlice<f32>,
+                              out: &mut CudaSlice<f32>,
+                              w_off: usize,
+                              ci: i32,
+                              co: i32,
+                              relu: i32| -> Result<(), DriverError> {
+            let b_off = w_off + (co as usize) * (ci as usize);
+            let wv = self.d_unet_weights.slice(w_off..b_off);
+            let bv = self.d_unet_weights.slice(b_off..b_off + (co as usize));
+            let cfg_s = LaunchConfig {
+                grid_dim: (div_ceil(hw as usize, 256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                let mut bs = st.launch_builder(&kernels.fn_unet_conv1x1);
+                bs.arg(inp).arg(&wv).arg(&bv).arg(out).arg(&ci).arg(&co).arg(&hw).arg(&relu);
+                bs.launch(cfg_s)?;
+            }
+            Ok(())
+        };
+
+        let launch_conv = |inp: &CudaSlice<f32>,
+                           out: &mut CudaSlice<f32>,
+                           w_off: usize,
+                           ci: i32,
+                           co: i32,
+                           hh: i32,
+                           ww: i32,
+                           dil: i32,
+                           relu: i32| -> Result<(), DriverError> {
+            let b_off = w_off + (co as usize) * (ci as usize) * 9;
+            let wv = self.d_unet_weights.slice(w_off..b_off);
+            let bv = self.d_unet_weights.slice(b_off..b_off + (co as usize));
+            let cfg_c = LaunchConfig {
+                grid_dim: (div_ceil(ww as usize, 16), div_ceil(hh as usize, 16), div_ceil(co as usize, 8)),
+                block_dim: (16, 16, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                let mut bc = st.launch_builder(&kernels.fn_unet_conv3x3);
+                bc.arg(inp).arg(&wv).arg(&bv).arg(out).arg(&ci).arg(&co).arg(&hh).arg(&ww).arg(&dil).arg(&relu);
+                bc.launch(cfg_c)?;
+            }
+            Ok(())
+        };
+
+        let launch_pool = |inp: &CudaSlice<f32>, out: &mut CudaSlice<f32>, ch: i32, h_in: i32, w_in: i32| -> Result<(), DriverError> {
+            let h_out = h_in / 2;
+            let w_out = w_in / 2;
+            let cfg_p = LaunchConfig {
+                grid_dim: (div_ceil(w_out as usize, 16), div_ceil(h_out as usize, 16), ch as u32),
+                block_dim: (16, 16, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                let mut bp = st.launch_builder(&kernels.fn_unet_avgpool);
+                bp.arg(inp).arg(out).arg(&ch).arg(&h_in).arg(&w_in);
+                bp.launch(cfg_p)?;
+            }
+            Ok(())
+        };
+
+        let launch_upconcat = |low: &CudaSlice<f32>,
+                               skip: &CudaSlice<f32>,
+                               out: &mut CudaSlice<f32>,
+                               w_off: usize,
+                               c_low: i32,
+                               c_skip: i32,
+                               co: i32,
+                               hh: i32,
+                               ww: i32| -> Result<(), DriverError> {
+            let b_off = w_off + (co as usize) * ((c_low + c_skip) as usize);
+            let wv = self.d_unet_weights.slice(w_off..b_off);
+            let bv = self.d_unet_weights.slice(b_off..b_off + (co as usize));
+            let cfg_u = LaunchConfig {
+                grid_dim: (div_ceil(ww as usize, 16), div_ceil(hh as usize, 16), div_ceil(co as usize, 8)),
+                block_dim: (16, 16, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                let mut bu = st.launch_builder(&kernels.fn_unet_upconcat_1x1);
+                bu.arg(low).arg(skip).arg(&wv).arg(&bv).arg(out).arg(&c_low).arg(&c_skip).arg(&co).arg(&hh).arg(&ww);
+                bu.launch(cfg_u)?;
+            }
+            Ok(())
+        };
+
+        launch_conv1x1(&self.d_unet_in, &mut self.d_unet_tmp0, 0, 24, 12, 1)?;
+        launch_conv(&self.d_unet_tmp0, &mut self.d_unet_skip0, 300, 12, 12, h, w, 1, 1)?;
+        launch_pool(&self.d_unet_skip0, &mut self.d_unet_pool0, 12, h, w)?;
+        launch_conv(&self.d_unet_pool0, &mut self.d_unet_tmp1, 1608, 12, 32, h1, w1, 1, 1)?;
+        launch_conv(&self.d_unet_tmp1, &mut self.d_unet_skip1, 5096, 32, 32, h1, w1, 1, 1)?;
+        launch_pool(&self.d_unet_skip1, &mut self.d_unet_pool1, 32, h1, w1)?;
+        launch_conv(&self.d_unet_pool1, &mut self.d_unet_bot0, 14344, 32, 48, h2, w2, 1, 1)?;
+        launch_conv(&self.d_unet_bot0, &mut self.d_unet_bot1, 28216, 48, 48, h2, w2, 2, 1)?;
+        launch_conv(&self.d_unet_bot1, &mut self.d_unet_pool1, 49000, 48, 32, h2, w2, 1, 1)?;
+        launch_upconcat(&self.d_unet_pool1, &self.d_unet_skip1, &mut self.d_unet_tmp1, 62856, 32, 32, 32, h1, w1)?;
+        launch_conv(&self.d_unet_tmp1, &mut self.d_unet_skip1, 64936, 32, 24, h1, w1, 1, 1)?;
+        launch_upconcat(&self.d_unet_skip1, &self.d_unet_skip0, &mut self.d_unet_tmp0, 71872, 24, 12, 16, h, w)?;
+        launch_conv(&self.d_unet_tmp0, &mut self.d_unet_out12, 72464, 16, 12, h, w, 1, 0)?;
+        Ok(())
+    }
+
+    pub fn run_unet_forward(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        input_nchw: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        let expected = UNET_IN_CH * self.width * self.height;
+        if input_nchw.len() != expected {
+            return Err(format!("expected {} floats, got {}", expected, input_nchw.len()));
+        }
+        eng.stream
+            .memcpy_htod(input_nchw, &mut self.d_unet_in)
+            .map_err(|e| format!("htod unet_in: {e:?}"))?;
+        self.run_unet_forward_device(eng, kernels)
+            .map_err(|e| format!("run_unet_forward_device: {e:?}"))?;
+        eng.stream
+            .synchronize()
+            .map_err(|e| format!("sync: {e:?}"))?;
+        eng.stream
+            .clone_dtoh(&self.d_unet_out12)
+            .map_err(|e| format!("dtoh unet_out12: {e:?}"))
+    }
+
+    fn collect_nrw_ptrs(&self, st: &cudarc::driver::CudaStream, use_nrw2: bool) -> [u64; 16] {
+        let p_w = if use_nrw2 { self.d_nrw2_weights.device_ptr(st).0 } else { self.d_nrw_weights.device_ptr(st).0 };
+        let p_wt = if use_nrw2 { self.d_nrw2_pw_wt_f16.device_ptr(st).0 } else { self.d_nrw_pw_wt_f16.device_ptr(st).0 };
+        let p_in0 = self.d_nrw_in0.device_ptr(st).0;
+        let p_s0 = self.d_nrw_s0.device_ptr(st).0;
+        let p_t0a = self.d_nrw_t0a.device_ptr(st).0;
+        let p_t0b = self.d_nrw_t0b.device_ptr(st).0;
+        let p_up0 = self.d_nrw_up0.device_ptr(st).0;
+        let p_p0 = self.d_nrw_p0.device_ptr(st).0;
+        let p_s1 = self.d_nrw_s1.device_ptr(st).0;
+        let p_t1 = self.d_nrw_t1.device_ptr(st).0;
+        let p_t1b = self.d_nrw_t1b.device_ptr(st).0;
+        let p_up1 = self.d_nrw_up1.device_ptr(st).0;
+        let p_p1 = self.d_nrw_p1.device_ptr(st).0;
+        let p_b0 = self.d_nrw_b0.device_ptr(st).0;
+        let p_b1 = self.d_nrw_b1.device_ptr(st).0;
+        let p_b2 = self.d_nrw_b2.device_ptr(st).0;
+        [
+            p_w, p_wt, p_in0, p_s0, p_t0a, p_t0b, p_up0, p_p0,
+            p_s1, p_t1, p_t1b, p_up1, p_p1, p_b0, p_b1, p_b2,
+        ]
+    }
+
+    fn run_wmma_unet_forward_device(&mut self, eng: &CudaEngine, kernels: &CudaAaaGiKernels) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        if let Some(ref g) = self.nrw_graph {
+            return unsafe { cu_result::graph::launch(g.cu_graph_exec(), st.cu_stream()) };
+        }
+        let ptrs = self.collect_nrw_ptrs(st, false);
+        st.synchronize()?;
+        let cap_st = eng.ctx.new_stream()?;
+        cap_st.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        let cap_res = self.launch_wmma_unet_kernels_raw(&cap_st, kernels, &ptrs);
+        let graph_res = cap_st.end_capture(
+            cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+        );
+        cap_res?;
+        if let Some(g) = graph_res? {
+            let _ = unsafe { cu_result::graph::launch(g.cu_graph_exec(), st.cu_stream()) }?;
+            self.nrw_graph = Some(g);
+            return Ok(());
+        }
+        self.launch_wmma_unet_kernels_raw(st, kernels, &ptrs)
+    }
+
+    fn run_wmma2_unet_forward_device(&mut self, eng: &CudaEngine, kernels: &CudaAaaGiKernels) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        if let Some(ref g) = self.nrw2_graph {
+            return unsafe { cu_result::graph::launch(g.cu_graph_exec(), st.cu_stream()) };
+        }
+        let ptrs = self.collect_nrw_ptrs(st, true);
+        st.synchronize()?;
+        let cap_st = eng.ctx.new_stream()?;
+        cap_st.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        let cap_res = self.launch_wmma_unet_kernels_raw(&cap_st, kernels, &ptrs);
+        let graph_res = cap_st.end_capture(
+            cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+        );
+        cap_res?;
+        if let Some(g) = graph_res? {
+            let _ = unsafe { cu_result::graph::launch(g.cu_graph_exec(), st.cu_stream()) }?;
+            self.nrw2_graph = Some(g);
+            return Ok(());
+        }
+        self.launch_wmma_unet_kernels_raw(st, kernels, &ptrs)
+    }
+
+    fn launch_wmma_unet_kernels_raw(
+        &self,
+        st: &cudarc::driver::CudaStream,
+        kernels: &CudaAaaGiKernels,
+        ptrs: &[u64; 16],
+    ) -> Result<(), DriverError> {
+        let cu_st = st.cu_stream();
+        let [p_w, p_wt, p_in0, p_s0, p_t0a, p_t0b, p_up0, p_p0, p_s1, p_t1, p_t1b, p_up1, p_p1, p_b0, p_b1, p_b2] = *ptrs;
+        let w2 = (self.width / 2).max(1) as i32;
+        let h2 = (self.height / 2).max(1) as i32;
+        let w4 = (w2 / 2).max(1);
+        let h4 = (h2 / 2).max(1);
+        let w8 = (w4 / 2).max(1);
+        let h8 = (h4 / 2).max(1);
+        let tok0 = w2 * h2;
+        let tok1 = w4 * h4;
+        let tok2 = w8 * h8;
+
+        let launch_pw = |mut inp: u64,
+                         mut out: u64,
+                         mut res: u64,
+                         w_off: usize,
+                         wt_off: usize,
+                         mut n_tok: i32,
+                         mut ci: i32,
+                         mut co: i32,
+                         mut use_silu: i32| -> Result<(), DriverError> {
+            let nw = (ci as usize) * (co as usize);
+            let b_off = w_off + nw;
+            let mut wtv = p_wt + (wt_off * 2) as u64;
+            let mut bv = p_w + (b_off * 4) as u64;
+            let cfg = LaunchConfig {
+                grid_dim: (div_ceil(n_tok as usize, 64), div_ceil(co as usize, 64), 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args: [*mut std::ffi::c_void; 9] = [
+                (&mut inp) as *mut _ as _,
+                (&mut wtv) as *mut _ as _,
+                (&mut bv) as *mut _ as _,
+                (&mut res) as *mut _ as _,
+                (&mut out) as *mut _ as _,
+                (&mut n_tok) as *mut _ as _,
+                (&mut ci) as *mut _ as _,
+                (&mut co) as *mut _ as _,
+                (&mut use_silu) as *mut _ as _,
+            ];
+            unsafe {
+                cu_result::launch_kernel(
+                    kernels.fn_nrw_pw_wmma_nhwc.cu_function(),
+                    cfg.grid_dim,
+                    cfg.block_dim,
+                    cfg.shared_mem_bytes,
+                    cu_st,
+                    &mut args,
+                )
+            }
+        };
+
+        let launch_dw = |mut inp: u64,
+                         mut out: u64,
+                         w_off: usize,
+                         mut hh: i32,
+                         mut ww: i32,
+                         mut c: i32,
+                         mut dil: i32| -> Result<(), DriverError> {
+            let nw = (c as usize) * 9;
+            let b_off = w_off + nw;
+            let mut wv = p_w + (w_off * 4) as u64;
+            let mut bv = p_w + (b_off * 4) as u64;
+            let w4_pix = div_ceil(ww as usize, 4) as usize;
+            let cfg = LaunchConfig {
+                grid_dim: (div_ceil((c / 2) as usize, 8), div_ceil((hh as usize) * w4_pix, 16), 1),
+                block_dim: (8, 16, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args: [*mut std::ffi::c_void; 8] = [
+                (&mut inp) as *mut _ as _,
+                (&mut wv) as *mut _ as _,
+                (&mut bv) as *mut _ as _,
+                (&mut out) as *mut _ as _,
+                (&mut hh) as *mut _ as _,
+                (&mut ww) as *mut _ as _,
+                (&mut c) as *mut _ as _,
+                (&mut dil) as *mut _ as _,
+            ];
+            unsafe {
+                cu_result::launch_kernel(
+                    kernels.fn_nrw_dw3x3_nhwc.cu_function(),
+                    cfg.grid_dim,
+                    cfg.block_dim,
+                    cfg.shared_mem_bytes,
+                    cu_st,
+                    &mut args,
+                )
+            }
+        };
+
+        let launch_pool = |mut inp: u64, mut out: u64, mut hh: i32, mut ww: i32, mut c: i32| -> Result<(), DriverError> {
+            let n_out = (hh / 2) * (ww / 2);
+            let cfg = LaunchConfig {
+                grid_dim: (div_ceil((c / 8) as usize, 8), div_ceil(n_out as usize, 16), 1),
+                block_dim: (8, 16, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args: [*mut std::ffi::c_void; 5] = [
+                (&mut inp) as *mut _ as _,
+                (&mut out) as *mut _ as _,
+                (&mut hh) as *mut _ as _,
+                (&mut ww) as *mut _ as _,
+                (&mut c) as *mut _ as _,
+            ];
+            unsafe {
+                cu_result::launch_kernel(
+                    kernels.fn_nrw_avgpool2x2_nhwc.cu_function(),
+                    cfg.grid_dim,
+                    cfg.block_dim,
+                    cfg.shared_mem_bytes,
+                    cu_st,
+                    &mut args,
+                )
+            }
+        };
+
+        let launch_upconcat = |mut up: u64,
+                               mut skip: u64,
+                               mut out: u64,
+                               mut hh: i32,
+                               mut ww: i32,
+                               mut c_up: i32,
+                               mut c_sk: i32| -> Result<(), DriverError> {
+            let ctot8 = ((c_up + c_sk) / 8) as usize;
+            let cfg = LaunchConfig {
+                grid_dim: (div_ceil(ctot8, 8), div_ceil((hh * ww) as usize, 16), 1),
+                block_dim: (8, 16, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args: [*mut std::ffi::c_void; 7] = [
+                (&mut up) as *mut _ as _,
+                (&mut skip) as *mut _ as _,
+                (&mut out) as *mut _ as _,
+                (&mut hh) as *mut _ as _,
+                (&mut ww) as *mut _ as _,
+                (&mut c_up) as *mut _ as _,
+                (&mut c_sk) as *mut _ as _,
+            ];
+            unsafe {
+                cu_result::launch_kernel(
+                    kernels.fn_nrw_up2x_concat_nhwc.cu_function(),
+                    cfg.grid_dim,
+                    cfg.block_dim,
+                    cfg.shared_mem_bytes,
+                    cu_st,
+                    &mut args,
+                )
+            }
+        };
+
+        // Stem @ H/2, W/2
+        launch_pw(p_in0, p_t0a, 0, 0, 0, tok0, 112, 48, 1)?;
+        launch_dw(p_t0a, p_t0b, 5424, h2, w2, 48, 1)?;
+        launch_pw(p_t0b, p_s0, p_t0a, 5904, 5376, tok0, 48, 48, 1)?;
+
+        // Down 1 -> H/4, W/4
+        launch_pool(p_s0, p_p0, h2, w2, 48)?;
+        launch_pw(p_p0, p_t1, 0, 8256, 7680, tok1, 48, 64, 1)?;
+        launch_dw(p_t1, p_t1b, 11392, h4, w4, 64, 1)?;
+        launch_pw(p_t1b, p_s1, p_t1, 12032, 10752, tok1, 64, 64, 1)?;
+
+        // Down 2 -> H/8, W/8 (Bottleneck)
+        launch_pool(p_s1, p_p1, h4, w4, 64)?;
+        launch_pw(p_p1, p_b0, 0, 16192, 14848, tok2, 64, 96, 1)?;
+        launch_dw(p_b0, p_b1, 22432, h8, w8, 96, 2)?;
+        launch_pw(p_b1, p_b2, p_b0, 23392, 20992, tok2, 96, 96, 1)?;
+        launch_dw(p_b2, p_b1, 32704, h8, w8, 96, 1)?;
+        launch_pw(p_b1, p_p1, 0, 33664, 30208, tok2, 96, 64, 1)?;
+
+        // Dec 1 -> H/4, W/4
+        launch_upconcat(p_p1, p_s1, p_up1, h4, w4, 64, 64)?;
+        launch_pw(p_up1, p_t1, 0, 39872, 36352, tok1, 128, 64, 1)?;
+        launch_dw(p_t1, p_t1b, 48128, h4, w4, 64, 1)?;
+        launch_pw(p_t1b, p_s1, 0, 48768, 44544, tok1, 64, 48, 1)?;
+
+        // Dec 0 -> H/2, W/2 -> Head (output in d_nrw_t0a [tok0, 48])
+        launch_upconcat(p_s1, p_s0, p_up0, h2, w2, 48, 48)?;
+        launch_pw(p_up0, p_t0a, 0, 51888, 47616, tok0, 96, 48, 1)?;
+        launch_dw(p_t0a, p_t0b, 56544, h2, w2, 48, 1)?;
+        launch_pw(p_t0b, p_s0, 0, 57024, 52224, tok0, 48, 48, 1)?;
+        launch_pw(p_s0, p_t0a, 0, 59376, 54528, tok0, 48, 48, 0)?;
+        Ok(())
+    }
+
+    pub fn run_wmma_unet_forward(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        pix24_nchw: &[f32],
+        h_prev_nchw: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let w2 = (self.width / 2).max(1);
+        let h2 = (self.height / 2).max(1);
+        let exp_pix = NRW_IN_CH * self.width * self.height;
+        let exp_h = NRW_H_CH * w2 * h2;
+        if pix24_nchw.len() != exp_pix {
+            return Err(format!("expected {} pix24 floats, got {}", exp_pix, pix24_nchw.len()));
+        }
+        if h_prev_nchw.len() != exp_h {
+            return Err(format!("expected {} h_prev floats, got {}", exp_h, h_prev_nchw.len()));
+        }
+        let st = &eng.stream;
+        st.memcpy_htod(pix24_nchw, &mut self.d_nrw_pix24_tmp)
+            .map_err(|e| format!("htod nrw pix24: {e:?}"))?;
+        st.memcpy_htod(h_prev_nchw, &mut self.d_nrw_h16_prev_tmp)
+            .map_err(|e| format!("htod nrw h_prev: {e:?}"))?;
+        let w_i = self.width as i32;
+        let h_i = self.height as i32;
+        let cfg2 = LaunchConfig {
+            grid_dim: (div_ceil(w2, 16), div_ceil(h2, 16), 1),
+            block_dim: (16, 16, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut bp = st.launch_builder(&kernels.fn_nrw_pack_nchw_to_nhwc);
+            bp.arg(&self.d_nrw_pix24_tmp)
+                .arg(&self.d_nrw_h16_prev_tmp)
+                .arg(&mut self.d_nrw_in0)
+                .arg(&w_i).arg(&h_i);
+            bp.launch(cfg2).map_err(|e| format!("pack nchw->nhwc: {e:?}"))?;
+        }
+        self.run_wmma_unet_forward_device(eng, kernels)
+            .map_err(|e| format!("run_wmma_unet_forward_device: {e:?}"))?;
+        unsafe {
+            let mut bu = st.launch_builder(&kernels.fn_nrw_unpack_head_to_nchw);
+            bu.arg(&self.d_nrw_t0a)
+                .arg(&mut self.d_nrw_raw8_tmp)
+                .arg(&mut self.d_nrw_h16_curr_tmp)
+                .arg(&w_i).arg(&h_i);
+            bu.launch(cfg2).map_err(|e| format!("unpack head->nchw: {e:?}"))?;
+        }
+        st.synchronize().map_err(|e| format!("sync: {e:?}"))?;
+        let raw8 = st.clone_dtoh(&self.d_nrw_raw8_tmp).map_err(|e| format!("dtoh raw8: {e:?}"))?;
+        let h_curr = st.clone_dtoh(&self.d_nrw_h16_curr_tmp).map_err(|e| format!("dtoh h_curr: {e:?}"))?;
+        Ok((raw8, h_curr))
+    }
+
+    fn sync_kpcn_pw_wt_f16(
+        st: &Arc<cudarc::driver::CudaStream>,
+        kernels: &CudaAaaGiKernels,
+        src_w: &CudaSlice<f32>,
+        dst_wt: &mut CudaSlice<u16>,
+    ) -> Result<(), DriverError> {
+        unsafe {
+            for &(w_off, wt_off, ci, co) in &KPCN_PW_LAYERS {
+                let nw = (ci as usize) * (co as usize);
+                let wv = src_w.slice(w_off..w_off + nw);
+                let mut wtv = dst_wt.slice_mut(wt_off..wt_off + nw);
+                let cfg_t = LaunchConfig { grid_dim: (div_ceil(nw, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut bt = st.launch_builder(&kernels.fn_nrw_transpose_pw_to_f16);
+                bt.arg(&wv).arg(&mut wtv).arg(&ci).arg(&co);
+                bt.launch(cfg_t)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_kpcn_weights(&mut self, eng: &CudaEngine, kernels: &CudaAaaGiKernels, weights: &[f32]) -> Result<(), String> {
+        if weights.len() != KPCN_TOTAL_PARAMS {
+            return Err(format!("expected {} KPCN weights, got {}", KPCN_TOTAL_PARAMS, weights.len()));
+        }
+        eng.stream.memcpy_htod(weights, &mut self.d_kpcn_weights).map_err(|e| format!("htod kpcn: {e:?}"))?;
+        Self::sync_kpcn_pw_wt_f16(&eng.stream, kernels, &self.d_kpcn_weights, &mut self.d_kpcn_pw_wt_f16).map_err(|e| format!("sync kpcn wt: {e:?}"))
+    }
+
+    pub fn clear_kpcn_weights(&mut self, eng: &CudaEngine, kernels: &CudaAaaGiKernels, seed: u64) -> Result<(), DriverError> {
+        let cfg_i = LaunchConfig { grid_dim: (div_ceil(KPCN_TOTAL_PARAMS, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            let mut bi = eng.stream.launch_builder(&kernels.fn_kpcn_init_rand);
+            bi.arg(&mut self.d_kpcn_weights).arg(&seed);
+            bi.launch(cfg_i)?;
+        }
+        Self::sync_kpcn_pw_wt_f16(&eng.stream, kernels, &self.d_kpcn_weights, &mut self.d_kpcn_pw_wt_f16)
+    }
+
+    fn launch_kpcn_unet_kernels_raw(
+        &self,
+        st: &cudarc::driver::CudaStream,
+        kernels: &CudaAaaGiKernels,
+        ptrs: &[u64; 17],
+    ) -> Result<(), DriverError> {
+        let cu_st = st.cu_stream();
+        let [p_w, p_wt, p_in0, p_s0, p_t0a, p_t0b, p_up0, p_p0, p_s1, p_t1, p_t1b, p_up1, p_p1, p_b0, p_b1, p_b2, p_head] = *ptrs;
+        let w2 = (self.width / 2).max(1) as i32;
+        let h2 = (self.height / 2).max(1) as i32;
+        let w4 = (w2 / 2).max(1);
+        let h4 = (h2 / 2).max(1);
+        let w8 = (w4 / 2).max(1);
+        let h8 = (h4 / 2).max(1);
+        let tok0 = w2 * h2;
+        let tok1 = w4 * h4;
+        let tok2 = w8 * h8;
+
+        let launch_pw = |mut inp: u64, mut out: u64, mut res: u64, w_off: usize, wt_off: usize, mut n_tok: i32, mut ci: i32, mut co: i32, mut use_silu: i32| -> Result<(), DriverError> {
+            let nw = (ci as usize) * (co as usize);
+            let b_off = w_off + nw;
+            let mut wtv = p_wt + (wt_off * 2) as u64;
+            let mut bv = p_w + (b_off * 4) as u64;
+            let cfg = LaunchConfig { grid_dim: (div_ceil(n_tok as usize, 64), div_ceil(co as usize, 64), 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            let mut args: [*mut std::ffi::c_void; 9] = [
+                (&mut inp) as *mut _ as _, (&mut wtv) as *mut _ as _, (&mut bv) as *mut _ as _,
+                (&mut res) as *mut _ as _, (&mut out) as *mut _ as _, (&mut n_tok) as *mut _ as _,
+                (&mut ci) as *mut _ as _, (&mut co) as *mut _ as _, (&mut use_silu) as *mut _ as _,
+            ];
+            unsafe { cu_result::launch_kernel(kernels.fn_nrw_pw_wmma_nhwc.cu_function(), cfg.grid_dim, cfg.block_dim, cfg.shared_mem_bytes, cu_st, &mut args) }
+        };
+        let launch_dw = |mut inp: u64, mut out: u64, w_off: usize, mut hh: i32, mut ww: i32, mut c: i32, mut dil: i32| -> Result<(), DriverError> {
+            let nw = (c as usize) * 9;
+            let b_off = w_off + nw;
+            let mut wv = p_w + (w_off * 4) as u64;
+            let mut bv = p_w + (b_off * 4) as u64;
+            let w4_pix = div_ceil(ww as usize, 4) as usize;
+            let cfg = LaunchConfig { grid_dim: (div_ceil((c / 2) as usize, 8), div_ceil((hh as usize) * w4_pix, 16), 1), block_dim: (8, 16, 1), shared_mem_bytes: 0 };
+            let mut args: [*mut std::ffi::c_void; 8] = [
+                (&mut inp) as *mut _ as _, (&mut wv) as *mut _ as _, (&mut bv) as *mut _ as _,
+                (&mut out) as *mut _ as _, (&mut hh) as *mut _ as _, (&mut ww) as *mut _ as _,
+                (&mut c) as *mut _ as _, (&mut dil) as *mut _ as _,
+            ];
+            unsafe { cu_result::launch_kernel(kernels.fn_nrw_dw3x3_nhwc.cu_function(), cfg.grid_dim, cfg.block_dim, cfg.shared_mem_bytes, cu_st, &mut args) }
+        };
+        let launch_pool = |mut inp: u64, mut out: u64, mut hh: i32, mut ww: i32, mut c: i32| -> Result<(), DriverError> {
+            let n_out = (hh / 2) * (ww / 2);
+            let cfg = LaunchConfig { grid_dim: (div_ceil((c / 8) as usize, 8), div_ceil(n_out as usize, 16), 1), block_dim: (8, 16, 1), shared_mem_bytes: 0 };
+            let mut args: [*mut std::ffi::c_void; 5] = [
+                (&mut inp) as *mut _ as _, (&mut out) as *mut _ as _, (&mut hh) as *mut _ as _,
+                (&mut ww) as *mut _ as _, (&mut c) as *mut _ as _,
+            ];
+            unsafe { cu_result::launch_kernel(kernels.fn_nrw_avgpool2x2_nhwc.cu_function(), cfg.grid_dim, cfg.block_dim, cfg.shared_mem_bytes, cu_st, &mut args) }
+        };
+        let launch_upconcat = |mut up: u64, mut skip: u64, mut out: u64, mut hh: i32, mut ww: i32, mut c_up: i32, mut c_sk: i32| -> Result<(), DriverError> {
+            let ctot8 = ((c_up + c_sk) / 8) as usize;
+            let cfg = LaunchConfig { grid_dim: (div_ceil(ctot8, 8), div_ceil((hh * ww) as usize, 16), 1), block_dim: (8, 16, 1), shared_mem_bytes: 0 };
+            let mut args: [*mut std::ffi::c_void; 7] = [
+                (&mut up) as *mut _ as _, (&mut skip) as *mut _ as _, (&mut out) as *mut _ as _,
+                (&mut hh) as *mut _ as _, (&mut ww) as *mut _ as _, (&mut c_up) as *mut _ as _, (&mut c_sk) as *mut _ as _,
+            ];
+            unsafe { cu_result::launch_kernel(kernels.fn_nrw_up2x_concat_nhwc.cu_function(), cfg.grid_dim, cfg.block_dim, cfg.shared_mem_bytes, cu_st, &mut args) }
+        };
+
+        launch_pw(p_in0, p_t0a, 0, 0, 0, tok0, 112, 48, 1)?;
+        launch_dw(p_t0a, p_t0b, 5424, h2, w2, 48, 1)?;
+        launch_pw(p_t0b, p_s0, p_t0a, 5904, 5376, tok0, 48, 48, 1)?;
+
+        launch_pool(p_s0, p_p0, h2, w2, 48)?;
+        launch_pw(p_p0, p_t1, 0, 8256, 7680, tok1, 48, 64, 1)?;
+        launch_dw(p_t1, p_t1b, 11392, h4, w4, 64, 1)?;
+        launch_pw(p_t1b, p_s1, p_t1, 12032, 10752, tok1, 64, 64, 1)?;
+
+        launch_pool(p_s1, p_p1, h4, w4, 64)?;
+        launch_pw(p_p1, p_b0, 0, 16192, 14848, tok2, 64, 96, 1)?;
+        launch_dw(p_b0, p_b1, 22432, h8, w8, 96, 2)?;
+        launch_pw(p_b1, p_b2, p_b0, 23392, 20992, tok2, 96, 96, 1)?;
+        launch_dw(p_b2, p_b1, 32704, h8, w8, 96, 1)?;
+        launch_pw(p_b1, p_p1, 0, 33664, 30208, tok2, 96, 64, 1)?;
+
+        launch_upconcat(p_p1, p_s1, p_up1, h4, w4, 64, 64)?;
+        launch_pw(p_up1, p_t1, 0, 39872, 36352, tok1, 128, 64, 1)?;
+        launch_dw(p_t1, p_t1b, 48128, h4, w4, 64, 1)?;
+        launch_pw(p_t1b, p_s1, 0, 48768, 44544, tok1, 64, 48, 1)?;
+
+        launch_upconcat(p_s1, p_s0, p_up0, h2, w2, 48, 48)?;
+        launch_pw(p_up0, p_t0a, 0, 51888, 47616, tok0, 96, 48, 1)?;
+        launch_dw(p_t0a, p_t0b, 56544, h2, w2, 48, 1)?;
+        launch_pw(p_t0b, p_s0, 0, 57024, 52224, tok0, 48, 48, 1)?;
+        launch_pw(p_s0, p_head, 0, 59376, 54528, tok0, 48, 128, 0)?;
+        Ok(())
+    }
+
+    fn run_kpcn_unet_forward_device(&mut self, eng: &CudaEngine, kernels: &CudaAaaGiKernels) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        if let Some(ref g) = self.kpcn_graph {
+            return unsafe { cu_result::graph::launch(g.cu_graph_exec(), st.cu_stream()) };
+        }
+        let ptrs = [
+            self.d_kpcn_weights.device_ptr(st).0,
+            self.d_kpcn_pw_wt_f16.device_ptr(st).0,
+            self.d_nrw_in0.device_ptr(st).0,
+            self.d_nrw_s0.device_ptr(st).0,
+            self.d_nrw_t0a.device_ptr(st).0,
+            self.d_nrw_t0b.device_ptr(st).0,
+            self.d_nrw_up0.device_ptr(st).0,
+            self.d_nrw_p0.device_ptr(st).0,
+            self.d_nrw_s1.device_ptr(st).0,
+            self.d_nrw_t1.device_ptr(st).0,
+            self.d_nrw_t1b.device_ptr(st).0,
+            self.d_nrw_up1.device_ptr(st).0,
+            self.d_nrw_p1.device_ptr(st).0,
+            self.d_nrw_b0.device_ptr(st).0,
+            self.d_nrw_b1.device_ptr(st).0,
+            self.d_nrw_b2.device_ptr(st).0,
+            self.d_kpcn_head.device_ptr(st).0,
+        ];
+        st.synchronize()?;
+        let cap_st = eng.ctx.new_stream()?;
+        cap_st.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        let cap_res = self.launch_kpcn_unet_kernels_raw(&cap_st, kernels, &ptrs);
+        let graph_res = cap_st.end_capture(
+            cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+        );
+        cap_res?;
+        if let Some(g) = graph_res? {
+            let _ = unsafe { cu_result::graph::launch(g.cu_graph_exec(), st.cu_stream()) }?;
+            self.kpcn_graph = Some(g);
+            return Ok(());
+        }
+        self.launch_kpcn_unet_kernels_raw(st, kernels, &ptrs)
+    }
+
+    pub fn run_kpcn_forward(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        pix24_nchw: &[f32],
+        h_prev_nchw: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let w = self.width;
+        let h = self.height;
+        let w2 = (w / 2).max(1);
+        let h2 = (h / 2).max(1);
+        let tok0 = w2 * h2;
+        if pix24_nchw.len() != KPCN_IN_CH * h * w || h_prev_nchw.len() != KPCN_H_CH * h2 * w2 {
+            return Err("kpcn input shape mismatch".to_string());
+        }
+        // Pack into NHWC [tok0, 112] matching PyTorch PixelUnshuffle(2)
+        let mut in0_f32 = vec![0.0f32; tok0 * 112];
+        for y2 in 0..h2 {
+            for x2 in 0..w2 {
+                let tok = y2 * w2 + x2;
+                let dst = &mut in0_f32[tok * 112..(tok + 1) * 112];
+                for c in 0..KPCN_IN_CH {
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let y = y2 * 2 + dy;
+                            let x = x2 * 2 + dx;
+                            let sub = (dy << 1) | dx;
+                            dst[c * 4 + sub] = pix24_nchw[(c * h + y) * w + x];
+                        }
+                    }
+                }
+                for k in 0..KPCN_H_CH {
+                    dst[96 + k] = h_prev_nchw[(k * h2 + y2) * w2 + x2];
+                }
+            }
+        }
+        fn f32_to_f16_bits(x: f32) -> u16 {
+            let b = x.to_bits();
+            let sign = ((b >> 16) & 0x8000) as u16;
+            let exp = ((b >> 23) & 0xff) as i32;
+            let mant = b & 0x007f_ffff;
+            if exp == 255 {
+                return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+            }
+            let e = exp - 127 + 15;
+            if e >= 31 { return sign | 0x7c00; }
+            if e <= 0 {
+                if e < -10 { return sign; }
+                let m = (mant | 0x0080_0000) >> (14 - e);
+                return sign | (m as u16);
+            }
+            sign | ((e as u16) << 10) | (((mant + 0x1000) >> 13) as u16)
+        }
+        fn f16_bits_to_f32(h: u16) -> f32 {
+            let sign = ((h & 0x8000) as u32) << 16;
+            let exp = ((h >> 10) & 0x1f) as u32;
+            let mant = (h & 0x03ff) as u32;
+            if exp == 0 {
+                if mant == 0 { return f32::from_bits(sign); }
+                let mut m = mant;
+                let mut e: u32 = 127 - 15 + 1;
+                while (m & 0x0400) == 0 { m <<= 1; e -= 1; }
+                return f32::from_bits(sign | (e << 23) | ((m & 0x03ff) << 13));
+            }
+            if exp == 31 { return f32::from_bits(sign | 0x7f80_0000 | (mant << 13)); }
+            f32::from_bits(sign | ((exp + (127 - 15)) << 23) | (mant << 13))
+        }
+        let in0_f16: Vec<u16> = in0_f32.iter().map(|&v| f32_to_f16_bits(v)).collect();
+        eng.stream.memcpy_htod(&in0_f16, &mut self.d_nrw_in0).map_err(|e| format!("htod in0: {e:?}"))?;
+        self.run_kpcn_unet_forward_device(eng, kernels).map_err(|e| format!("kpcn fwd: {e:?}"))?;
+        eng.stream.synchronize().map_err(|e| format!("sync: {e:?}"))?;
+        let head_f16 = eng.stream.clone_dtoh(&self.d_kpcn_head).map_err(|e| format!("dtoh head: {e:?}"))?;
+        let mut ctrl28 = vec![0.0f32; KPCN_OUT_CH * h * w];
+        let mut h_curr = vec![0.0f32; KPCN_H_CH * h2 * w2];
+        for y2 in 0..h2 {
+            for x2 in 0..w2 {
+                let tok = y2 * w2 + x2;
+                let src = &head_f16[tok * KPCN_HEAD_CH..(tok + 1) * KPCN_HEAD_CH];
+                for c in 0..KPCN_OUT_CH {
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let y = y2 * 2 + dy;
+                            let x = x2 * 2 + dx;
+                            let sub = (dy << 1) | dx;
+                            ctrl28[(c * h + y) * w + x] = f16_bits_to_f32(src[c * 4 + sub]);
+                        }
+                    }
+                }
+                for k in 0..KPCN_H_CH {
+                    let v = f16_bits_to_f32(src[112 + k]).clamp(-10.0, 10.0).tanh();
+                    h_curr[(k * h2 + y2) * w2 + x2] = v;
+                }
+            }
+        }
+        Ok((ctrl28, h_curr))
+    }
+
+    /// Pre-trained Convex Spatiotemporal KPCN-WMMA Reconstruction (`gi_mode == 19`).
+    /// `unc_mode`: 0 = Full KPCN-WMMA, 1 = Null_UniformKernel_KPCN.
+    fn run_kpcn_wmma_and_composite(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        cur: usize,
+        prv: usize,
+        has_prev: i32,
+        ext_rgba8_dev_ptr: u64,
+    ) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        let w = self.width;
+        let h = self.height;
+        let w2 = (w / 2).max(1);
+        let h2 = (h / 2).max(1);
+        let total = w * h;
+        let w_i = w as i32;
+        let h_i = h as i32;
+        let blind_i = if cfg.blind_zero { 1i32 } else { 0i32 };
+        let uniform_null_i = if cfg.unc_mode >= 1 { 1i32 } else { 0i32 };
+        let split_mode_i: i32 = match cfg.unc_mode {
+            1 | 2 | 4 | 6 | 7 | 8 | 9 => 1,
+            3 | 5 => 2,
+            _ => 0,
+        };
+        let use_envbrdf_i: i32 = if cfg.unc_mode == 7 || cfg.unc_mode == 8 { 1 } else { 0 };
+        let resp_mode_i: i32 = if cfg.unc_mode == 8 || cfg.unc_mode == 9 { 1 } else { 0 };
+        let guide_mode_i: i32 = match cfg.unc_mode {
+            1 | 3 => 1,
+            2 => 2,
+            _ => 0,
+        };
+        let pcam = self.prev_cam.unwrap_or(*cam);
+        let (_, _, _, pfu, pru, puu, pinv_w, pinv_h) = cam_basis(&pcam, w, h);
+        let (pjx, pjy) = self.prev_jitter;
+
+        let grid_pix = LaunchConfig { grid_dim: (div_ceil(total, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let grid_h2 = LaunchConfig { grid_dim: (div_ceil(w2, 16), div_ceil(h2, 16), 1), block_dim: (16, 16, 1), shared_mem_bytes: 0 };
+
+        fn split_pair<T>(pair: &mut [T; 2], cur: usize) -> (&T, &mut T) {
+            let (a, b) = pair.split_at_mut(1);
+            if cur == 0 { (&b[0], &mut a[0]) } else { (&a[0], &mut b[0]) }
+        }
+
+        unsafe {
+            // 1. Temporal reprojection (motion-vector diffuse/direct + virtual-hit specular parallax)
+            let mut br = st.launch_builder(&kernels.fn_kpcn_reproject);
+            br.arg(&self.d_diff_raw)
+                .arg(&self.d_spec_raw)
+                .arg(&self.d_direct_diff)
+                .arg(&self.d_g_pos_t[cur])
+                .arg(&self.d_g_norm_r[cur])
+                .arg(&self.d_g_mat_id[cur])
+                .arg(&self.d_g_motion)
+                .arg(&self.d_spec_hit_t)
+                .arg(&self.d_kpcn_diff_hist[prv])
+                .arg(&self.d_kpcn_spec_hist[prv])
+                .arg(&self.d_kpcn_dir_hist[prv])
+                .arg(&self.d_g_pos_t[prv])
+                .arg(&self.d_g_norm_r[prv])
+                .arg(&self.d_g_mat_id[prv])
+                .arg(&mut self.d_kpcn_diff_cur)
+                .arg(&mut self.d_kpcn_spec_cur)
+                .arg(&mut self.d_kpcn_diff_prev_w)
+                .arg(&mut self.d_kpcn_spec_prev_w)
+                .arg(&mut self.d_kpcn_dir_prev_w)
+                .arg(&mut self.d_kpcn_warp_d)
+                .arg(&mut self.d_kpcn_warp_s)
+                .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                .arg(&pcam.pos[0]).arg(&pcam.pos[1]).arg(&pcam.pos[2])
+                .arg(&pfu[0]).arg(&pfu[1]).arg(&pfu[2])
+                .arg(&pru[0]).arg(&pru[1]).arg(&pru[2])
+                .arg(&puu[0]).arg(&puu[1]).arg(&puu[2])
+                .arg(&pinv_w).arg(&pinv_h)
+                .arg(&pjx).arg(&pjy)
+                .arg(&w_i).arg(&h_i).arg(&has_prev)
+                .arg(&self.d_v5_diff_pred_unc)
+                .arg(&self.d_v5_spec_pred_unc)
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&self.d_env)
+                .arg(&self.d_kpcn_meta_hist[prv])
+                .arg(&mut self.d_kpcn_meta_prev_w)
+                .arg(&mut self.d_kpcn_chat_d)
+                .arg(&mut self.d_kpcn_chat_s)
+                .arg(&mut self.d_kpcn_pack_gb)
+                .arg(&split_mode_i)
+                .arg(&use_envbrdf_i);
+            br.launch(grid_pix)?;
+
+            // 2. Pack pix24 + warped 16-ch hidden state into NHWC half [H2*W2, 112]
+            if uniform_null_i == 0 {
+                let mut bp = st.launch_builder(&kernels.fn_kpcn_pack_nhwc);
+                bp.arg(&self.d_kpcn_diff_cur)
+                    .arg(&self.d_kpcn_spec_cur)
+                    .arg(&self.d_direct_diff)
+                    .arg(&self.d_kpcn_diff_prev_w)
+                    .arg(&self.d_kpcn_spec_prev_w)
+                    .arg(&self.d_kpcn_dir_prev_w)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&self.d_g_motion)
+                    .arg(&self.d_spec_hit_t)
+                    .arg(&self.d_g_pos_t[prv])
+                    .arg(&self.d_g_norm_r[prv])
+                    .arg(&self.d_g_mat_id[prv])
+                    .arg(&self.d_kpcn_h_nhwc[prv])
+                    .arg(&mut self.d_nrw_in0)
+                    .arg(&mut self.d_nrw_warp_idx)
+                    .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&blind_i);
+                bp.launch(grid_h2)?;
+            }
+        }
+
+        // 3. Tensor-Core FP16 WMMA CudaGraph inference
+        if uniform_null_i == 0 {
+            self.run_kpcn_unet_forward_device(eng, kernels)?;
+        }
+
+        unsafe {
+            // 4. Update hidden state + learned temporal blend
+            let (dh_p, dh_c) = split_pair(&mut self.d_kpcn_diff_hist, cur);
+            let (sh_p, sh_c) = split_pair(&mut self.d_kpcn_spec_hist, cur);
+            let (rh_p, rh_c) = split_pair(&mut self.d_kpcn_dir_hist, cur);
+            let (_, hc_c) = split_pair(&mut self.d_kpcn_h_nhwc, cur);
+            let (_, mh_c) = split_pair(&mut self.d_kpcn_meta_hist, cur);
+            let _ = (dh_p, sh_p, rh_p);
+            let mut bb = st.launch_builder(&kernels.fn_kpcn_blend);
+            bb.arg(&self.d_kpcn_head)
+                .arg(hc_c)
+                .arg(&self.d_kpcn_diff_cur)
+                .arg(&self.d_kpcn_spec_cur)
+                .arg(&self.d_direct_diff)
+                .arg(&self.d_kpcn_diff_prev_w)
+                .arg(&self.d_kpcn_spec_prev_w)
+                .arg(&self.d_kpcn_dir_prev_w)
+                .arg(&self.d_g_pos_t[cur])
+                .arg(dh_c).arg(sh_c).arg(rh_c)
+                .arg(&w_i).arg(&h_i).arg(&uniform_null_i)
+                .arg(&self.d_g_norm_r[cur])
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&self.d_v5_diff_pred_unc)
+                .arg(&self.d_v5_spec_pred_unc)
+                .arg(&self.d_env)
+                .arg(&self.d_kpcn_meta_prev_w)
+                .arg(mh_c)
+                .arg(&self.d_kpcn_chat_d)
+                .arg(&self.d_kpcn_chat_s)
+                .arg(&split_mode_i)
+                .arg(&resp_mode_i);
+            bb.launch(grid_pix)?;
+
+            // 5. Spatial filter + Composite:
+            //    exp_036 fast packed tiled path for SplitRes_NoGuide (unc_mode == 4, 6, 7, 8); legacy path for 0/1/2/3/5.
+            if cfg.unc_mode == 4 || cfg.unc_mode >= 6 {
+                let (fv, rs, us, _, _, _, _, _) = cam_basis(cam, w, h);
+                let (jx, jy) = self.current_frame_jitter(cfg);
+                let grid_tile = LaunchConfig {
+                    grid_dim: (div_ceil(w, 16), div_ceil(h, 16), 1),
+                    block_dim: (16, 16, 1),
+                    shared_mem_bytes: 0,
+                };
+                let (d_in0, d_out0) = split_pair(&mut self.d_kpcn_d_f16, 0);
+                let (s_in0, s_out0) = split_pair(&mut self.d_kpcn_s_f16, 0);
+                let (_, r_out0) = split_pair(&mut self.d_kpcn_r_f16, 0);
+                let _ = (d_in0, s_in0);
+                let mut bp0 = st.launch_builder(&kernels.fn_kpcn_p0_tiled);
+                bp0.arg(&self.d_kpcn_diff_hist[cur])
+                    .arg(&self.d_kpcn_spec_hist[cur])
+                    .arg(&self.d_kpcn_dir_hist[cur])
+                    .arg(&self.d_kpcn_chat_d)
+                    .arg(&self.d_kpcn_chat_s)
+                    .arg(&self.d_kpcn_pack_gb)
+                    .arg(d_out0).arg(s_out0).arg(r_out0)
+                    .arg(&w_i).arg(&h_i).arg(&split_mode_i)
+                    .arg(&fv[0]).arg(&fv[1]).arg(&fv[2])
+                    .arg(&rs[0]).arg(&rs[1]).arg(&rs[2])
+                    .arg(&us[0]).arg(&us[1]).arg(&us[2])
+                    .arg(&jx).arg(&jy);
+                bp0.launch(grid_tile)?;
+
+                let (d_in1, d_out1) = split_pair(&mut self.d_kpcn_d_f16, 1);
+                let (s_in1, s_out1) = split_pair(&mut self.d_kpcn_s_f16, 1);
+                let mut bp1 = st.launch_builder(&kernels.fn_kpcn_p1_packed);
+                bp1.arg(d_in1).arg(s_in1)
+                    .arg(&self.d_kpcn_pack_gb)
+                    .arg(d_out1).arg(s_out1)
+                    .arg(&w_i).arg(&h_i)
+                    .arg(&fv[0]).arg(&fv[1]).arg(&fv[2])
+                    .arg(&rs[0]).arg(&rs[1]).arg(&rs[2])
+                    .arg(&us[0]).arg(&us[1]).arg(&us[2])
+                    .arg(&jx).arg(&jy);
+                bp1.launch(grid_pix)?;
+
+                let zero_rgba: u64 = 0;
+                let mut bp2 = st.launch_builder(&kernels.fn_kpcn_p2_composite);
+                bp2.arg(&self.d_kpcn_d_f16[1])
+                    .arg(&self.d_kpcn_s_f16[1])
+                    .arg(&self.d_kpcn_r_f16[0])
+                    .arg(&self.d_vol_shaft)
+                    .arg(&self.d_kpcn_pack_gb)
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_g_emit)
+                    .arg(&self.d_kpcn_chat_d)
+                    .arg(&self.d_kpcn_chat_s)
+                    .arg(&mut self.d_taa_raw)
+                    .arg(&zero_rgba)
+                    .arg(&w_i).arg(&h_i).arg(&cfg.exposure).arg(&split_mode_i)
+                    .arg(&fv[0]).arg(&fv[1]).arg(&fv[2])
+                    .arg(&rs[0]).arg(&rs[1]).arg(&rs[2])
+                    .arg(&us[0]).arg(&us[1]).arg(&us[2])
+                    .arg(&jx).arg(&jy)
+                    .arg(&use_envbrdf_i);
+                bp2.launch(grid_pix)?;
+
+                // exp_035a/035b: Karis TAA parity (unc_mode == 4) vs unbiased linear-HDR TAA (unc_mode >= 6).
+                let (ta, tb) = self.d_taa_hist.split_at_mut(1);
+                let (taa_hp, taa_hc) = if cur == 0 { (&tb[0], &mut ta[0]) } else { (&ta[0], &mut tb[0]) };
+                let taa_fn = if cfg.unc_mode >= 6 { &kernels.fn_kpcn_taa_unbiased } else { &kernels.fn_taa_resolve };
+                let mut btaa = st.launch_builder(taa_fn);
+                btaa.arg(&self.d_taa_raw)
+                    .arg(taa_hp)
+                    .arg(&self.d_g_motion)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(taa_hc)
+                    .arg(&mut self.d_out_rgb)
+                    .arg(&ext_rgba8_dev_ptr)
+                    .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&cfg.exposure)
+                    .arg(&self.d_g_norm_r[cur]).arg(&self.d_g_spec_alb);
+                btaa.launch(grid_pix)?;
+                return Ok(());
+            }
+
+            // 5 (legacy). Strictly convex 3-pass cascaded spatial filter (exp_034b: decoupled EMA guide + 3x3 rough-spec!)
+            let (p0, p1, p2) = (0i32, 1i32, 2i32);
+            let mut bs0 = st.launch_builder(&kernels.fn_kpcn_spatial);
+            bs0.arg(&self.d_kpcn_head)
+                .arg(&self.d_kpcn_diff_hist[cur])
+                .arg(&self.d_kpcn_spec_hist[cur])
+                .arg(&self.d_kpcn_dir_hist[cur])
+                .arg(&self.d_g_pos_t[cur])
+                .arg(&self.d_g_norm_r[cur])
+                .arg(&self.d_g_mat_id[cur])
+                .arg(&mut self.d_pong).arg(&mut self.d_sping).arg(&mut self.d_direct_pong)
+                .arg(&w_i).arg(&h_i).arg(&p0).arg(&uniform_null_i)
+                .arg(&self.d_kpcn_meta_prev_w)
+                .arg(&self.d_diff_raw)
+                .arg(&self.d_spec_raw)
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&self.d_v5_diff_pred_unc)
+                .arg(&self.d_v5_spec_pred_unc)
+                .arg(&self.d_env)
+                .arg(&self.d_kpcn_chat_d)
+                .arg(&self.d_kpcn_chat_s)
+                .arg(&self.d_spec_hit_t)
+                .arg(&split_mode_i).arg(&guide_mode_i);
+            bs0.launch(grid_pix)?;
+
+            let mut bs1 = st.launch_builder(&kernels.fn_kpcn_spatial);
+            bs1.arg(&self.d_kpcn_head)
+                .arg(&self.d_pong).arg(&self.d_sping).arg(&self.d_direct_pong)
+                .arg(&self.d_g_pos_t[cur])
+                .arg(&self.d_g_norm_r[cur])
+                .arg(&self.d_g_mat_id[cur])
+                .arg(&mut self.d_ping).arg(&mut self.d_spong).arg(&mut self.d_direct_ping)
+                .arg(&w_i).arg(&h_i).arg(&p1).arg(&uniform_null_i)
+                .arg(&self.d_kpcn_meta_prev_w)
+                .arg(&self.d_diff_raw)
+                .arg(&self.d_spec_raw)
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&self.d_v5_diff_pred_unc)
+                .arg(&self.d_v5_spec_pred_unc)
+                .arg(&self.d_env)
+                .arg(&self.d_kpcn_chat_d)
+                .arg(&self.d_kpcn_chat_s)
+                .arg(&self.d_spec_hit_t)
+                .arg(&split_mode_i).arg(&guide_mode_i);
+            bs1.launch(grid_pix)?;
+
+            let mut bs2 = st.launch_builder(&kernels.fn_kpcn_spatial);
+            bs2.arg(&self.d_kpcn_head)
+                .arg(&self.d_ping).arg(&self.d_spong).arg(&self.d_direct_ping)
+                .arg(&self.d_g_pos_t[cur])
+                .arg(&self.d_g_norm_r[cur])
+                .arg(&self.d_g_mat_id[cur])
+                .arg(&mut self.d_pong).arg(&mut self.d_sping).arg(&mut self.d_direct_pong)
+                .arg(&w_i).arg(&h_i).arg(&p2).arg(&uniform_null_i)
+                .arg(&self.d_kpcn_meta_prev_w)
+                .arg(&self.d_diff_raw)
+                .arg(&self.d_spec_raw)
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&self.d_v5_diff_pred_unc)
+                .arg(&self.d_v5_spec_pred_unc)
+                .arg(&self.d_env)
+                .arg(&self.d_kpcn_chat_d)
+                .arg(&self.d_kpcn_chat_s)
+                .arg(&self.d_spec_hit_t)
+                .arg(&split_mode_i).arg(&guide_mode_i);
+            bs2.launch(grid_pix)?;
+
+            // 6. Exact albedo remodulation + C_hat add-back (when split_mode==1) + direct + vol + emit
+            let mut bcomp = st.launch_builder(&kernels.fn_kpcn_composite);
+            let out_rgba_opt: u64 = ext_rgba8_dev_ptr;
+            bcomp.arg(&self.d_pong)
+                .arg(&self.d_sping)
+                .arg(&self.d_direct_pong)
+                .arg(&self.d_vol_shaft)
+                .arg(&self.d_g_pos_t[cur])
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&self.d_g_emit)
+                .arg(&mut self.d_out_rgb)
+                .arg(&out_rgba_opt)
+                .arg(&w_i).arg(&h_i).arg(&cfg.exposure)
+                .arg(&self.d_g_norm_r[cur])
+                .arg(&self.d_kpcn_chat_d)
+                .arg(&self.d_kpcn_chat_s)
+                .arg(&split_mode_i);
+            bcomp.launch(grid_pix)?;
+        }
+        Ok(())
+    }
+
+    /// Capture one live `gi_mode = 19` frame's exact pre-denoiser buffers + `spp`-spp MC ground truth for offline KPCN training.
+    pub fn capture_kpcn_sample(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        seed: u64,
+        spp: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<u32>, Vec<f32>, Vec<i32>, Vec<i32>, Vec<i32>, Vec<f32>), DriverError> {
+        let _ = self.render_frame_ex(eng, kernels, cam, cfg, seed, 0, false)?;
+        let st = &eng.stream;
+        let prev_cur = 1 - (self.frame_idx & 1);
+        let diff_cur = st.clone_dtoh(&self.d_kpcn_diff_cur)?;
+        let spec_cur = st.clone_dtoh(&self.d_kpcn_spec_cur)?;
+        let dir_cur = st.clone_dtoh(&self.d_direct_diff)?;
+        let vol = st.clone_dtoh(&self.d_vol_shaft)?;
+        let pos_t = st.clone_dtoh(&self.d_g_pos_t[prev_cur])?;
+        let norm_r = st.clone_dtoh(&self.d_g_norm_r[prev_cur])?;
+        let diff_alb = st.clone_dtoh(&self.d_g_diff_alb)?;
+        let spec_alb = st.clone_dtoh(&self.d_g_spec_alb)?;
+        let emit = st.clone_dtoh(&self.d_g_emit)?;
+        let mat_id = st.clone_dtoh(&self.d_g_mat_id[prev_cur])?;
+        let spec_hit_t = st.clone_dtoh(&self.d_spec_hit_t)?;
+        let warp_d = st.clone_dtoh(&self.d_kpcn_warp_d)?;
+        let warp_s = st.clone_dtoh(&self.d_kpcn_warp_s)?;
+        let warp_h2 = st.clone_dtoh(&self.d_nrw_warp_idx)?;
+        let (gt_hdr, _) = self.render_pure_mc(eng, kernels, cam, spp, 6, true, seed ^ 0xBEEF_CAFE)?;
+        Ok((diff_cur, spec_cur, dir_cur, vol, pos_t, norm_r, diff_alb, spec_alb, emit, mat_id, spec_hit_t, warp_d, warp_s, warp_h2, gt_hdr))
+    }
+
+    /// Zero-Data Online Nonlinear-N2N KPN + Contiguous ReBLUR Reconstruction & Live Online Training (`gi_mode == 17`).
+    /// - 0 offline weights, 0 training datasets, 0 RGB hallucination; strictly convex positive spatial/temporal weights.
+    /// - `cfg.unc_mode`:
+    ///   - 0: Full `ZeroData_N2N_KPN` (ReBLUR invariants + live N2N-trained KPN control multipliers)
+    ///   - 1: `ZeroData_ReBLUR_Fixed` ablation (ReBLUR invariants only, fixed `ctrl = 1.0`, 0 KPN)
+    ///   - 2: `Null_Untrained_KPN` (randomized KPN outputs, 0 KPN training steps)
+    ///   - 3: `Null_UniformKernel` (uniform spatial weights without tangent-plane/YCoCg/hitDist edge stopping)
+    fn run_kpn_reblur_and_composite(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        cur: usize,
+        prv: usize,
+        has_prev: i32,
+        seed: u64,
+        ext_rgba8_dev_ptr: u64,
+    ) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        let w = self.width;
+        let h = self.height;
+        let total = w * h;
+        let w_i = w as i32;
+        let h_i = h as i32;
+        let dual_i = if cfg.dual_lobe { 1i32 } else { 0i32 };
+        let ntex_i = self.num_textures as i32;
+        let nem_i = self.num_emissives as i32;
+        let use_alias_i = if cfg.use_alias_table { 1i32 } else { 0i32 };
+        let null_ptr: u64 = 0;
+        let pcam = self.prev_cam.unwrap_or(*cam);
+        let (_, _, _, pfu, pru, puu, pinv_w, pinv_h) = cam_basis(&pcam, w, h);
+        let (pjx, pjy) = self.prev_jitter;
+        let use_kpn_i = if cfg.gi_mode == 17 && (cfg.unc_mode == 0 || cfg.unc_mode == 2) && !cfg.blind_zero { 1i32 } else { 0i32 };
+        let uniform_null_i = if cfg.gi_mode == 17 && cfg.unc_mode == 3 { 1i32 } else { 0i32 };
+        let ec_mode_i = if cfg.gi_mode == 18 && cfg.unc_mode != 4 { 1i32 } else { 0i32 };
+
+        let grid_pix = LaunchConfig {
+            grid_dim: (div_ceil(total, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+
+        fn split_pair<T>(pair: &mut [T; 2], cur: usize) -> (&T, &mut T) {
+            let (a, b) = pair.split_at_mut(1);
+            if cur == 0 { (&b[0], &mut a[0]) } else { (&a[0], &mut b[0]) }
+        }
+
+        unsafe {
+            if cfg.use_svgf {
+                // 1. Predict pixelwise convex filter controls via EMA KPN (or identity 1.0 when use_kpn_i == 0)
+                let mut bkp = st.launch_builder(&kernels.fn_kpn_predict);
+                bkp.arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_g_motion)
+                    .arg(&self.d_diff_raw)
+                    .arg(&self.d_spec_raw)
+                    .arg(&self.d_spec_hit_t)
+                    .arg(&self.d_diff_hlen[prv])
+                    .arg(&self.d_spec_hlen[prv])
+                    .arg(&self.d_kpn_params_ema)
+                    .arg(&self.d_world_box)
+                    .arg(&mut self.d_kpn_ctrl0)
+                    .arg(&mut self.d_kpn_ctrl1)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&use_kpn_i);
+                bkp.launch(grid_pix)?;
+
+                // 2. Parallax + Surface Dual Specular & Diffuse Temporal ReBLUR
+                let (dh_prv, dh_cur) = split_pair(&mut self.d_diff_hist_ir, cur);
+                let (dm_prv, dm_cur) = split_pair(&mut self.d_diff_mom, cur);
+                let (dl_prv, dl_cur) = split_pair(&mut self.d_diff_hlen, cur);
+                let (sh_prv, sh_cur) = split_pair(&mut self.d_spec_hist_ir, cur);
+                let (sm_prv, sm_cur) = split_pair(&mut self.d_spec_mom, cur);
+                let (sl_prv, sl_cur) = split_pair(&mut self.d_spec_hlen, cur);
+
+                let mut bkt = st.launch_builder(&kernels.fn_kpn_temporal);
+                bkt.arg(&self.d_diff_raw)
+                    .arg(&self.d_spec_raw)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&self.d_g_motion)
+                    .arg(dh_prv).arg(dm_prv).arg(dl_prv)
+                    .arg(sh_prv).arg(sm_prv).arg(sl_prv)
+                    .arg(&self.d_g_pos_t[prv])
+                    .arg(&self.d_g_norm_r[prv])
+                    .arg(&self.d_g_mat_id[prv])
+                    .arg(&self.d_spec_hit_t)
+                    .arg(&self.d_kpn_ctrl0)
+                    .arg(dh_cur).arg(dm_cur).arg(dl_cur)
+                    .arg(sh_cur).arg(sm_cur).arg(sl_cur)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&pcam.pos[0]).arg(&pcam.pos[1]).arg(&pcam.pos[2])
+                    .arg(&pfu[0]).arg(&pfu[1]).arg(&pfu[2])
+                    .arg(&pru[0]).arg(&pru[1]).arg(&pru[2])
+                    .arg(&puu[0]).arg(&puu[1]).arg(&puu[2])
+                    .arg(&pinv_w).arg(&pinv_h)
+                    .arg(&pjx).arg(&pjy)
+                    .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&ec_mode_i);
+                bkt.launch(grid_pix)?;
+
+                // 3. Contiguous ReBLUR Spatial Passes (step = 1, 3, 7) -> outputs into d_pong & d_sping
+                let s1 = 1i32;
+                let s3 = 3i32;
+                let s7 = 7i32;
+                let mut bks1 = st.launch_builder(&kernels.fn_kpn_spatial);
+                bks1.arg(&self.d_diff_hist_ir[cur])
+                    .arg(&self.d_diff_mom[cur])
+                    .arg(&self.d_diff_hlen[cur])
+                    .arg(&self.d_spec_hist_ir[cur])
+                    .arg(&self.d_spec_mom[cur])
+                    .arg(&self.d_spec_hlen[cur])
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&self.d_spec_hit_t)
+                    .arg(&self.d_kpn_ctrl0)
+                    .arg(&self.d_kpn_ctrl1)
+                    .arg(&mut self.d_pong)
+                    .arg(&mut self.d_sping)
+                    .arg(&w_i).arg(&h_i).arg(&s1).arg(&uniform_null_i).arg(&ec_mode_i);
+                bks1.launch(grid_pix)?;
+
+                let mut bks2 = st.launch_builder(&kernels.fn_kpn_spatial);
+                bks2.arg(&self.d_pong)
+                    .arg(&self.d_diff_mom[cur])
+                    .arg(&self.d_diff_hlen[cur])
+                    .arg(&self.d_sping)
+                    .arg(&self.d_spec_mom[cur])
+                    .arg(&self.d_spec_hlen[cur])
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&self.d_spec_hit_t)
+                    .arg(&self.d_kpn_ctrl0)
+                    .arg(&self.d_kpn_ctrl1)
+                    .arg(&mut self.d_ping)
+                    .arg(&mut self.d_spong)
+                    .arg(&w_i).arg(&h_i).arg(&s3).arg(&uniform_null_i).arg(&ec_mode_i);
+                bks2.launch(grid_pix)?;
+
+                let mut bks3 = st.launch_builder(&kernels.fn_kpn_spatial);
+                bks3.arg(&self.d_ping)
+                    .arg(&self.d_diff_mom[cur])
+                    .arg(&self.d_diff_hlen[cur])
+                    .arg(&self.d_spong)
+                    .arg(&self.d_spec_mom[cur])
+                    .arg(&self.d_spec_hlen[cur])
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&self.d_spec_hit_t)
+                    .arg(&self.d_kpn_ctrl0)
+                    .arg(&self.d_kpn_ctrl1)
+                    .arg(&mut self.d_pong)
+                    .arg(&mut self.d_sping)
+                    .arg(&w_i).arg(&h_i).arg(&s7).arg(&uniform_null_i).arg(&ec_mode_i);
+                bks3.launch(grid_pix)?;
+
+                // 4. Direct Lighting & Volumetric Shaft Reconstruction
+                let (dha, dhb) = self.d_direct_hist.split_at_mut(1);
+                let (dma, dmb) = self.d_direct_mom.split_at_mut(1);
+                let (dla, dlb) = self.d_direct_hlen.split_at_mut(1);
+                let (dir_hp, dir_hc) = if cur == 0 { (&dhb[0], &mut dha[0]) } else { (&dha[0], &mut dhb[0]) };
+                let (dir_mp, dir_mc) = if cur == 0 { (&dmb[0], &mut dma[0]) } else { (&dma[0], &mut dmb[0]) };
+                let (dir_lp, dir_lc) = if cur == 0 { (&dlb[0], &mut dla[0]) } else { (&dla[0], &mut dlb[0]) };
+                let mut bdt = st.launch_builder(&kernels.fn_direct_temporal);
+                bdt.arg(&self.d_direct_diff)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&self.d_g_motion)
+                    .arg(dir_hp).arg(dir_mp).arg(dir_lp)
+                    .arg(&self.d_g_pos_t[prv])
+                    .arg(&self.d_g_norm_r[prv])
+                    .arg(&self.d_g_mat_id[prv])
+                    .arg(dir_hc).arg(dir_mc).arg(dir_lc)
+                    .arg(&w_i).arg(&h_i).arg(&has_prev);
+                bdt.launch(grid_pix)?;
+
+                let mut bkd1 = st.launch_builder(&kernels.fn_kpn_direct);
+                bkd1.arg(&self.d_direct_hist[cur])
+                    .arg(&self.d_direct_mom[cur])
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&mut self.d_direct_pong)
+                    .arg(&w_i).arg(&h_i).arg(&s1);
+                bkd1.launch(grid_pix)?;
+
+                let mut bkd2 = st.launch_builder(&kernels.fn_kpn_direct);
+                bkd2.arg(&self.d_direct_pong)
+                    .arg(&self.d_direct_mom[cur])
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&mut self.d_direct_ping)
+                    .arg(&w_i).arg(&h_i).arg(&s3);
+                bkd2.launch(grid_pix)?;
+
+                let step2 = 2i32;
+                let mut bv_vol = st.launch_builder(&kernels.fn_vol_smooth);
+                bv_vol.arg(&self.d_vol_shaft)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&mut self.d_vol_smooth)
+                    .arg(&w_i).arg(&h_i).arg(&step2);
+                bv_vol.launch(grid_pix)?;
+
+                // 5. Composite + Specular-Aware TAA
+                let mut bcomp = st.launch_builder(&kernels.fn_dual_composite);
+                bcomp.arg(&self.d_pong)
+                    .arg(&self.d_sping)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_g_emit)
+                    .arg(&self.d_env)
+                    .arg(&mut self.d_taa_raw)
+                    .arg(&null_ptr)
+                    .arg(&w_i).arg(&h_i).arg(&dual_i).arg(&cfg.exposure)
+                    .arg(&self.d_direct_ping).arg(&self.d_vol_smooth);
+                if cfg.use_shadow_head {
+                    bcomp.arg(&self.d_v5_shad_pred_unc);
+                } else {
+                    bcomp.arg(&null_ptr);
+                }
+                bcomp.launch(grid_pix)?;
+
+                let (ta, tb) = self.d_taa_hist.split_at_mut(1);
+                let (taa_hp, taa_hc) = if cur == 0 { (&tb[0], &mut ta[0]) } else { (&ta[0], &mut tb[0]) };
+                let mut btaa = st.launch_builder(&kernels.fn_taa_resolve);
+                btaa.arg(&self.d_taa_raw)
+                    .arg(taa_hp)
+                    .arg(&self.d_g_motion)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(taa_hc)
+                    .arg(&mut self.d_out_rgb)
+                    .arg(&ext_rgba8_dev_ptr)
+                    .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&cfg.exposure)
+                    .arg(&self.d_g_norm_r[cur]).arg(&self.d_g_spec_alb);
+                btaa.launch(grid_pix)?;
+
+                // 6. Live Zero-Data Online Nonlinear Noise2Noise Adaptation (KPN_SPLIT_COUNT = 2048 split targets)
+                if cfg.gi_mode == 17 && cfg.unc_mode == 0 && !cfg.blind_zero && cfg.use_nrc && cfg.train_steps > 0 {
+                    let s_kpn = seed ^ ((self.frame_idx as u64).wrapping_mul(0xD6E8FEB86659FD93));
+                    let n_split_i = KPN_SPLIT_COUNT as i32;
+                    let grid_split = LaunchConfig {
+                        grid_dim: (div_ceil(KPN_SPLIT_COUNT, 128), 1, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let grid_kpn_p = LaunchConfig {
+                        grid_dim: (div_ceil(KPN_TOTAL_PARAMS, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+
+                    let mut bkcol = st.launch_builder(&kernels.fn_tlas_kpn_collect);
+                    bkcol.arg(&self.d_tlas_nodes)
+                        .arg(&self.d_tlas_instances)
+                        .arg(&self.d_blas_nodes)
+                        .arg(&self.d_blas_tri_isect)
+                        .arg(&self.d_blas_tri_shade)
+                        .arg(&self.d_mats)
+                        .arg(&self.d_atlas_ar)
+                        .arg(&self.d_atlas_nm)
+                        .arg(&ntex_i)
+                        .arg(&self.d_emissives)
+                    .arg(&self.d_emissive_alias)
+                        .arg(&nem_i).arg(&use_alias_i)
+                        .arg(&self.d_env)
+                        .arg(&self.d_g_pos_t[cur])
+                        .arg(&self.d_g_norm_r[cur])
+                        .arg(&self.d_g_diff_alb)
+                        .arg(&self.d_g_spec_alb)
+                        .arg(&mut self.d_kpn_split_pix)
+                        .arg(&mut self.d_kpn_split_diff)
+                        .arg(&mut self.d_kpn_split_spec)
+                        .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                        .arg(&w_i).arg(&h_i).arg(&n_split_i).arg(&s_kpn);
+                    bkcol.launch(grid_split)?;
+
+                    st.memset_zeros(&mut self.d_kpn_grads)?;
+                    let mut bkgrad = st.launch_builder(&kernels.fn_kpn_train_grads);
+                    bkgrad.arg(&self.d_kpn_split_pix)
+                        .arg(&self.d_kpn_split_diff)
+                        .arg(&self.d_kpn_split_spec)
+                        .arg(&n_split_i)
+                        .arg(&self.d_g_pos_t[cur])
+                        .arg(&self.d_g_norm_r[cur])
+                        .arg(&self.d_g_mat_id[cur])
+                        .arg(&self.d_g_diff_alb)
+                        .arg(&self.d_g_spec_alb)
+                        .arg(&self.d_g_motion)
+                        .arg(&self.d_diff_raw)
+                        .arg(&self.d_spec_raw)
+                        .arg(&self.d_diff_hist_ir[cur])
+                        .arg(&self.d_spec_hist_ir[cur])
+                        .arg(&self.d_diff_hist_ir[prv])
+                        .arg(&self.d_spec_hist_ir[prv])
+                        .arg(&self.d_diff_hlen[cur])
+                        .arg(&self.d_spec_hlen[cur])
+                        .arg(&self.d_spec_hit_t)
+                        .arg(&self.d_g_pos_t[prv])
+                        .arg(&self.d_kpn_params)
+                        .arg(&self.d_world_box)
+                        .arg(&mut self.d_kpn_grads)
+                        .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                        .arg(&w_i).arg(&h_i).arg(&has_prev);
+                    bkgrad.launch(grid_split)?;
+
+                    self.kpn_adam_step += 1;
+                    let step_i = self.kpn_adam_step as i32;
+                    let kpn_lr = (cfg.lr * 0.45f32).clamp(1e-3, 8e-3);
+                    let kpn_ema = cfg.ema_decay.clamp(0.80, 0.99);
+                    let mut bka = st.launch_builder(&kernels.fn_kpn_adamw_ema);
+                    bka.arg(&mut self.d_kpn_params)
+                        .arg(&mut self.d_kpn_params_ema)
+                        .arg(&mut self.d_kpn_m)
+                        .arg(&mut self.d_kpn_v)
+                        .arg(&self.d_kpn_grads)
+                        .arg(&kpn_lr)
+                        .arg(&kpn_ema)
+                        .arg(&step_i);
+                    bka.launch(grid_kpn_p)?;
+                }
+            } else {
+                let mut bcomp = st.launch_builder(&kernels.fn_dual_composite);
+                bcomp.arg(&self.d_diff_raw)
+                    .arg(&self.d_spec_raw)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_g_emit)
+                    .arg(&self.d_env)
+                    .arg(&mut self.d_out_rgb)
+                    .arg(&ext_rgba8_dev_ptr)
+                    .arg(&w_i).arg(&h_i).arg(&dual_i).arg(&cfg.exposure)
+                    .arg(&self.d_direct_diff).arg(&self.d_vol_shaft);
+                if cfg.use_shadow_head {
+                    bcomp.arg(&self.d_v5_shad_pred_unc);
+                } else {
+                    bcomp.arg(&null_ptr);
+                }
+                bcomp.launch(grid_pix)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_pure_neural_recon_and_composite(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        cur: usize,
+        prv: usize,
+        has_prev: i32,
+        ext_rgba8_dev_ptr: u64,
+    ) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        let w = self.width;
+        let h = self.height;
+        let total = w * h;
+        let w_i = w as i32;
+        let h_i = h as i32;
+        let blind_i = if cfg.blind_zero { 1i32 } else { 0i32 };
+        let ab_mode = cfg.unc_mode as i32;
+        let grid_pix = LaunchConfig {
+            grid_dim: (div_ceil(total, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        fn split_pair<T>(pair: &mut [T; 2], cur: usize) -> (&T, &mut T) {
+            let (a, b) = pair.split_at_mut(1);
+            if cur == 0 { (&b[0], &mut a[0]) } else { (&a[0], &mut b[0]) }
+        }
+
+        if cfg.gi_mode == 16 {
+            let w2 = (w / 2).max(1);
+            let h2 = (h / 2).max(1);
+            let grid_pack = LaunchConfig {
+                grid_dim: (div_ceil(w2, 32), div_ceil(h2, 2), 1),
+                block_dim: (32, 2, 1),
+                shared_mem_bytes: 0,
+            };
+            let grid_full2d = LaunchConfig {
+                grid_dim: (div_ceil(w, 16), div_ceil(h, 16), 1),
+                block_dim: (16, 16, 1),
+                shared_mem_bytes: 0,
+            };
+            let use_nf_i = if cfg.use_nrc && !cfg.blind_zero { 1i32 } else { 0i32 };
+            let pcam = self.prev_cam.unwrap_or(*cam);
+            let (_, _, _, pfu, pru, puu, pinv_w, pinv_h) = cam_basis(&pcam, w, h);
+            let (pjx, pjy) = self.prev_jitter;
+
+            unsafe {
+                let mut bpg = st.launch_builder(&kernels.fn_nrw2_pregather_full);
+                bpg.arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_motion)
+                    .arg(&self.d_g_pos_t[prv])
+                    .arg(&self.d_g_norm_r[prv])
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&self.d_g_mat_id[prv])
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_direct_diff)
+                    .arg(&self.d_spec_raw)
+                    .arg(&self.d_nf_diff_irrad)
+                    .arg(&self.d_probe_diff)
+                    .arg(&self.d_probe_spec)
+                    .arg(&self.d_probe_mask)
+                    .arg(&self.d_spec_hit_t)
+                    .arg(&self.d_nrw2_spec_hist[prv])
+                    .arg(&mut self.d_nrw2_probe_gth)
+                    .arg(&mut self.d_nrw2_dd_filt)
+                    .arg(&mut self.d_nrw2_ds_filt)
+                    .arg(&mut self.d_nrw2_spec_cb)
+                    .arg(&mut self.d_nrw2_w_up)
+                    .arg(&mut self.d_nrw2_warp_full)
+                    .arg(&mut self.d_nrw2_spec_warp_full)
+                    .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&use_nf_i)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&pcam.pos[0]).arg(&pcam.pos[1]).arg(&pcam.pos[2])
+                    .arg(&pfu[0]).arg(&pfu[1]).arg(&pfu[2])
+                    .arg(&pru[0]).arg(&pru[1]).arg(&pru[2])
+                    .arg(&puu[0]).arg(&puu[1]).arg(&puu[2])
+                    .arg(&pinv_w).arg(&pinv_h)
+                    .arg(&pjx).arg(&pjy);
+                bpg.launch(grid_full2d)?;
+
+                let (h_prv, _h_cur_unused) = split_pair(&mut self.d_nrw2_h_hist, cur);
+                let mut bp = st.launch_builder(&kernels.fn_nrw2_pack_unshuffle_nhwc);
+                bp.arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_motion)
+                    .arg(&self.d_g_pos_t[prv])
+                    .arg(&self.d_g_norm_r[prv])
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&self.d_g_mat_id[prv])
+                    .arg(&self.d_nrw2_dd_filt)
+                    .arg(&self.d_nf_diff_irrad)
+                    .arg(&self.d_nf_spec_irrad)
+                    .arg(&self.d_nrw2_probe_gth)
+                    .arg(&self.d_nrw2_spec_cb)
+                    .arg(&self.d_probe_mask)
+                    .arg(&self.d_nrw2_warp_full)
+                    .arg(&self.d_nrw2_ind_d_hist[prv])
+                    .arg(h_prv)
+                    .arg(&mut self.d_nrw_in0)
+                    .arg(&mut self.d_nrw_warp_idx)
+                    .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&blind_i).arg(&use_nf_i);
+                bp.launch(grid_pack)?;
+            }
+            self.run_wmma2_unet_forward_device(eng, kernels)?;
+            unsafe {
+                let (_h_prv2, h_cur) = split_pair(&mut self.d_nrw2_h_hist, cur);
+                let (dd_prv, dd_cur) = split_pair(&mut self.d_nrw2_dir_d_hist, cur);
+                let (ds_prv, ds_cur) = split_pair(&mut self.d_nrw2_dir_s_hist, cur);
+                let (id_prv, id_cur) = split_pair(&mut self.d_nrw2_ind_d_hist, cur);
+                let (sp_prv, sp_cur) = split_pair(&mut self.d_nrw2_spec_hist, cur);
+                let mut bdc = st.launch_builder(&kernels.fn_nrw2_decode_composite);
+                bdc.arg(&self.d_nrw_t0a)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_g_emit)
+                    .arg(&self.d_vol_shaft)
+                    .arg(&self.d_direct_diff)
+                    .arg(&self.d_nrw2_dd_filt)
+                    .arg(&self.d_spec_raw)
+                    .arg(&self.d_nrw2_ds_filt)
+                    .arg(&self.d_nf_diff_irrad)
+                    .arg(&self.d_nf_spec_irrad)
+                    .arg(&self.d_nrw2_probe_gth)
+                    .arg(&self.d_nrw2_spec_cb)
+                    .arg(&self.d_nrw2_w_up)
+                    .arg(&self.d_nrw2_warp_full)
+                    .arg(&self.d_nrw2_spec_warp_full)
+                    .arg(dd_prv).arg(ds_prv).arg(id_prv).arg(sp_prv)
+                    .arg(dd_cur).arg(ds_cur).arg(id_cur).arg(sp_cur)
+                    .arg(h_cur)
+                    .arg(&mut self.d_out_rgb)
+                    .arg(&ext_rgba8_dev_ptr)
+                    .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&blind_i).arg(&use_nf_i).arg(&cfg.exposure);
+                bdc.launch(grid_full2d)?;
+            }
+            return Ok(());
+        }
+
+        if cfg.gi_mode == 12 || cfg.unc_mode == 2 {
+            // Option 1 (PureNeural_Online, zero SVGF, zero TAA!) OR Null_NoRecon / Null_RawSparseNoNet
+            unsafe {
+                if cfg.gi_mode == 12 && cfg.use_nrc && cfg.unc_mode == 0 && !cfg.blind_zero {
+                    let jx_p = (self.frame_idx & 3) as i32;
+                    let jy_p = ((self.frame_idx >> 2) & 3) as i32;
+                    let tw = div_ceil(w, 4) as usize;
+                    let th = div_ceil(h, 4) as usize;
+                    let grid_probes = LaunchConfig {
+                        grid_dim: (div_ceil(tw, 16), div_ceil(th, 16), 1),
+                        block_dim: (16, 16, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    st.memset_zeros(&mut self.d_or_grads)?;
+                    let mut btr = st.launch_builder(&kernels.fn_orecon_train_probes);
+                    btr.arg(&self.d_g_pos_t[cur])
+                        .arg(&self.d_g_norm_r[cur])
+                        .arg(&self.d_g_mat_id[cur])
+                        .arg(&self.d_g_motion)
+                        .arg(&self.d_direct_diff)
+                        .arg(&self.d_spec_raw)
+                        .arg(&self.d_nf_diff_irrad)
+                        .arg(&self.d_nf_spec_irrad)
+                        .arg(&self.d_probe_diff)
+                        .arg(&self.d_probe_spec)
+                        .arg(&self.d_recon_diff_hist[prv])
+                        .arg(&self.d_recon_spec_hist[prv])
+                        .arg(&self.d_g_pos_t[prv])
+                        .arg(&self.d_g_norm_r[prv])
+                        .arg(&self.d_g_mat_id[prv])
+                        .arg(&self.d_or_params)
+                        .arg(&mut self.d_or_grads)
+                        .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&blind_i).arg(&jx_p).arg(&jy_p);
+                    btr.launch(grid_probes)?;
+
+                    self.or_adam_step += 1;
+                    let step_i = self.or_adam_step as i32;
+                    let or_lr = (cfg.lr * 0.6f32).min(0.01f32);
+                    let cfg_or_adam = LaunchConfig {
+                        grid_dim: (div_ceil(OR_TOTAL_PARAMS, 256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut ba = st.launch_builder(&kernels.fn_orecon_adamw);
+                    ba.arg(&mut self.d_or_params)
+                        .arg(&mut self.d_or_m)
+                        .arg(&mut self.d_or_v)
+                        .arg(&self.d_or_grads)
+                        .arg(&or_lr).arg(&step_i);
+                    ba.launch(cfg_or_adam)?;
+                }
+
+                let jx_p = (self.frame_idx & 3) as i32;
+                let jy_p = ((self.frame_idx >> 2) & 3) as i32;
+                let (rd_prv, rd_cur) = split_pair(&mut self.d_recon_diff_hist, cur);
+                let (rs_prv, rs_cur) = split_pair(&mut self.d_recon_spec_hist, cur);
+                let mut binf = st.launch_builder(&kernels.fn_orecon_infer_composite);
+                binf.arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_g_emit)
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&self.d_g_motion)
+                    .arg(&self.d_direct_diff)
+                    .arg(&self.d_spec_raw)
+                    .arg(&self.d_vol_shaft)
+                    .arg(&self.d_nf_diff_irrad)
+                    .arg(&self.d_nf_spec_irrad)
+                    .arg(&self.d_probe_diff)
+                    .arg(&self.d_probe_spec)
+                    .arg(rd_prv).arg(rs_prv)
+                    .arg(&self.d_g_pos_t[prv])
+                    .arg(&self.d_g_norm_r[prv])
+                    .arg(&self.d_g_mat_id[prv])
+                    .arg(&self.d_or_params)
+                    .arg(rd_cur).arg(rs_cur)
+                    .arg(&mut self.d_out_rgb)
+                    .arg(&ext_rgba8_dev_ptr)
+                    .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&blind_i).arg(&ab_mode).arg(&cfg.exposure).arg(&jx_p).arg(&jy_p);
+                let grid_or_2d = LaunchConfig {
+                    grid_dim: (div_ceil(w, 16), div_ceil(h, 16), 1),
+                    block_dim: (16, 16, 1),
+                    shared_mem_bytes: 0,
+                };
+                binf.launch(grid_or_2d)?;
+            }
+            return Ok(());
+        }
+
+        if cfg.gi_mode == 15 {
+            // NeuralPT_WMMA (exp_025): Zero SVGF, Zero Karis TAA; FP16 WMMA Recurrent PixelUnshuffle U-Net
+            let w2 = (w / 2).max(1);
+            let h2 = (h / 2).max(1);
+            let grid_pack = LaunchConfig {
+                grid_dim: (div_ceil(w2, 32), div_ceil(h2, 2), 1),
+                block_dim: (32, 2, 1),
+                shared_mem_bytes: 0,
+            };
+            let grid_full2d = LaunchConfig {
+                grid_dim: (div_ceil(w, 16), div_ceil(h, 16), 1),
+                block_dim: (16, 16, 1),
+                shared_mem_bytes: 0,
+            };
+            let use_nf_i = if cfg.use_nrc && !cfg.blind_zero { 1i32 } else { 0i32 };
+            unsafe {
+                let (h_prv, _h_cur_unused) = split_pair(&mut self.d_nrw_h_hist, cur);
+                let mut bp = st.launch_builder(&kernels.fn_nrw_pack_unshuffle_nhwc);
+                bp.arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_motion)
+                    .arg(&self.d_g_pos_t[prv])
+                    .arg(&self.d_g_norm_r[prv])
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&self.d_g_mat_id[prv])
+                    .arg(&self.d_direct_diff)
+                    .arg(&self.d_spec_raw)
+                    .arg(&self.d_nf_diff_irrad)
+                    .arg(&self.d_nf_spec_irrad)
+                    .arg(&self.d_probe_diff)
+                    .arg(&self.d_probe_spec)
+                    .arg(&self.d_probe_mask)
+                    .arg(h_prv)
+                    .arg(&mut self.d_nrw_in0)
+                    .arg(&mut self.d_nrw_warp_idx)
+                    .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&blind_i).arg(&use_nf_i);
+                bp.launch(grid_pack)?;
+            }
+            self.run_wmma_unet_forward_device(eng, kernels)?;
+            unsafe {
+                let (_h_prv2, h_cur) = split_pair(&mut self.d_nrw_h_hist, cur);
+                let mut bdc = st.launch_builder(&kernels.fn_nrw_decode_composite);
+                bdc.arg(&self.d_nrw_t0a)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_g_emit)
+                    .arg(&self.d_vol_shaft)
+                    .arg(&self.d_nf_diff_irrad)
+                    .arg(&self.d_nf_spec_irrad)
+                    .arg(h_cur)
+                    .arg(&mut self.d_out_rgb)
+                    .arg(&ext_rgba8_dev_ptr)
+                    .arg(&w_i).arg(&h_i).arg(&use_nf_i).arg(&cfg.exposure);
+                bdc.launch(grid_full2d)?;
+            }
+            return Ok(());
+        }
+
+        // Option 3: OfflineGen_ZeroShot (gi_mode=13) & OfflineGen_OnlineAdapt (gi_mode=14)
+        let total_i = total as i32;
+        if cfg.gi_mode == 14 {
+            unsafe {
+                let mut bm = st.launch_builder(&kernels.fn_nf_merge_probes);
+                bm.arg(&mut self.d_nf_diff_irrad)
+                    .arg(&mut self.d_nf_spec_irrad)
+                    .arg(&self.d_probe_diff)
+                    .arg(&self.d_probe_spec)
+                    .arg(&self.d_probe_mask)
+                    .arg(&total_i);
+                bm.launch(grid_pix)?;
+            }
+        }
+        let gi_diff_buf = if cfg.gi_mode == 14 { &self.d_nf_diff_irrad } else { &self.d_probe_diff };
+        let gi_spec_buf = if cfg.gi_mode == 14 { &self.d_nf_spec_irrad } else { &self.d_probe_spec };
+        unsafe {
+            let mut bpk = st.launch_builder(&kernels.fn_unet_pack_input);
+            bpk.arg(&self.d_g_pos_t[cur])
+                .arg(&self.d_g_norm_r[cur])
+                .arg(&self.d_g_spec_alb)
+                .arg(&self.d_g_mat_id[cur])
+                .arg(&self.d_g_motion)
+                .arg(&self.d_direct_diff)
+                .arg(&self.d_spec_raw)
+                .arg(gi_diff_buf)
+                .arg(gi_spec_buf)
+                .arg(&self.d_probe_mask)
+                .arg(&self.d_recon_diff_hist[prv])
+                .arg(&self.d_recon_spec_hist[prv])
+                .arg(&self.d_g_pos_t[prv])
+                .arg(&self.d_g_norm_r[prv])
+                .arg(&self.d_g_mat_id[prv])
+                .arg(&mut self.d_unet_in)
+                .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&blind_i);
+            bpk.launch(grid_pix)?;
+        }
+
+        self.run_unet_forward_device(eng, kernels)?;
+
+        unsafe {
+            let (rd_prv, rd_cur) = split_pair(&mut self.d_recon_diff_hist, cur);
+            let (rs_prv, rs_cur) = split_pair(&mut self.d_recon_spec_hist, cur);
+            let _ = (rd_prv, rs_prv);
+            let mut bdc = st.launch_builder(&kernels.fn_unet_decode_composite);
+            bdc.arg(&self.d_unet_out12)
+                .arg(&self.d_g_pos_t[cur])
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&self.d_g_emit)
+                .arg(&self.d_vol_shaft)
+                .arg(rd_cur).arg(rs_cur)
+                .arg(&mut self.d_out_rgb)
+                .arg(&ext_rgba8_dev_ptr)
+                .arg(&w_i).arg(&h_i).arg(&cfg.exposure);
+            bdc.launch(grid_pix)?;
+        }
+        Ok(())
+    }
+
+    /// Capture one frame of exact OfflineGen_UNet [24,H,W] input + [10,H,W] aux modulation + converged MC GT!
+    pub fn capture_offline_unet_sample(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        seed: u64,
+        spp: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), DriverError> {
+        let _ = self.render_frame_ex(eng, kernels, cam, cfg, seed, 0, false)?;
+        let st = &eng.stream;
+        let w_i = self.width as i32;
+        let h_i = self.height as i32;
+        let prev_cur = 1 - (self.frame_idx & 1);
+        let grid_pix = LaunchConfig {
+            grid_dim: (div_ceil(self.width * self.height, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut ba = st.launch_builder(&kernels.fn_unet_pack_aux10);
+            ba.arg(&self.d_g_pos_t[prev_cur])
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&self.d_g_emit)
+                .arg(&self.d_vol_shaft)
+                .arg(&mut self.d_unet_aux10)
+                .arg(&w_i).arg(&h_i);
+            ba.launch(grid_pix)?;
+        }
+        let unet_in = st.clone_dtoh(&self.d_unet_in)?;
+        let aux10 = st.clone_dtoh(&self.d_unet_aux10)?;
+        let (gt_hdr, _) = self.render_pure_mc(eng, kernels, cam, spp, 6, true, seed ^ 0xBEEF_CAFE)?;
+        Ok((unet_in, aux10, gt_hdr))
+    }
+
+    pub fn capture_wmma_unet_buffers(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        seed: u64,
+        spp: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<i32>, Vec<f32>), DriverError> {
+        let st = &eng.stream;
+        let w = self.width;
+        let h = self.height;
+        let w_i = w as i32;
+        let h_i = h as i32;
+        let prev_cur = 1 - (self.frame_idx & 1);
+        let use_nf_i = if cfg.use_nrc && !cfg.blind_zero { 1i32 } else { 0i32 };
+        let grid2d = LaunchConfig {
+            grid_dim: (div_ceil(w, 16), div_ceil(h, 16), 1),
+            block_dim: (16, 16, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut bp = st.launch_builder(&kernels.fn_nrw_pack_capture_nchw);
+            bp.arg(&self.d_nrw_in0)
+                .arg(&self.d_g_pos_t[prev_cur])
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&self.d_g_emit)
+                .arg(&self.d_vol_shaft)
+                .arg(&self.d_nf_diff_irrad)
+                .arg(&self.d_nf_spec_irrad)
+                .arg(&mut self.d_nrw_pix24_tmp)
+                .arg(&mut self.d_nrw_aux16)
+                .arg(&w_i).arg(&h_i).arg(&use_nf_i);
+            bp.launch(grid2d)?;
+        }
+        let pix24 = st.clone_dtoh(&self.d_nrw_pix24_tmp)?;
+        let aux16 = st.clone_dtoh(&self.d_nrw_aux16)?;
+        let warp_idx = st.clone_dtoh(&self.d_nrw_warp_idx)?;
+        let (gt_hdr, _) = self.render_pure_mc(eng, kernels, cam, spp, 6, true, seed ^ 0xBEEF_CAFE)?;
+        Ok((pix24, aux16, warp_idx, gt_hdr))
+    }
+
+    pub fn capture_wmma_unet_sample(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        seed: u64,
+        spp: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<i32>, Vec<f32>), DriverError> {
+        let _ = self.render_frame_ex(eng, kernels, cam, cfg, seed, 0, false)?;
+        self.capture_wmma_unet_buffers(eng, kernels, cam, cfg, seed, spp)
+    }
+
+    pub fn capture_wmma2_unet_buffers(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        seed: u64,
+        spp: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<i32>, Vec<i32>, Vec<i32>, Vec<f32>), DriverError> {
+        let st = &eng.stream;
+        let w = self.width;
+        let h = self.height;
+        let w_i = w as i32;
+        let h_i = h as i32;
+        let prev_cur = 1 - (self.frame_idx & 1);
+        let use_nf_i = if cfg.use_nrc && !cfg.blind_zero { 1i32 } else { 0i32 };
+        let grid2d = LaunchConfig {
+            grid_dim: (div_ceil(w, 16), div_ceil(h, 16), 1),
+            block_dim: (16, 16, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut bp = st.launch_builder(&kernels.fn_nrw2_capture_pack);
+            bp.arg(&self.d_nrw_in0)
+                .arg(&self.d_g_pos_t[prev_cur])
+                .arg(&self.d_g_norm_r[prev_cur])
+                .arg(&self.d_g_diff_alb)
+                .arg(&self.d_g_spec_alb)
+                .arg(&self.d_g_emit)
+                .arg(&self.d_vol_shaft)
+                .arg(&self.d_direct_diff)
+                .arg(&self.d_nrw2_dd_filt)
+                .arg(&self.d_spec_raw)
+                .arg(&self.d_nrw2_ds_filt)
+                .arg(&self.d_nf_diff_irrad)
+                .arg(&self.d_nf_spec_irrad)
+                .arg(&self.d_nrw2_probe_gth)
+                .arg(&self.d_nrw2_spec_cb)
+                .arg(&self.d_nrw2_w_up)
+                .arg(&mut self.d_nrw_pix24_tmp)
+                .arg(&mut self.d_nrw2_aux39)
+                .arg(&w_i).arg(&h_i).arg(&use_nf_i);
+            bp.launch(grid2d)?;
+        }
+        let pix24 = st.clone_dtoh(&self.d_nrw_pix24_tmp)?;
+        let aux39 = st.clone_dtoh(&self.d_nrw2_aux39)?;
+        let warp_full = st.clone_dtoh(&self.d_nrw2_warp_full)?;
+        let spec_warp_full = st.clone_dtoh(&self.d_nrw2_spec_warp_full)?;
+        let warp_h2 = st.clone_dtoh(&self.d_nrw_warp_idx)?;
+        let (gt_hdr, _) = self.render_pure_mc(eng, kernels, cam, spp, 6, true, seed ^ 0xBEEF_CAFE)?;
+        Ok((pix24, aux39, warp_full, spec_warp_full, warp_h2, gt_hdr))
+    }
+
+    pub fn capture_wmma2_unet_sample(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        cfg: AaaGiConfig,
+        seed: u64,
+        spp: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<i32>, Vec<i32>, Vec<i32>, Vec<f32>), DriverError> {
+        let _ = self.render_frame_ex(eng, kernels, cam, cfg, seed, 0, false)?;
+        self.capture_wmma2_unet_buffers(eng, kernels, cam, cfg, seed, spp)
     }
 
     /// Unbiased Multi-Bounce Pure MC Path Tracer (used for 512-spp ground-truth references and equal-time Pure MC baselines).
@@ -4917,5 +8996,137 @@ impl CudaAaaGiWorkspace {
             sum += r.gbuf_ms + r.restir_ms;
         }
         Ok(sum / iters.max(1) as f64)
+    }
+
+    /// Diagnostic read-only split readback for `exp_033a_oracle_decomp_audit` right after a `gi_mode = 19` frame.
+    pub fn read_exp033a_pred_split(
+        &self,
+        eng: &CudaEngine,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<u32>, Vec<f32>, Vec<f32>), DriverError> {
+        let st = &eng.stream;
+        let prev_cur = 1 - (self.frame_idx & 1);
+        Ok((
+            st.clone_dtoh(&self.d_pong)?,
+            st.clone_dtoh(&self.d_sping)?,
+            st.clone_dtoh(&self.d_direct_pong)?,
+            st.clone_dtoh(&self.d_kpcn_diff_cur)?,
+            st.clone_dtoh(&self.d_kpcn_spec_cur)?,
+            st.clone_dtoh(&self.d_direct_diff)?,
+            st.clone_dtoh(&self.d_vol_shaft)?,
+            st.clone_dtoh(&self.d_g_pos_t[prev_cur])?,
+            st.clone_dtoh(&self.d_g_norm_r[prev_cur])?,
+            st.clone_dtoh(&self.d_g_diff_alb)?,
+            st.clone_dtoh(&self.d_g_spec_alb)?,
+            st.clone_dtoh(&self.d_g_emit)?,
+            st.clone_dtoh(&self.d_g_mat_id[prev_cur])?,
+            st.clone_dtoh(&self.d_diff_raw)?,
+            st.clone_dtoh(&self.d_spec_raw)?,
+        ))
+    }
+
+    /// Diagnostic read-only `kpcn` temporal metadata readback for `exp_034c` (`hist_len`, `dg_d`/`dg_s` reset rates, `v5` C_hat preds).
+    #[allow(clippy::type_complexity)]
+    pub fn read_exp034c_kpcn_diag(
+        &self,
+        eng: &CudaEngine,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>), DriverError> {
+        let st = &eng.stream;
+        let prev_cur = 1 - (self.frame_idx & 1);
+        Ok((
+            st.clone_dtoh(&self.d_kpcn_meta_hist[prev_cur])?,
+            st.clone_dtoh(&self.d_kpcn_meta_prev_w)?,
+            st.clone_dtoh(&self.d_kpcn_diff_prev_w)?,
+            st.clone_dtoh(&self.d_kpcn_spec_prev_w)?,
+            st.clone_dtoh(&self.d_v5_diff_pred_unc)?,
+            st.clone_dtoh(&self.d_v5_spec_pred_unc)?,
+        ))
+    }
+
+    /// Diagnostic read-only 512-spp split MC oracle (`exp_033a`): exact same RNG & path loop as `render_pure_mc`.
+    #[allow(clippy::type_complexity)]
+    pub fn render_pure_mc_decomp(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        spp: usize,
+        max_bounces: usize,
+        use_alias_table: bool,
+        seed: u64,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>), DriverError> {
+        let st = &eng.stream;
+        let w = self.width;
+        let h = self.height;
+        let total = w * h;
+        let (f_v, r_v, u_v, _, _, _, _, _) = cam_basis(cam, w, h);
+        let grid_pix = LaunchConfig {
+            grid_dim: (div_ceil(total, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let ntex_i = self.num_textures as i32;
+        let nem_i = self.num_emissives as i32;
+        let use_alias_i = if use_alias_table { 1i32 } else { 0i32 };
+        let w_i = w as i32;
+        let h_i = h as i32;
+        let mb_i = max_bounces as i32;
+        let mut d_dd = st.alloc_zeros::<f32>(total * 3)?;
+        let mut d_ds = st.alloc_zeros::<f32>(total * 3)?;
+        let mut d_id = st.alloc_zeros::<f32>(total * 3)?;
+        let mut d_is = st.alloc_zeros::<f32>(total * 3)?;
+        let mut d_ev = st.alloc_zeros::<f32>(total * 3)?;
+        let mut d_pa = st.alloc_zeros::<f32>(total * 3)?;
+        let mut d_pn = st.alloc_zeros::<f32>(total * 3)?;
+        let chunk = if total >= 400_000 { 4usize } else { 16usize };
+        let mut done = 0usize;
+        let mut batch_idx = 0u64;
+        while done < spp {
+            let cur_s = (spp - done).min(chunk);
+            let spp_i = cur_s as i32;
+            let acc_i = 1i32;
+            let bseed = seed ^ batch_idx.wrapping_mul(0x9E3779B97F4A7C15);
+            unsafe {
+                let mut b = st.launch_builder(&kernels.fn_pure_mc_decomp);
+                b.arg(&self.d_tlas_nodes)
+                    .arg(&self.d_tlas_instances)
+                    .arg(&self.d_blas_nodes)
+                    .arg(&self.d_blas_tri_isect)
+                    .arg(&self.d_blas_tri_shade)
+                    .arg(&self.d_mats)
+                    .arg(&self.d_atlas_ar)
+                    .arg(&self.d_atlas_nm)
+                    .arg(&ntex_i)
+                    .arg(&self.d_emissives)
+                    .arg(&self.d_emissive_alias)
+                    .arg(&nem_i).arg(&use_alias_i)
+                    .arg(&self.d_env)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&f_v[0]).arg(&f_v[1]).arg(&f_v[2])
+                    .arg(&r_v[0]).arg(&r_v[1]).arg(&r_v[2])
+                    .arg(&u_v[0]).arg(&u_v[1]).arg(&u_v[2])
+                    .arg(&mut d_dd).arg(&mut d_ds)
+                    .arg(&mut d_id).arg(&mut d_is)
+                    .arg(&mut d_ev).arg(&mut d_pa).arg(&mut d_pn)
+                    .arg(&w_i).arg(&h_i).arg(&spp_i).arg(&mb_i).arg(&acc_i).arg(&bseed);
+                b.launch(grid_pix)?;
+            }
+            st.synchronize()?;
+            done += cur_s;
+            batch_idx += 1;
+        }
+        let inv = 1.0f32 / spp as f32;
+        let mut dd = st.clone_dtoh(&d_dd)?;
+        let mut ds = st.clone_dtoh(&d_ds)?;
+        let mut id = st.clone_dtoh(&d_id)?;
+        let mut is_v = st.clone_dtoh(&d_is)?;
+        let mut ev = st.clone_dtoh(&d_ev)?;
+        let mut pa = st.clone_dtoh(&d_pa)?;
+        let mut pn = st.clone_dtoh(&d_pn)?;
+        for buf in [&mut dd, &mut ds, &mut id, &mut is_v, &mut ev, &mut pa, &mut pn] {
+            for v in buf.iter_mut() {
+                *v *= inv;
+            }
+        }
+        Ok((dd, ds, id, is_v, ev, pa, pn))
     }
 }

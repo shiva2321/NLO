@@ -910,7 +910,7 @@ extern "C" __global__ void hash_nbsrf_v5_eval_cv_bounce_kernel(
     }
 
     if (valid) {
-        int dst = (int)(pk & 0x1FFFFFFFU);
+        int dst = (int)(pk & 0x07FFFFFFU);
         bool is_spec = ((pk & 0x40000000U) != 0U);
         float4* dst_buf = is_spec ? spec_irrad_buf : diff_irrad_buf;
         float4 cur = dst_buf[dst];

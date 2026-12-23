@@ -496,7 +496,7 @@ pub fn run_cli_aaa(
     let mut ws = CudaAaaGiWorkspace::new(&cu, &kernels, &sc, width, height, 42).unwrap();
 
     let mut cfg = AaaGiConfig::default();
-    cfg.gi_mode = gi_mode.min(11);
+    cfg.gi_mode = gi_mode.min(19);
     cfg.profile_stages = true;
 
     let mut last = None;
@@ -527,7 +527,10 @@ pub fn run_cli_aaa(
         8 => "NbsrfV4",
         9 => "NbsrfV35Hybrid",
         10 => "NbsrfV5NeuralFirst",
-        _ => "MullerNRC_SVGF",
+        11 => "MullerNRC_SVGF",
+        12 => "PureNeural_Online",
+        13 => "OfflineGen_ZeroShot",
+        _ => "OfflineGen_OnlineAdapt",
     };
     println!(
         "[CUDA AAA {scene_name} | {} eff tris ({} uniq) / {} emits | {width}x{height} {tag}] tmMSE={:.5} ({:.2} ms/f, {:.1} FPS | gbuf={:.2} restir={:.2} train={:.2} eval={:.2} svgf={:.2}) vs PureMC1={:.5} ({mc1_ms:.2} ms) | Ref128={ref_ms:.0}ms",

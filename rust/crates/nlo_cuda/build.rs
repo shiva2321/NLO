@@ -67,8 +67,14 @@ fn main() {
         "hash_nbsrf_v3",
         "hash_nbsrf_v4",
         "hash_nbsrf_v5",
+        "hash_nbsrf_v6",
         "hash_nrc_muller",
+        "hash_neural_field",
+        "neural_recon_unet",
+        "neural_recon_wmma",
         "svgf_dual",
+        "online_kpn_reblur",
+        "kpcn_wmma",
     ] {
         let cu_path = PathBuf::from("kernels").join(format!("{name}.cu"));
         println!("cargo:rerun-if-changed={}", cu_path.display());

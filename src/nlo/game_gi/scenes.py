@@ -48,6 +48,18 @@ TEST_SEEDS_EXP22: List[int] = list(range(27000, 27028))  # 28 disjoint held-out 
 EXP23_FAMILIES: Tuple[str, ...] = EXP15_FAMILIES + ("BotanicalAtrium",)
 TEST_SEEDS_EXP23: List[int] = list(range(28000, 28032))  # 32 disjoint held-out test seeds (8 families x 4 seeds)
 
+EXP24_FAMILIES: Tuple[str, ...] = EXP23_FAMILIES + ("NordicFoundry",)
+VAL_SEEDS_EXP24: List[int] = list(range(29000, 29014))   # 14 disjoint validation seeds (7 original families x 2 seeds; zero tuning on Atrium/Foundry)
+TEST_SEEDS_EXP24: List[int] = list(range(30000, 30036))  # 36 disjoint held-out test seeds (9 families x 4 seeds)
+OFFLINE_TRAIN_SEEDS_EXP24: List[int] = list(range(70000, 70120))  # 120 disjoint SyntheticTrainRoom scenes
+OFFLINE_VAL_SEEDS_EXP24: List[int] = list(range(70200, 70216))    # 16 disjoint SyntheticTrainRoom val scenes
+
+EXP25_FAMILIES: Tuple[str, ...] = EXP24_FAMILIES + ("CathedralVault",)
+VAL_SEEDS_EXP25: List[int] = list(range(32000, 32021))   # 21 disjoint validation seeds (7 original families x 3 seeds; zero tuning on Atrium/Foundry/Cathedral)
+TEST_SEEDS_EXP25: List[int] = list(range(33000, 33040))  # 40 disjoint held-out test seeds (10 families x 4 seeds)
+OFFLINE_TRAIN_SEEDS_EXP25: List[int] = list(range(71000, 71240))  # 240 disjoint SyntheticTrainWorld multi-archetype scenes
+OFFLINE_VAL_SEEDS_EXP25: List[int] = list(range(71300, 71324))    # 24 disjoint SyntheticTrainWorld val scenes (>=20 for integrity gate)
+
 
 @dataclass
 class AaaRenderConfig:

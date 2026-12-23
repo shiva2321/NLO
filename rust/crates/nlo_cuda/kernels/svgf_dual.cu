@@ -1147,6 +1147,130 @@ extern "C" __global__ void svgf_taa_resolve_kernel(
     }
 }
 
+// exp_035b: Unbiased Linear-HDR TAA (eliminates Karis concave Jensen highlight crush!).
+// Bilinear fetch + 3x3 YCoCg variance clip + blend ALL execute in linear HDR.
+extern "C" __global__ void kpcn_taa_unbiased_kernel(
+    const float* __restrict__ hdr_cur,
+    const float* __restrict__ hdr_prev,
+    const float2* __restrict__ g_motion,
+    const float4* __restrict__ g_pos_t,
+    float* __restrict__ taa_hist_out,
+    float* __restrict__ hdr_out,
+    unsigned int* __restrict__ out_rgba8,
+    int W, int H, int has_prev, float exposure,
+    const float4* __restrict__ g_norm_r = nullptr,
+    const float4* __restrict__ g_spec_alb = nullptr
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    float3 cur = make_float3(
+        fmaxf(hdr_cur[pix * 3 + 0], 0.0f),
+        fmaxf(hdr_cur[pix * 3 + 1], 0.0f),
+        fmaxf(hdr_cur[pix * 3 + 2], 0.0f)
+    );
+    if (!isfinite(cur.x) || !isfinite(cur.y) || !isfinite(cur.z)) {
+        cur = make_float3(0.0f, 0.0f, 0.0f);
+    }
+
+    float3 resolved = cur;
+    if (has_prev) {
+        int x = pix % W, y = pix / W;
+        float2 mv = g_motion[pix];
+        float fx = (float)x + mv.x;
+        float fy = (float)y + mv.y;
+
+        if (fx >= 0.0f && fx <= (float)(W - 1) && fy >= 0.0f && fy <= (float)(H - 1) && fabsf(mv.x) < 1e4f) {
+            float3 m1 = make_float3(0.0f, 0.0f, 0.0f);
+            float3 m2 = make_float3(0.0f, 0.0f, 0.0f);
+            float cnt = 0.0f;
+            for (int dy = -1; dy <= 1; ++dy) {
+                int py = min(max(y + dy, 0), H - 1);
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int px = min(max(x + dx, 0), W - 1);
+                    int qp = py * W + px;
+                    float3 q = make_float3(
+                        fmaxf(hdr_cur[qp * 3 + 0], 0.0f),
+                        fmaxf(hdr_cur[qp * 3 + 1], 0.0f),
+                        fmaxf(hdr_cur[qp * 3 + 2], 0.0f)
+                    );
+                    if (!isfinite(q.x) || !isfinite(q.y) || !isfinite(q.z)) continue;
+                    float3 ycc = rgb_to_ycocg(q);
+                    m1.x += ycc.x; m1.y += ycc.y; m1.z += ycc.z;
+                    m2.x += ycc.x * ycc.x; m2.y += ycc.y * ycc.y; m2.z += ycc.z * ycc.z;
+                    cnt += 1.0f;
+                }
+            }
+            if (cnt >= 1.0f) {
+                float inv_c = 1.0f / cnt;
+                float3 mu = make_float3(m1.x * inv_c, m1.y * inv_c, m1.z * inv_c);
+                float3 sig = make_float3(
+                    sqrtf(fmaxf(m2.x * inv_c - mu.x * mu.x, 0.0f)),
+                    sqrtf(fmaxf(m2.y * inv_c - mu.y * mu.y, 0.0f)),
+                    sqrtf(fmaxf(m2.z * inv_c - mu.z * mu.z, 0.0f))
+                );
+                float3 bmin = make_float3(mu.x - 1.65f * sig.x, mu.y - 1.65f * sig.y, mu.z - 1.65f * sig.z);
+                float3 bmax = make_float3(mu.x + 1.65f * sig.x, mu.y + 1.65f * sig.y, mu.z + 1.65f * sig.z);
+
+                int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+                int x1 = min(x0 + 1, W - 1), y1 = min(y0 + 1, H - 1);
+                float tx = fx - (float)x0, ty = fy - (float)y0;
+                int idx00 = y0 * W + x0, idx10 = y0 * W + x1, idx01 = y1 * W + x0, idx11 = y1 * W + x1;
+                float w00 = (1.0f - tx) * (1.0f - ty), w10 = tx * (1.0f - ty), w01 = (1.0f - tx) * ty, w11 = tx * ty;
+                auto load_l = [&](int id) {
+                    float lx = fmaxf(hdr_prev[id * 3 + 0], 0.0f);
+                    float ly = fmaxf(hdr_prev[id * 3 + 1], 0.0f);
+                    float lz = fmaxf(hdr_prev[id * 3 + 2], 0.0f);
+                    if (!isfinite(lx) || !isfinite(ly) || !isfinite(lz)) return make_float3(0.0f, 0.0f, 0.0f);
+                    return make_float3(lx, ly, lz);
+                };
+                float3 l00 = load_l(idx00), l10 = load_l(idx10), l01 = load_l(idx01), l11 = load_l(idx11);
+                float3 p_lin = make_float3(
+                    w00 * l00.x + w10 * l10.x + w01 * l01.x + w11 * l11.x,
+                    w00 * l00.y + w10 * l10.y + w01 * l01.y + w11 * l11.y,
+                    w00 * l00.z + w10 * l10.z + w01 * l01.z + w11 * l11.z
+                );
+                float3 pycc = rgb_to_ycocg(p_lin);
+                float3 clipped = make_float3(
+                    fminf(fmaxf(pycc.x, bmin.x), bmax.x),
+                    fminf(fmaxf(pycc.y, bmin.y), bmax.y),
+                    fminf(fmaxf(pycc.z, bmin.z), bmax.z)
+                );
+                float3 p_clamp = ycocg_to_rgb(clipped);
+                float speed = sqrtf(mv.x * mv.x + mv.y * mv.y);
+                float alpha = fminf(fmaxf(0.14f + 0.04f * speed, 0.14f), 0.70f);
+                if (g_norm_r != nullptr && g_spec_alb != nullptr) {
+                    float4 nr_c = g_norm_r[pix];
+                    float4 sa_c = g_spec_alb[pix];
+                    if (sa_c.w > 0.25f && nr_c.w < 0.055f) {
+                        alpha = fmaxf(alpha, 0.34f);
+                    }
+                }
+                resolved = make_float3(
+                    fmaxf(p_clamp.x + alpha * (cur.x - p_clamp.x), 0.0f),
+                    fmaxf(p_clamp.y + alpha * (cur.y - p_clamp.y), 0.0f),
+                    fmaxf(p_clamp.z + alpha * (cur.z - p_clamp.z), 0.0f)
+                );
+            }
+        }
+    }
+
+    taa_hist_out[pix * 3 + 0] = resolved.x;
+    taa_hist_out[pix * 3 + 1] = resolved.y;
+    taa_hist_out[pix * 3 + 2] = resolved.z;
+    hdr_out[pix * 3 + 0] = resolved.x;
+    hdr_out[pix * 3 + 1] = resolved.y;
+    hdr_out[pix * 3 + 2] = resolved.z;
+
+    if (out_rgba8 != nullptr) {
+        unsigned int rb = lin_to_srgb_u8(resolved.x * exposure);
+        unsigned int gb = lin_to_srgb_u8(resolved.y * exposure);
+        unsigned int bb = lin_to_srgb_u8(resolved.z * exposure);
+        out_rgba8[pix] = rb | (gb << 8) | (bb << 16) | (0xFFU << 24);
+    }
+}
+
 // =====================================================================
 // N-BSRF 4.0 Dual-Channel Contiguous Cross-Bilateral SVGF Reconstruction
 // Runs 2 lightweight contiguous 3x3 passes (step=1, step=3 -> 16 taps total)

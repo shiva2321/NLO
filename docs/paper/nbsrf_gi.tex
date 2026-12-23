@@ -271,8 +271,56 @@ PureMC\_1spp / EqualTime & $0.04228 / 0.03214$ & $2.333 / 1.155$ & $0.2714 / 0.3
 
 Cluster bootstrap confirms dropping \texttt{Head 2} improves speed ($-0.98\text{ ms}$, $\mathrm{CI}[-1.43,-0.44]$, $29/32$), $\mathrm{tm\_mse}$ ($-0.000051$, $24/32$), $\mathrm{hdr\_mse}$ ($-0.00081$, $23/32$), and $\mathrm{tm\_ssim}$ ($+0.00070$), and cuts $-7.14\text{ ms}$ ($-22.4\%$, $32/32$) vs.\ M\"uller NRC+SVGF while lowering $\mathrm{hdr\_mse}$ ($-0.01203$, $\mathrm{CI}[-0.02891,-0.00084]$). However, Falsifiers \#1 and \#2 trigger honestly (\texttt{C64: REFUTED}): \texttt{NBSRF5\_NoShad} ties M\"uller NRC on $\mathrm{tm\_mse}$ ($\mathrm{CI}[-0.00055,+0.00002]$, $16/32$) and trails M\"uller NRC on $\mathrm{tm\_ssim}$ ($23/32$) and on both $\mathrm{tm\_mse}$ ($0.00320$ vs.\ $0.00305$, $4/4$) and $\mathrm{tm\_ssim}$ ($0.6721$ vs.\ $0.6840$, $4/4$) on unseen \texttt{BotanicalAtrium}.
 
+\section{Zero-Crutch Pure-Neural Online vs.\ Offline U-Net Ablation (\texttt{exp\_024})}
+To measure what pure neural architectures achieve without classical SVGF, TAA, ReSTIR spatial reuse, or per-pixel CV rays, \texttt{exp\_024} traces only $1/16$ jittered $4$-bounce probes ($55{,}062$ GI rays/f, $16.0\times$ fewer than M\"uller NRC) across $n=36$ held-out scenes ($9$ families $\times 4$ seeds @ $1280\times 720$, adding never-tuned \texttt{NordicFoundry}): (1) \texttt{PureNeural\_Online} (\texttt{gi\_mode=12}, $672{,}390$-param \texttt{NeuralField64+} + $708$-param self-supervised \texttt{OnlineNeuralRecon}, validation-tuned \texttt{cfg5\_4x2048\_lr010}), (2) \texttt{OfflineGen\_ZeroShot} (\texttt{gi\_mode=13}, $74{,}204$-param FP32 U-Net trained offline via 2-stage bootstrap solely on $120+16$ procedural \texttt{SyntheticTrainRoom} scenes, $\mathrm{val\_tm\_mse}=0.00610$ vs.\ $0.08510$ untrained), and (3) \texttt{OfflineGen\_OnlineAdapt} (\texttt{gi\_mode=14}) (Table~\ref{tab:exp24}).
+
+\begin{table}[t]
+\centering
+\caption{720p \texttt{exp\_024} Zero-Crutch Pure-Neural Audit ($n=36$, $9$ families incl.\ \texttt{NordicFoundry}).}
+\label{tab:exp24}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lccccc}
+\toprule
+Method & $\mathrm{tm\_mse}$ ($\downarrow$) & $\mathrm{hdr\_mse}$ ($\downarrow$) & $\mathrm{tm\_ssim}$ ($\uparrow$) & ms ($\downarrow$) & Unseen2 / Foundry $\mathrm{tm\_mse}$ \\
+\midrule
+\textbf{NBSRF5\_NoShad (\texttt{m10})} & \textbf{0.00385} & \textbf{0.3790} & 0.6896 & \textbf{27.34} & \textbf{0.00401} / \textbf{0.00461} \\
+MullerNRC\_SVGF (\texttt{m11}) & 0.00406 & 0.3877 & \textbf{0.6944} & 34.25 & 0.00417 / 0.00504 \\
+PureNeural\_Online (\texttt{m12}) & 0.00787 & 67.2536 & 0.5930 & 33.44 & 0.00743 / 0.00761 \\
+OfflineGen\_ZeroShot (\texttt{m13}) & 0.00894 & 0.4461 & 0.5614 & 30.73 & 0.00870 / 0.00941 \\
+OfflineGen\_OnlineAdapt (\texttt{m14}) & 0.15934 & $5.15\times 10^8$ & 0.3732 & 44.66 & 0.24339 / 0.22530 \\
+Nulls (\texttt{NoRecon / Blind / Untrn / Raw}) & $0.00873$--$0.08364$ & $0.76$--$417.4$ & $0.237$--$0.544$ & $16.65$--$30.36$ & $0.00815$--$0.05759$ \\
+PureMC\_1spp / EqualTime & $0.04342 / 0.03352$ & $2.160 / 1.084$ & $0.257 / 0.296$ & $25.22 / 49.55$ & $0.05393 / 0.04305$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Both pure-neural engines beat Equal-Time MC ($4.26\times$) and all null controls (\texttt{PureNeural\_Online} beats \texttt{Null\_NoRecon} $-9.84\%$, $\mathrm{CI}[-0.00173,-0.00014]$, $29/36$; \texttt{OfflineGen\_ZeroShot} clears \texttt{Untrained} $-89.3\%$, $36/36$, and cuts $-3.52\text{ ms}$ vs.\ M\"uller NRC with bounded $\mathrm{hdr\_mse}=0.4461$). However, all three \texttt{exp\_024} PREREG falsifiers trigger (\texttt{C67: REFUTED}): neither matches SVGF baselines on $\mathrm{tm\_mse}$ ($0/36$ wins) or clears $\le 20.0\text{ ms}$, \texttt{PureNeural\_Online} exhibits specular/probe HDR spikes on \texttt{CyberHallPBR}, \texttt{OfflineGen\_ZeroShot} shows $4\times 4$ probe blotches, and feeding dense \texttt{NeuralField64+} inputs into sparse-trained \texttt{OfflineGenUNet} (\texttt{m14}) causes \texttt{expm1(softplus)} blowout ($\mathrm{tm\_mse}=0.15934$).
+
+\section{\texttt{NeuralPT\_WMMA}: FP16 Tensor-Core Recurrent U-Net (\texttt{exp\_025})}
+To cure the $22.9\text{ ms}$ FP32 U-Net bottleneck, sparse glossy reflection misses, and \texttt{gi\_mode=14} input blowout from \texttt{exp\_024}, \texttt{NeuralPT\_WMMA} (\texttt{gi\_mode=15}, $0$ SVGF/TAA/ReSTIR passes) pairs online \texttt{NeuralField64+}, adaptive $1$-spp mirror/checkerboard-glossy + $1/16$ diffuse probe HWRT ($269{,}423$ total bounce rays/f), and a $61{,}728$-param FP16 NHWC \texttt{CudaGraph} recurrent U-Net (\texttt{NeuralReconWMMA}, $4.06\text{ ms}$ isolated @ $720\text{p}$) trained via $4$-frame truncated BPTT solely on $240+24$ disjoint \texttt{SyntheticTrainWorld} sequences ($\mathrm{val\_tm\_mse}=0.00947$ vs.\ $0.04485$ untrained on $n=24$). Across $n=40$ held-out scenes ($10$ families $\times 4$ seeds @ $1280\times 720$ adding never-tuned \texttt{CathedralVault}, Table~\ref{tab:exp25}), \texttt{NeuralPT\_WMMA} cures HDR blowout ($\mathrm{hdr\_mse}=0.3233$), cuts $\mathrm{tm\_mse}$ by $-33\%$ vs.\ \texttt{exp\_024} \texttt{OfflineGen\_ZeroShot} and $-84.30\%$ ($6.37\times$) vs.\ \texttt{PureMC\_EqualTime} ($40/40$), beats \texttt{NBSRF5} on \texttt{BunnyTeapotGallery} ($4/4$), runs $-7.83\text{ ms}$ faster than M\"uller NRC ($40/40$) and $-1.01\text{ ms}$ vs.\ \texttt{NBSRF5} ($27/40$), and clears all $5$ null controls (\texttt{NoOnlineNF} $-40.10\%$ $40/40$, \texttt{NoSpecRay} $-55.69\%$ $39/40$, \texttt{C68}--\texttt{C69}). However, \texttt{C70: REFUTED} triggers on SVGF parity ($\mathrm{tm\_mse}+0.00226$, $4/40$ wins; $\mathrm{tm\_ssim}-0.08416$, $0/40$) and $\le 22.0\text{ ms}$ ($25.22\text{ ms}$ w/ D2H readback) because full-res direct+indirect decoding through a $2\times 2$ U-Net softens direct shadow contrast and shifts warm indirect bounce tones.
+
+\begin{table}[t]
+\centering
+\caption{720p \texttt{exp\_025} Audit ($n=40$, $10$ families incl.\ unseen \texttt{BotanicalAtrium}, \texttt{NordicFoundry}, \texttt{CathedralVault}).}
+\label{tab:exp25}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lccccc}
+\toprule
+Method & $\mathrm{tm\_mse}$ ($\downarrow$) & $\mathrm{hdr\_mse}$ ($\downarrow$) & $\mathrm{tm\_ssim}$ ($\uparrow$) & ms ($\downarrow$) & Unseen3 / Cathedral $\mathrm{tm\_mse}$ \\
+\midrule
+\textbf{NBSRF5\_NoShad (\texttt{m10})} & \textbf{0.00370} & 0.3632 & 0.6880 & 26.24 & \textbf{0.00341} / \textbf{0.00240} \\
+MullerNRC\_SVGF (\texttt{m11}) & 0.00395 & 0.3740 & \textbf{0.6916} & 33.05 & 0.00367 / 0.00290 \\
+\textbf{NeuralPT\_WMMA (\texttt{m15})} & 0.00596 & \textbf{0.3233} & 0.6038 & \textbf{25.22} & 0.00634 / 0.00709 \\
+Null\_NoOnlineNF (\texttt{nrc=0}) & 0.00995 & 0.4110 & 0.5539 & 20.98 & 0.00980 / 0.01282 \\
+Null\_NoSpecRay (\texttt{dual=0}) & 0.01345 & 0.5555 & 0.5485 & 21.50 & 0.01422 / 0.01428 \\
+Nulls (\texttt{Untrn / Blind / Raw}) & $0.03761$--$0.06148$ & $0.66$--$335.4$ & $0.221$--$0.368$ & $13.78$--$23.50$ & $0.02553$--$0.07898$ \\
+PureMC\_1spp / EqualTime & $0.04995 / 0.03795$ & $2.437 / 1.221$ & $0.240 / 0.277$ & $25.28 / 49.28$ & $0.07282 / 0.05527$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
 \section{Conclusion}
-Across nine pre-registered benchmarks (\texttt{exp\_015}--\texttt{exp\_023}, $n=28$--$32$ held-out scenes @ $1280\times 720$ vs.\ $512$-spp MC references), dropping \texttt{Head 2} lets \texttt{N-BSRF 5.0} clear $40.4\text{ FPS}$ ($24.76\text{ ms}$) @ $720\mathrm{p}$ with lower linear $\mathrm{hdr\_mse}$ ($0.4557$) and $-22.4\%$ latency vs.\ a faithful $4\times 64$ M\"uller-2021 Area-Spread NRC+SVGF baseline ($31.91\text{ ms}$, $31.3\text{ FPS}$), while paired cluster-bootstrap evaluation on a never-tuned 8th family (\texttt{BotanicalAtrium}) establishes that canonical M\"uller-2021 NRC matches or exceeds \texttt{N-BSRF 5.0} on $\mathrm{tm\_mse}$ and $\mathrm{tm\_ssim}$ when latency headroom allows $c=0.01$ multi-bounce tracing.
+Across eleven pre-registered benchmarks (\texttt{exp\_015}--\texttt{exp\_025}, $n=28$--$40$ held-out scenes @ $1280\times 720$ vs.\ $512$-spp MC references), dropping \texttt{Head 2} lets \texttt{N-BSRF 5.0} run at $24.76\text{ ms}$ ($40.4\text{ FPS}$, \texttt{exp\_023})--$26.24\text{ ms}$ (\texttt{exp\_025}) with $-20\%$ to $-22\%$ latency vs.\ faithful $4\times 64$ M\"uller-2021 NRC+SVGF and leads on never-tuned \texttt{NordicFoundry} and \texttt{CathedralVault}. Removing all classical SVGF/TAA/ReSTIR crutches via FP16 Tensor-Core \texttt{NeuralPT\_WMMA} (\texttt{exp\_025}) achieves bounded HDR ($\mathrm{hdr\_mse}=0.3233$), $6.37\times$ lower $\mathrm{tm\_mse}$ than Equal-Time MC, faster runtime than both SVGF baselines ($25.22\text{ ms}$), and $10$-family generalization over all null controls, while pinpointing the remaining $\mathrm{tm\_mse}$/SSIM gap to predicting direct+indirect light through a $2\times 2$ bottleneck.
 
 \begin{thebibliography}{9}
 \bibitem{muller2021} T. M\"uller, F. Rousselle, J. Nov\'ak, and A. Keller, ``Real-time neural radiance caching for path tracing,'' \emph{ACM TOG (SIGGRAPH)}, 2021.
