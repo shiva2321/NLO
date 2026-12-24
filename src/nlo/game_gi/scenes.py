@@ -91,6 +91,8 @@ class AaaRenderConfig:
     warmup_frames: int = 0
     steady_steps: int = 0
     cv_max_levels: int = 0
+    nvc_mode: int = 0
+    nvc_p_uni: float = 0.5
 
     def as_kwargs(self) -> Dict[str, object]:
         return {
@@ -120,6 +122,8 @@ class AaaRenderConfig:
             "warmup_frames": int(self.warmup_frames),
             "steady_steps": int(self.steady_steps),
             "cv_max_levels": int(self.cv_max_levels),
+            "nvc_mode": int(self.nvc_mode),
+            "nvc_p_uni": float(self.nvc_p_uni),
         }
 
 

@@ -33,6 +33,35 @@ const SVGF_DUAL_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/svgf_du
 const ONLINE_KPN_REBLUR_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/online_kpn_reblur.cubin"));
 const KPCN_WMMA_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kpcn_wmma.cubin"));
 const NEDO_FLUX_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nedo_flux.cubin"));
+const HASH_NVC_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_nvc.cubin"));
+
+const NVC_POS_TOTAL: usize = 4 * 16384 * 2;
+const NVC_DIR_TOTAL: usize = 2 * 8192 * 2;
+const NVC_MLP_BASE: usize = NVC_POS_TOTAL + NVC_DIR_TOTAL; // 163840
+const NVC_TOTAL_PARAMS: usize = NVC_MLP_BASE + 289;        // 164129
+const NVC_EMA_TOTAL: usize = 2 * 8192;                     // 16384 float2 entries
+const NVC_TRAIN_CAP: usize = 16384;
+
+fn init_nvc_params(seed: u64) -> Vec<f32> {
+    let mut p = vec![0.0f32; NVC_TOTAL_PARAMS];
+    let mut st = seed.wrapping_add(0xD1B54A32D192ED03);
+    let mut next_u = || -> f32 {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((st >> 32) as u32 & 0x00FFFFFF) as f32 / 16777216.0 - 0.5
+    };
+    for i in 0..NVC_MLP_BASE {
+        p[i] = next_u() * 0.04;
+    }
+    let scale = (2.0f32 / 16.0f32).sqrt();
+    for i in 0..256 {
+        p[NVC_MLP_BASE + i] = next_u() * 2.0 * scale;
+    }
+    // b0 = 0, W1 small, b1 = 0 => cold-start V_hat ≈ 0.50 => p_keep ≈ 1.0!
+    for i in 0..16 {
+        p[NVC_MLP_BASE + 272 + i] = next_u() * 0.10;
+    }
+    p
+}
 
 pub const NEDO_MAX_PARAMS: usize = 2251;
 pub const NEDO_MAX_TILES: usize = 8;
@@ -271,6 +300,10 @@ pub struct AaaGiConfig {
     pub steady_steps: usize,
     /// Optional max hash levels for bounce-CV `eval_cv` queries (`0` = use `max_hash_levels`).
     pub cv_max_levels: usize,
+    /// `exp_042` Path B Online Neural Visibility Cache mode (`0`=off, `1`=CompactRS, `2`=NVC_RS, `3`=NVC_Both, `4`=UniformSkip, `5`=Untrained, `6`=HashOnly).
+    pub nvc_mode: usize,
+    /// Constant ray keep rate for `Null_NVC_UniformSkip` (`nvc_mode == 4`).
+    pub nvc_p_uni: f32,
 }
 
 impl Default for AaaGiConfig {
@@ -301,6 +334,8 @@ impl Default for AaaGiConfig {
             warmup_frames: 0,
             steady_steps: 0,
             cv_max_levels: 0,
+            nvc_mode: 0,
+            nvc_p_uni: 0.5,
         }
     }
 }
@@ -326,6 +361,10 @@ pub struct AaaFrameResult {
     pub diffuse_rays_traced: u32,
     pub shad_rays_skipped: u32,
     pub shad_rays_traced: u32,
+    pub nvc_rs_traced: u32,
+    pub nvc_rs_active: u32,
+    pub nvc_sh_traced: u32,
+    pub nvc_sh_active: u32,
 }
 
 pub struct CudaAaaGiKernels {
@@ -551,6 +590,16 @@ pub struct CudaAaaGiKernels {
     fn_nedo_sum_s_k: CudaFunction,
     fn_nedo_flux_k: CudaFunction,
     fn_nedo_flux_k2_comp: CudaFunction,
+    // exp_042 Path B: Online Neural Visibility Cache (NVC)
+    _mod_nvc: Arc<CudaModule>,
+    fn_hwrt_restir_spatial_emit_nvc: CudaFunction,
+    fn_hwrt_restir_spatial_finish_nvc: CudaFunction,
+    fn_v5_mb3_filter_sh_nvc: CudaFunction,
+    fn_v5_mb3_accum_shadow_nvc: CudaFunction,
+    fn_nvc_train_bce: CudaFunction,
+    fn_nvc_adamw_step: CudaFunction,
+    fn_nvc_ema_decay: CudaFunction,
+    fn_nvc_ema_update: CudaFunction,
     fn_nedo_tr_scatter: CudaFunction,
     fn_nedo_tr_load: CudaFunction,
     fn_nedo_tr_fwd_node: CudaFunction,
@@ -608,6 +657,7 @@ impl CudaAaaGiKernels {
         let mod_kpn = eng.ctx.load_module(Ptx::from_binary(ONLINE_KPN_REBLUR_CUBIN.to_vec()))?;
         let mod_kpcn = eng.ctx.load_module(Ptx::from_binary(KPCN_WMMA_CUBIN.to_vec()))?;
         let mod_nedo = eng.ctx.load_module(Ptx::from_binary(NEDO_FLUX_CUBIN.to_vec()))?;
+        let mod_nvc = eng.ctx.load_module(Ptx::from_binary(HASH_NVC_CUBIN.to_vec()))?;
         Ok(Self {
             fn_gbuffer: mod_tlas.load_function("tlas_gbuffer_kernel")?,
             fn_restir_init: mod_tlas.load_function("tlas_restir_initial_kernel")?,
@@ -829,6 +879,15 @@ impl CudaAaaGiKernels {
             fn_nedo_sum_s_k: mod_nedo.load_function("nedo_sum_s_k_kernel")?,
             fn_nedo_flux_k: mod_nedo.load_function("nedo_flux_k_kernel")?,
             fn_nedo_flux_k2_comp: mod_nedo.load_function("nedo_flux_k2_composite_kernel")?,
+            fn_hwrt_restir_spatial_emit_nvc: mod_tlas.load_function("tlas_restir_spatial_emit_rays_nvc_kernel")?,
+            fn_hwrt_restir_spatial_finish_nvc: mod_tlas.load_function("tlas_restir_spatial_finish_nvc_kernel")?,
+            fn_v5_mb3_filter_sh_nvc: mod_tlas.load_function("tlas_v5_mb3_filter_sh_nvc_kernel")?,
+            fn_v5_mb3_accum_shadow_nvc: mod_tlas.load_function("tlas_v5_mb3_accum_shadow_nvc_kernel")?,
+            fn_nvc_train_bce: mod_nvc.load_function("nvc_train_bce_kernel")?,
+            fn_nvc_adamw_step: mod_nvc.load_function("nvc_adamw_step_kernel")?,
+            fn_nvc_ema_decay: mod_nvc.load_function("nvc_ema_decay_kernel")?,
+            fn_nvc_ema_update: mod_nvc.load_function("nvc_ema_update_kernel")?,
+            _mod_nvc: mod_nvc,
             fn_nedo_tr_scatter: mod_nedo.load_function("nedo_train_scatter_targets_kernel")?,
             fn_nedo_tr_load: mod_nedo.load_function("nedo_train_load_prev_tiles_kernel")?,
             fn_nedo_tr_fwd_node: mod_nedo.load_function("nedo_train_fwd_node_kernel")?,
@@ -1550,6 +1609,22 @@ pub struct CudaAaaGiWorkspace {
     d_nedo_s_d: CudaSlice<f32>,
     d_nedo_s_s: CudaSlice<f32>,
     d_nedo_s_r: CudaSlice<f32>,
+    // exp_042 Path B: Online Neural Visibility Cache (NVC)
+    d_nvc_params: CudaSlice<f32>,
+    d_nvc_grads: CudaSlice<f32>,
+    d_nvc_m: CudaSlice<f32>,
+    d_nvc_v: CudaSlice<f32>,
+    d_nvc_ema: CudaSlice<f32>,       // float2 stored as 2*f32
+    d_nvc_rs_meta: CudaSlice<f32>,   // float4 * total
+    d_nvc_sh_meta: CudaSlice<f32>,   // float2 * (total * 3)
+    d_nvc_sh_rgb_cv: CudaSlice<f32>, // float4 * (total * 3)
+    d_nvc_train_rec: CudaSlice<f32>, // 2 * float4 * NVC_TRAIN_CAP
+    d_nvc_counts: CudaSlice<i32>,    // 6 ints
+    nvc_adam_step: usize,
+    pub last_nvc_rs_traced: u32,
+    pub last_nvc_rs_active: u32,
+    pub last_nvc_sh_traced: u32,
+    pub last_nvc_sh_active: u32,
     d_nedo_h: CudaSlice<u16>,
     d_nedo_w_f16: CudaSlice<u16>,
     d_nedo_rh_d: [CudaSlice<u16>; 2],
@@ -2217,6 +2292,21 @@ impl CudaAaaGiWorkspace {
             d_nedo_s_d: st.alloc_zeros::<f32>(total)?,
             d_nedo_s_s: st.alloc_zeros::<f32>(total)?,
             d_nedo_s_r: st.alloc_zeros::<f32>(total)?,
+            d_nvc_params: st.clone_htod(&init_nvc_params(seed))?,
+            d_nvc_grads: st.alloc_zeros::<f32>(NVC_TOTAL_PARAMS)?,
+            d_nvc_m: st.alloc_zeros::<f32>(NVC_TOTAL_PARAMS)?,
+            d_nvc_v: st.alloc_zeros::<f32>(NVC_TOTAL_PARAMS)?,
+            d_nvc_ema: st.alloc_zeros::<f32>(NVC_EMA_TOTAL * 2)?,
+            d_nvc_rs_meta: st.alloc_zeros::<f32>(total * 4)?,
+            d_nvc_sh_meta: st.alloc_zeros::<f32>(total * 3 * 2)?,
+            d_nvc_sh_rgb_cv: st.alloc_zeros::<f32>(total * 3 * 4)?,
+            d_nvc_train_rec: st.alloc_zeros::<f32>(NVC_TRAIN_CAP * 8)?,
+            d_nvc_counts: st.alloc_zeros::<i32>(6)?,
+            nvc_adam_step: 0,
+            last_nvc_rs_traced: 0,
+            last_nvc_rs_active: 0,
+            last_nvc_sh_traced: 0,
+            last_nvc_sh_active: 0,
             d_nedo_h: st.alloc_zeros::<u16>(total * 16)?,
             d_nedo_w_f16: st.alloc_zeros::<u16>(2048)?,
             d_nedo_rh_d: [st.alloc_zeros::<u16>(total * 4)?, st.alloc_zeros::<u16>(total * 4)?],
@@ -2480,6 +2570,15 @@ impl CudaAaaGiWorkspace {
         st.memset_zeros(&mut self.d_muller_m)?;
         st.memset_zeros(&mut self.d_muller_v)?;
         self.muller_adam_step = 0;
+
+        let init_nvc = init_nvc_params(seed);
+        st.memcpy_htod(&init_nvc, &mut self.d_nvc_params)?;
+        st.memset_zeros(&mut self.d_nvc_grads)?;
+        st.memset_zeros(&mut self.d_nvc_m)?;
+        st.memset_zeros(&mut self.d_nvc_v)?;
+        st.memset_zeros(&mut self.d_nvc_ema)?;
+        st.memset_zeros(&mut self.d_nvc_counts)?;
+        self.nvc_adam_step = 0;
 
         let cfg_f16 = LaunchConfig {
             grid_dim: (div_ceil(MLP_F16_WEIGHTS, 256), 1, 1),
@@ -5356,6 +5455,10 @@ impl CudaAaaGiWorkspace {
             diffuse_rays_traced,
             shad_rays_skipped,
             shad_rays_traced,
+            nvc_rs_traced: 0,
+            nvc_rs_active: 0,
+            nvc_sh_traced: 0,
+            nvc_sh_active: 0,
         })
     }
 
@@ -6162,7 +6265,14 @@ impl CudaAaaGiWorkspace {
             let gi_mode_i = cfg.gi_mode as i32;
             let has_godrays_i = if has_godrays { 1i32 } else { 0i32 };
             let use_fast_sp = (cfg.fast_opts & 4) != 0;
-            let mut be = st.launch_builder(if use_fast_sp {
+            let nvc_mode_i = cfg.nvc_mode as i32;
+            let nvc_p_uni_f = cfg.nvc_p_uni;
+            if cfg.nvc_mode != 0 {
+                st.memset_zeros(&mut self.d_nvc_counts)?;
+            }
+            let mut be = st.launch_builder(if cfg.nvc_mode != 0 {
+                &kernels.fn_hwrt_restir_spatial_emit_nvc
+            } else if use_fast_sp {
                 &kernels.fn_hwrt_restir_spatial_emit_fast
             } else {
                 &kernels.fn_hwrt_restir_spatial_emit
@@ -6178,17 +6288,38 @@ impl CudaAaaGiWorkspace {
                 .arg(&self.d_res_b_mid)
                 .arg(&mut self.d_res_a[cur])
                 .arg(&mut self.d_res_b[cur])
-                .arg(&shared_ray_in_ptr)
-                .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
-                .arg(&w_i).arg(&h_i).arg(&use_restir_i).arg(&s2).arg(&gi_mode_i);
-            if use_fast_sp {
-                be.arg(&has_godrays_i);
+                .arg(&shared_ray_in_ptr);
+            if cfg.nvc_mode != 0 {
+                be.arg(&self.d_nvc_params)
+                    .arg(&self.d_nvc_ema)
+                    .arg(&self.d_world_box)
+                    .arg(&mut self.d_nvc_rs_meta)
+                    .arg(&mut self.d_nvc_counts)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&use_restir_i).arg(&s2).arg(&gi_mode_i)
+                    .arg(&has_godrays_i).arg(&nvc_mode_i).arg(&nvc_p_uni_f);
+            } else {
+                be.arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&use_restir_i).arg(&s2).arg(&gi_mode_i);
+                if use_fast_sp {
+                    be.arg(&has_godrays_i);
+                }
             }
             be.launch(grid_pix)?;
         }
-        if (cfg.fast_opts & 4) == 0 {
-            st.synchronize()?;
+        if cfg.nvc_mode != 0 {
+            let cnts = st.clone_dtoh(&self.d_nvc_counts)?;
+            self.last_nvc_rs_traced = cnts[0].max(0) as u32;
+            self.last_nvc_rs_active = cnts[1].max(0) as u32;
+        } else {
+            self.last_nvc_rs_traced = 0;
+            self.last_nvc_rs_active = 0;
+            if (cfg.fast_opts & 4) == 0 {
+                st.synchronize()?;
+            }
         }
+        self.last_nvc_sh_traced = 0;
+        self.last_nvc_sh_active = 0;
         Ok(())
     }
 
@@ -6230,9 +6361,20 @@ impl CudaAaaGiWorkspace {
         let timing_flag = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
         let ev_sp_s = if prof_sub { Some(st.record_event(timing_flag)?) } else { None };
         unsafe {
-            let mut bf = st.launch_builder(&kernels.fn_hwrt_restir_spatial_finish);
-            bf.arg(&shared_hit_out_ptr)
-                .arg(&self.d_emissives).arg(&nem_i)
+            let nvc_mode_i = cfg.nvc_mode as i32;
+            let frame_hash_u = ((self.frame_idx as u32).wrapping_mul(0x9E3779B9)) ^ (seed as u32);
+            let mut bf = st.launch_builder(if cfg.nvc_mode != 0 {
+                &kernels.fn_hwrt_restir_spatial_finish_nvc
+            } else {
+                &kernels.fn_hwrt_restir_spatial_finish
+            });
+            bf.arg(&shared_hit_out_ptr);
+            if cfg.nvc_mode != 0 {
+                bf.arg(&self.d_nvc_rs_meta)
+                    .arg(&mut self.d_nvc_train_rec)
+                    .arg(&mut self.d_nvc_counts);
+            }
+            bf.arg(&self.d_emissives).arg(&nem_i)
                 .arg(&self.d_env)
                 .arg(&self.d_g_pos_t[cur])
                 .arg(&self.d_g_norm_r[cur])
@@ -6251,6 +6393,9 @@ impl CudaAaaGiWorkspace {
             }
             bf.arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
                 .arg(&w_i).arg(&h_i).arg(&dual_i).arg(&gi_mode_i);
+            if cfg.nvc_mode != 0 {
+                bf.arg(&nvc_mode_i).arg(&frame_hash_u);
+            }
             bf.launch(grid_pix)?;
         }
         if let Some(es) = ev_sp_s {
@@ -6847,6 +6992,110 @@ impl CudaAaaGiWorkspace {
         Ok((cnts[1].clamp(0, max_b_i) as u32, cnts[2].clamp(0, max_sh_i) as u32))
     }
 
+    /// exp_042 Path B: Filter & compact MB3 shadow rays directly into `shared_ray_in` using online NVC.
+    pub fn hwrt_mb3_filter_sh_nvc(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cfg: AaaGiConfig,
+        seed: u64,
+        shared_ray_in_ptr: u64,
+        n_sh: u32,
+    ) -> Result<u32, DriverError> {
+        if n_sh == 0 {
+            self.last_nvc_sh_traced = 0;
+            self.last_nvc_sh_active = 0;
+            return Ok(0);
+        }
+        let st = &eng.stream;
+        let n_sh_i = n_sh as i32;
+        let nvc_mode_i = cfg.nvc_mode as i32;
+        let nvc_p_uni_f = cfg.nvc_p_uni;
+        let s_sh = seed ^ ((self.frame_idx as u64).wrapping_mul(0xBF58476D1CE4E5B9));
+        let grid = LaunchConfig { grid_dim: (div_ceil(n_sh as usize, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            let mut b = st.launch_builder(&kernels.fn_v5_mb3_filter_sh_nvc);
+            b.arg(&self.d_mb3_sh_ray)
+                .arg(&self.d_mb3_sh_rgb_cv)
+                .arg(&n_sh_i)
+                .arg(&self.d_nvc_params)
+                .arg(&self.d_nvc_ema)
+                .arg(&self.d_world_box)
+                .arg(&mut self.d_mb3_l_known)
+                .arg(&shared_ray_in_ptr)
+                .arg(&mut self.d_nvc_sh_rgb_cv)
+                .arg(&mut self.d_nvc_sh_meta)
+                .arg(&mut self.d_nvc_counts)
+                .arg(&nvc_mode_i)
+                .arg(&nvc_p_uni_f)
+                .arg(&s_sh);
+            b.launch(grid)?;
+        }
+        let cnts = st.clone_dtoh(&self.d_nvc_counts)?;
+        let traced = cnts[2].max(0) as u32;
+        self.last_nvc_sh_traced = traced;
+        self.last_nvc_sh_active = cnts[3].max(0) as u32;
+        Ok(traced)
+    }
+
+    /// exp_042 Path B: Train online NVC (BCE + AdamW for MLP modes 2/3, EMA update for HashOnly mode 6).
+    pub fn run_nvc_train_step(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        nvc_mode: usize,
+    ) -> Result<(), DriverError> {
+        if !(nvc_mode == 2 || nvc_mode == 3 || nvc_mode == 6) {
+            return Ok(());
+        }
+        let st = &eng.stream;
+        let cnts = st.clone_dtoh(&self.d_nvc_counts)?;
+        let n_tr = (cnts[4].max(0) as usize).min(NVC_TRAIN_CAP);
+        if n_tr == 0 {
+            return Ok(());
+        }
+        let cap_i = NVC_TRAIN_CAP as i32;
+        unsafe {
+            if nvc_mode == 6 {
+                let n_ema_i = NVC_EMA_TOTAL as i32;
+                let decay = 0.92f32;
+                let cfg_d = LaunchConfig { grid_dim: (div_ceil(NVC_EMA_TOTAL, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut bd = st.launch_builder(&kernels.fn_nvc_ema_decay);
+                bd.arg(&mut self.d_nvc_ema).arg(&n_ema_i).arg(&decay);
+                bd.launch(cfg_d)?;
+                let cfg_u = LaunchConfig { grid_dim: (div_ceil(n_tr, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut bu = st.launch_builder(&kernels.fn_nvc_ema_update);
+                bu.arg(&self.d_world_box).arg(&self.d_nvc_train_rec).arg(&self.d_nvc_counts).arg(&mut self.d_nvc_ema).arg(&cap_i);
+                bu.launch(cfg_u)?;
+            } else {
+                let cfg_b = LaunchConfig { grid_dim: (div_ceil(n_tr, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut bb = st.launch_builder(&kernels.fn_nvc_train_bce);
+                bb.arg(&self.d_nvc_params)
+                    .arg(&self.d_world_box)
+                    .arg(&self.d_nvc_train_rec)
+                    .arg(&self.d_nvc_counts)
+                    .arg(&mut self.d_nvc_grads)
+                    .arg(&cap_i);
+                bb.launch(cfg_b)?;
+                self.nvc_adam_step += 1;
+                let t = self.nvc_adam_step as f32;
+                let bc1_inv = 1.0f32 / (1.0f32 - 0.9f32.powf(t)).max(1e-4);
+                let bc2_inv = 1.0f32 / (1.0f32 - 0.99f32.powf(t)).max(1e-4);
+                let n_p_i = NVC_TOTAL_PARAMS as i32;
+                let lr = 0.015f32;
+                let cfg_a = LaunchConfig { grid_dim: (div_ceil(NVC_TOTAL_PARAMS, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut ba = st.launch_builder(&kernels.fn_nvc_adamw_step);
+                ba.arg(&mut self.d_nvc_params)
+                    .arg(&mut self.d_nvc_grads)
+                    .arg(&mut self.d_nvc_m)
+                    .arg(&mut self.d_nvc_v)
+                    .arg(&n_p_i).arg(&lr).arg(&bc1_inv).arg(&bc2_inv);
+                ba.launch(cfg_a)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn hwrt_mb3_finalize_and_composite(
         &mut self,
         eng: &CudaEngine,
@@ -6856,6 +7105,7 @@ impl CudaAaaGiWorkspace {
         seed: u64,
         cv_n: u32,
         n_sh: u32,
+        shared_ray_in_ptr: u64,
         shared_hit_out_ptr: u64,
         ext_rgba8_dev_ptr: u64,
         readback_hdr: bool,
@@ -6879,9 +7129,24 @@ impl CudaAaaGiWorkspace {
             if n_sh > 0 {
                 let n_sh_i = n_sh as i32;
                 let grid_sh = LaunchConfig { grid_dim: (div_ceil(n_sh as usize, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-                let mut ba = st.launch_builder(&kernels.fn_v5_mb3_accum_shadow);
-                ba.arg(&shared_hit_out_ptr).arg(&self.d_mb3_sh_rgb_cv).arg(&mut self.d_mb3_l_known).arg(&n_sh_i);
-                ba.launch(grid_sh)?;
+                if cfg.nvc_mode >= 3 {
+                    let nvc_mode_i = cfg.nvc_mode as i32;
+                    let frame_hash_u = ((self.frame_idx as u32).wrapping_mul(0x517CC1B7)) ^ (seed as u32);
+                    let mut ba = st.launch_builder(&kernels.fn_v5_mb3_accum_shadow_nvc);
+                    ba.arg(&shared_ray_in_ptr)
+                        .arg(&shared_hit_out_ptr)
+                        .arg(&self.d_nvc_sh_rgb_cv)
+                        .arg(&self.d_nvc_sh_meta)
+                        .arg(&mut self.d_mb3_l_known)
+                        .arg(&mut self.d_nvc_train_rec)
+                        .arg(&mut self.d_nvc_counts)
+                        .arg(&n_sh_i).arg(&nvc_mode_i).arg(&frame_hash_u);
+                    ba.launch(grid_sh)?;
+                } else {
+                    let mut ba = st.launch_builder(&kernels.fn_v5_mb3_accum_shadow);
+                    ba.arg(&shared_hit_out_ptr).arg(&self.d_mb3_sh_rgb_cv).arg(&mut self.d_mb3_l_known).arg(&n_sh_i);
+                    ba.launch(grid_sh)?;
+                }
             }
             if prof_sub { ev_as_e = Some(st.record_event(timing_flag)?); }
             if cv_n > 0 {

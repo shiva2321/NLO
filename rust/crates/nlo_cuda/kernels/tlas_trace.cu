@@ -3,6 +3,7 @@
 // Split-Lobe Half-Res Checkerboard Glossy GI, and Unbiased Multi-Bounce Pure MC Reference.
 
 #include <cuda_fp16.h>
+#include "hash_nvc_common.cuh"
 
 #define FLT_BIG 1e20f
 #define MAX_TRAIN_DEPTH 3
@@ -8282,6 +8283,461 @@ extern "C" __global__ void tlas_psr_shade_kernel(
     g_diff_alb[pix] = make_float4(mat.alb.x * wt.x, mat.alb.y * wt.y, mat.alb.z * wt.z, 1.0f - mat.spec_frac);
     g_spec_alb[pix] = make_float4(mat.spec_alb.x * wt.x, mat.spec_alb.y * wt.y, mat.spec_alb.z * wt.z, mat.spec_frac);
     g_mat_id[pix] = ((h.inst_id & 0x7FFFU) << 16) | (h.mat_id & 0xFFFFU) | 0x80000000U;
+}
+
+// ---- exp_042 Path B: Online Neural Visibility Cache (NVC) Compacted Shadow Kernels ----
+// nvc_mode: 1=CompactRS, 2=NVC_RS, 3=NVC_Both, 4=UniformSkip, 5=Untrained, 6=HashOnly.
+// nvc_counts[6]: [0]=rs_traced, [1]=rs_active, [2]=sh_traced, [3]=sh_active, [4]=train_cnt, [5]=reserved.
+
+extern "C" __global__ void tlas_restir_spatial_emit_rays_nvc_kernel(
+    const float* __restrict__ emissives, int num_emit,
+    const float* __restrict__ env,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    const unsigned int* __restrict__ g_mat_id,
+    const float4* __restrict__ res_a_mid,
+    const float4* __restrict__ res_b_mid,
+    float4* __restrict__ res_a_out,
+    float4* __restrict__ res_b_out,
+    float4* __restrict__ shared_ray_in,
+    const float* __restrict__ nvc_params,
+    const float2* __restrict__ nvc_ema,
+    const float* __restrict__ world_box,
+    float4* __restrict__ nvc_rs_meta,
+    int* __restrict__ nvc_counts,
+    float cx, float cy, float cz,
+    int W, int H, int use_restir, unsigned long long seed,
+    int gi_mode, int has_godrays, int nvc_mode, float nvc_p_uni
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    if (has_godrays) {
+        shared_ray_in[pix * 2 + 1] = make_float4(0.0f, 1.0f, 0.0f, -1.0f);
+        shared_ray_in[(total + pix) * 2 + 1] = make_float4(0.0f, 1.0f, 0.0f, -1.0f);
+        shared_ray_in[(2 * total + pix) * 2 + 1] = make_float4(0.0f, 1.0f, 0.0f, -1.0f);
+    }
+
+    float4 pt = __ldg(&g_pos_t[pix]);
+    if (pt.w < 0.0f) {
+        res_a_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        res_b_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        nvc_rs_meta[pix] = make_float4(0.0f, 1.0f, -1.0f, 0.0f);
+        return;
+    }
+
+    unsigned long long rng;
+    pcg_init(seed, (unsigned long long)pix + 7919ULL, &rng);
+
+    f3 pos = mk3(pt.x, pt.y, pt.z);
+    float4 nr = __ldg(&g_norm_r[pix]);
+    f3 norm = mk3(nr.x, nr.y, nr.z);
+    float rough = nr.w;
+    f3 wo = norm3(sub3(mk3(cx, cy, cz), pos));
+    float4 da = __ldg(&g_diff_alb[pix]), sa = __ldg(&g_spec_alb[pix]);
+    f3 alb = mk3(da.x, da.y, da.z), spec_alb = mk3(sa.x, sa.y, sa.z);
+    float sf = sa.w;
+    unsigned int mid_full = __ldg(&g_mat_id[pix]);
+
+    float4 ca = __ldg(&res_a_mid[pix]), cb = __ldg(&res_b_mid[pix]);
+    unsigned int r_code = __float_as_uint(ca.x);
+    float r_u = ca.y, r_v = ca.z, r_W = ca.w;
+    float r_phat = cb.x, r_M = cb.y;
+    float w_sum = r_phat * r_W * r_M;
+    bool from_neighbor = (cb.w > 0.5f);
+
+    int x = pix % W, y = pix / W;
+    const bool is_new = (gi_mode == 7 || gi_mode == 9 || gi_mode == 10 || gi_mode == 11 || gi_mode == 17 || gi_mode == 18 || gi_mode == 19);
+    const float rad_sp = is_new ? 9.0f : 10.0f;
+    const float rz_max = is_new ? 0.05f : 0.06f;
+    if (use_restir == 1 || use_restir == 3) {
+        int sp_iters = is_new ? 4 : 3;
+        for (int k = 0; k < sp_iters; ++k) {
+            float ang = 6.283185307f * rng_f32(&rng);
+            float rr = rad_sp * sqrtf(rng_f32(&rng));
+            float sa_ang, ca_ang;
+            __sincosf(ang, &sa_ang, &ca_ang);
+            int qx = x + (int)llroundf(rr * ca_ang);
+            int qy = y + (int)llroundf(rr * sa_ang);
+            if (qx < 0 || qx >= W || qy < 0 || qy >= H) continue;
+            int qpix = qy * W + qx;
+            float4 pt_q = __ldg(&g_pos_t[qpix]);
+            if (pt_q.w < 0.0f || __ldg(&g_mat_id[qpix]) != mid_full) continue;
+            float4 nr_q = __ldg(&g_norm_r[qpix]);
+            if (dot3(norm, mk3(nr_q.x, nr_q.y, nr_q.z)) < 0.88f) continue;
+            if (fabsf(pt.w - pt_q.w) / fmaxf(pt.w, 0.25f) > rz_max) continue;
+
+            float4 na = __ldg(&res_a_mid[qpix]), nb = __ldg(&res_b_mid[qpix]);
+            unsigned int n_code = __float_as_uint(na.x);
+            float nW = na.w, nM = fminf(nb.y, 16.0f);
+            if (nM <= 0.0f) continue;
+            r_M += nM;
+            if (nW <= 0.0f || n_code == 0U) continue;
+            int lt = (int)(n_code >> 24), tid = (int)(n_code & 0x00FFFFFFU);
+            f3 rd_c, rs_c, wi; float dist, apdf;
+            eval_light_candidate_split(pos, norm, wo, alb, spec_alb, rough, sf, lt, tid, na.y, na.z, emissives, num_emit, env, &rd_c, &rs_c, &wi, &dist, &apdf);
+            float ph_here = lum3(add3(rd_c, rs_c));
+            float wn = ph_here * nW * nM;
+            w_sum += wn;
+            if (w_sum > 0.0f && rng_f32(&rng) * w_sum < wn) {
+                r_code = n_code; r_u = na.y; r_v = na.z; r_phat = ph_here;
+                from_neighbor = true;
+            }
+        }
+    }
+
+    float W_fin = (r_phat > 1e-8f && r_M > 0.0f) ? (w_sum / (r_phat * r_M)) : 0.0f;
+    float4 meta = make_float4(0.0f, 1.0f, -1.0f, 0.0f);
+    if (W_fin > 0.0f && r_code != 0U && from_neighbor) {
+        int lt = (int)(r_code >> 24), tid = (int)(r_code & 0x00FFFFFFU);
+        f3 rd_c, rs_c, wi; float dist, apdf;
+        eval_light_candidate_split(pos, norm, wo, alb, spec_alb, rough, sf, lt, tid, r_u, r_v, emissives, num_emit, env, &rd_c, &rs_c, &wi, &dist, &apdf);
+        f3 orig = add3(pos, mul3(norm, 4e-4f));
+        float tmax = (lt == 2) ? FLT_BIG : (dist - 6e-4f);
+        if (tmax > 2e-4f) {
+            atomicAdd(&nvc_counts[1], 1);
+            float v_hat = 0.0f;
+            float p_keep = 1.0f;
+            float q_dist = (lt == 2) ? 50.0f : dist;
+            if (nvc_mode == 2 || nvc_mode == 3 || nvc_mode == 5) {
+                v_hat = nvc_predict_mlp(nvc_params, world_box, orig.x, orig.y, orig.z, wi.x, wi.y, wi.z, q_dist);
+                p_keep = nvc_keep_prob(v_hat, NVC_P_MIN);
+            } else if (nvc_mode == 4) {
+                v_hat = 0.0f;
+                p_keep = fminf(fmaxf(nvc_p_uni, 0.05f), 1.0f);
+            } else if (nvc_mode == 6) {
+                v_hat = nvc_predict_hash_only(nvc_ema, world_box, orig.x, orig.y, orig.z, wi.x, wi.y, wi.z, q_dist);
+                p_keep = nvc_keep_prob(v_hat, NVC_P_MIN);
+            }
+            bool do_trace = (nvc_mode == 1) || (rng_f32(&rng) < p_keep);
+            if (do_trace) {
+                int slot = has_godrays ? pix : atomicAdd(&nvc_counts[0], 1);
+                if (has_godrays) atomicAdd(&nvc_counts[0], 1);
+                shared_ray_in[slot * 2 + 0] = make_float4(orig.x, orig.y, orig.z, 1e-4f);
+                shared_ray_in[slot * 2 + 1] = make_float4(wi.x, wi.y, wi.z, tmax);
+                meta = make_float4(v_hat, p_keep, __int_as_float(slot), 1.0f);
+            } else {
+                meta = make_float4(v_hat, p_keep, __int_as_float(-1), 1.0f);
+            }
+        }
+    }
+    nvc_rs_meta[pix] = meta;
+
+    float s0_t = -1.0f, s1_t = -1.0f;
+    if (has_godrays) {
+        float fog_t = env[7];
+        float sun_sum = env[4] + env[5] + env[6];
+        float t_max = fminf(pt.w, 28.0f);
+        if (fog_t > 1e-4f && sun_sum > 1e-4f && t_max > 0.05f) {
+            float dt = t_max * 0.5f;
+            f3 cam_o = mk3(cx, cy, cz);
+            f3 ray_d = mul3(wo, -1.0f);
+            f3 sdir = mk3(env[0], env[1], env[2]);
+            s0_t = rng_f32(&rng) * dt;
+            s1_t = (1.0f + rng_f32(&rng)) * dt;
+            f3 p0 = add3(cam_o, mul3(ray_d, s0_t));
+            f3 p1 = add3(cam_o, mul3(ray_d, s1_t));
+            shared_ray_in[(total + pix) * 2 + 0] = make_float4(p0.x, p0.y, p0.z, 1e-4f);
+            shared_ray_in[(total + pix) * 2 + 1] = make_float4(sdir.x, sdir.y, sdir.z, FLT_BIG);
+            shared_ray_in[(2 * total + pix) * 2 + 0] = make_float4(p1.x, p1.y, p1.z, 1e-4f);
+            shared_ray_in[(2 * total + pix) * 2 + 1] = make_float4(sdir.x, sdir.y, sdir.z, FLT_BIG);
+        }
+    }
+
+    res_a_out[pix] = make_float4(__uint_as_float(r_code), r_u, r_v, W_fin);
+    res_b_out[pix] = make_float4(r_phat, fminf(r_M, 20.0f), s0_t, s1_t);
+}
+
+extern "C" __global__ void tlas_restir_spatial_finish_nvc_kernel(
+    const float4* __restrict__ shared_hit_out,
+    const float4* __restrict__ nvc_rs_meta,
+    float4* __restrict__ nvc_train_rec,
+    int* __restrict__ nvc_counts,
+    const float* __restrict__ emissives, int num_emit,
+    const float* __restrict__ env,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    float4* __restrict__ res_a_out,
+    float4* __restrict__ res_b_out,
+    float4* __restrict__ diff_irrad_out,
+    float4* __restrict__ spec_irrad_out,
+    const float4* __restrict__ sun_vis_in,
+    float4* __restrict__ direct_diff_out,
+    float4* __restrict__ vol_shaft_out,
+    float cx, float cy, float cz,
+    int W, int H, int dual_lobe, int gi_mode, int nvc_mode, unsigned int frame_hash
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    float4 pt = g_pos_t[pix];
+    if (pt.w < 0.0f) {
+        diff_irrad_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        spec_irrad_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (direct_diff_out != nullptr) direct_diff_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (vol_shaft_out != nullptr) vol_shaft_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    f3 pos = mk3(pt.x, pt.y, pt.z);
+    float4 nr = g_norm_r[pix];
+    f3 norm = mk3(nr.x, nr.y, nr.z);
+    float rough = nr.w;
+    f3 wo = norm3(sub3(mk3(cx, cy, cz), pos));
+    float4 da = g_diff_alb[pix], sa = g_spec_alb[pix];
+    f3 alb = mk3(da.x, da.y, da.z), spec_alb = mk3(sa.x, sa.y, sa.z);
+    float sf = sa.w;
+
+    float4 ca = res_a_out[pix], cb = res_b_out[pix];
+    unsigned int r_code = __float_as_uint(ca.x);
+    float r_u = ca.y, r_v = ca.z, W_fin = ca.w;
+    float s0_t = cb.z, s1_t = cb.w;
+
+    f3 direct_diff = mk3(0.0f, 0.0f, 0.0f);
+    f3 direct_spec = mk3(0.0f, 0.0f, 0.0f);
+
+    if (W_fin > 0.0f && r_code != 0U) {
+        float4 meta = nvc_rs_meta[pix];
+        float v_est = 1.0f;
+        int lt = (int)(r_code >> 24), tid = (int)(r_code & 0x00FFFFFFU);
+        f3 rd_c, rs_c, wi; float dist, apdf;
+        eval_light_candidate_split(pos, norm, wo, alb, spec_alb, rough, sf, lt, tid, r_u, r_v, emissives, num_emit, env, &rd_c, &rs_c, &wi, &dist, &apdf);
+
+        if (meta.w > 0.5f) {
+            float v_hat = meta.x;
+            float p_keep = fmaxf(meta.y, 0.05f);
+            int slot = __float_as_int(meta.z);
+            if (slot >= 0) {
+                unsigned int occ = __float_as_uint(shared_hit_out[slot * 2 + 1].y);
+                float v_ray = (occ == 0U) ? 1.0f : 0.0f;
+                v_est = (nvc_mode == 1) ? v_ray : (v_hat + (v_ray - v_hat) / p_keep);
+                // Keep v_est unbiased for current-frame direct shading, but drop occluded candidates
+                // from ReSTIR's temporal reservoir so occluded lights don't inflate next-frame rs_active.
+                if (v_ray == 0.0f) {
+                    res_a_out[pix].w = 0.0f;
+                }
+                // Uniform strided reservoir push into online NVC training buffer
+                if ((nvc_mode == 2 || nvc_mode == 3 || nvc_mode == 6) && (((unsigned int)pix * 2654435761U ^ frame_hash) & 63U) == 0U) {
+                    int ti = atomicAdd(&nvc_counts[4], 1);
+                    if (ti < NVC_TRAIN_CAP) {
+                        f3 orig = add3(pos, mul3(norm, 4e-4f));
+                        float q_dist = (lt == 2) ? 50.0f : dist;
+                        nvc_train_rec[ti * 2 + 0] = make_float4(orig.x, orig.y, orig.z, q_dist);
+                        nvc_train_rec[ti * 2 + 1] = make_float4(wi.x, wi.y, wi.z, v_ray);
+                    }
+                }
+            } else {
+                v_est = v_hat;
+            }
+        }
+
+        if (v_est == 0.0f) {
+            W_fin = 0.0f;
+            res_a_out[pix].w = 0.0f;
+        } else {
+            float fog_t = env[7];
+            float t_med = (fog_t > 1e-6f && dist < 1e5f) ? expf(-fog_t * dist) : 1.0f;
+            float t_cam = (fog_t > 1e-6f) ? expf(-fog_t * pt.w) : 1.0f;
+            float sc = W_fin * v_est * t_med * t_cam;
+            bool do_mis_d = (gi_mode >= 7 && gi_mode <= 11) || gi_mode == 17 || gi_mode == 18 || gi_mode == 19;
+            bool has_sun = (env[4] + env[5] + env[6]) > 1e-4f;
+            float p_sun = (has_sun && sun_vis_in == nullptr) ? (num_emit > 0 ? 0.35f : 1.0f) : 0.0f;
+            float p_mix = (lt == 2) ? (fmaxf(p_sun, 1e-4f) * apdf) : (fmaxf(1.0f - p_sun, 1e-4f) * apdf);
+            float w_mis_d = 1.0f;
+            if (do_mis_d) {
+                float pdf_d_mis = fmaxf(dot3(norm, wi), 0.0f) * 0.318309886f;
+                w_mis_d = (p_mix * p_mix) / fmaxf(p_mix * p_mix + pdf_d_mis * pdf_d_mis, 1e-12f);
+            }
+            direct_diff = mul3(rd_c, sc * w_mis_d);
+            float w_mis_s = 1.0f;
+            bool do_spec_mis = (gi_mode == 7 || gi_mode == 8 || gi_mode == 9 || gi_mode == 10 || gi_mode == 11 || gi_mode == 16 || gi_mode == 17 || gi_mode == 18 || gi_mode == 19)
+                ? (sf > 0.04f && rough < 0.72f)
+                : ((gi_mode == 2 || gi_mode == 4 || gi_mode == 5 || gi_mode == 6) && sf > 0.15f && rough < 0.48f);
+            if (do_spec_mis) {
+                f3 h = norm3(add3(wo, wi));
+                float ndoth = fmaxf(dot3(norm, h), 0.0f);
+                float wodoth = fmaxf(dot3(wo, h), 1e-4f);
+                float alpha = fminf(fmaxf(rough * rough, __ldg(&g_ggx_alpha_min)), 1.0f);
+                float pdf_sp = (ggx_d_f(ndoth, alpha * alpha) * ndoth) / fmaxf(4.0f * wodoth, 1e-6f);
+                w_mis_s = (p_mix * p_mix) / fmaxf(p_mix * p_mix + pdf_sp * pdf_sp, 1e-12f);
+            }
+            direct_spec = mul3(rs_c, sc * w_mis_s);
+        }
+    }
+
+    float sun_blk = 0.0f;
+    if (sun_vis_in != nullptr && (env[4] + env[5] + env[6]) > 1e-4f) {
+        float4 sv = sun_vis_in[pix];
+        sun_blk = fmaxf(sv.y, 0.0f);
+        float sun_vis = fminf(fmaxf(sv.x, 0.0f), 1.0f);
+        if (sun_vis > 0.005f) {
+            f3 rd_s, rs_s, wi_s; float d_s, ap_s;
+            eval_light_candidate_split(pos, norm, wo, alb, spec_alb, rough, sf, 2, 0, sv.z, sv.w, emissives, num_emit, env, &rd_s, &rs_s, &wi_s, &d_s, &ap_s);
+            float fog_t = env[7];
+            float t_cam = (fog_t > 1e-6f) ? expf(-fog_t * pt.w) : 1.0f;
+            float inv_p = (t_cam * sun_vis) / fmaxf(ap_s, 1e-4f);
+            bool do_mis_d_s = (gi_mode >= 7 && gi_mode <= 11) || gi_mode == 17 || gi_mode == 18 || gi_mode == 19;
+            float w_mis_ds = 1.0f;
+            if (do_mis_d_s) {
+                float pdf_d_s = fmaxf(dot3(norm, wi_s), 0.0f) * 0.318309886f;
+                w_mis_ds = (ap_s * ap_s) / fmaxf(ap_s * ap_s + pdf_d_s * pdf_d_s, 1e-12f);
+            }
+            direct_diff = add3(direct_diff, mul3(rd_s, inv_p * w_mis_ds));
+            float w_mis_s = 1.0f;
+            bool do_spec_mis_s = (gi_mode == 7 || gi_mode == 8 || gi_mode == 9 || gi_mode == 10 || gi_mode == 11 || gi_mode == 16 || gi_mode == 17 || gi_mode == 18 || gi_mode == 19) ? (sf > 0.04f && rough < 0.72f) : (sf > 0.15f && rough < 0.48f);
+            if (do_spec_mis_s) {
+                f3 h = norm3(add3(wo, wi_s));
+                float ndoth = fmaxf(dot3(norm, h), 0.0f);
+                float wodoth = fmaxf(dot3(wo, h), 1e-4f);
+                float alpha = fminf(fmaxf(rough * rough, __ldg(&g_ggx_alpha_min)), 1.0f);
+                float pdf_sp = (ggx_d_f(ndoth, alpha * alpha) * ndoth) / fmaxf(4.0f * wodoth, 1e-6f);
+                w_mis_s = (ap_s * ap_s) / fmaxf(ap_s * ap_s + pdf_sp * pdf_sp, 1e-12f);
+            }
+            direct_spec = add3(direct_spec, mul3(rs_s, inv_p * w_mis_s));
+        }
+    }
+
+    f3 godray = mk3(0.0f, 0.0f, 0.0f);
+    if (s0_t >= 0.0f) {
+        float fog_t = env[7];
+        float t_max = fminf(pt.w, 28.0f);
+        float dt = t_max * 0.5f;
+        f3 ray_d = mul3(wo, -1.0f);
+        f3 sdir = mk3(env[0], env[1], env[2]);
+        f3 srad = mk3(env[4], env[5], env[6]);
+        f3 sig_s = mk3(env[15], env[16], env[17]);
+        float g = fminf(fmaxf(env[14], 0.0f), 0.82f);
+        float phase = hg_phase(dot3(ray_d, sdir), g);
+        float sun_sa = 6.283185307f * fmaxf(1.0f - env[3], 1e-5f);
+        float coeff = phase * sun_sa * 4.5f;
+        if (__float_as_uint(shared_hit_out[(total + pix) * 2 + 1].y) == 0U) {
+            float w = expf(-fog_t * s0_t) * dt * coeff;
+            godray.x += w * sig_s.x * srad.x; godray.y += w * sig_s.y * srad.y; godray.z += w * sig_s.z * srad.z;
+        }
+        if (__float_as_uint(shared_hit_out[(2 * total + pix) * 2 + 1].y) == 0U) {
+            float w = expf(-fog_t * s1_t) * dt * coeff;
+            godray.x += w * sig_s.x * srad.x; godray.y += w * sig_s.y * srad.y; godray.z += w * sig_s.z * srad.z;
+        }
+    }
+    if (vol_shaft_out != nullptr) {
+        vol_shaft_out[pix] = make_float4(godray.x, godray.y, godray.z, 1.0f);
+    } else {
+        direct_diff = add3(direct_diff, godray);
+    }
+    res_b_out[pix].z = 0.0f; res_b_out[pix].w = 0.0f;
+
+    if (dual_lobe) {
+        float wd = 1.0f - sf;
+        float dk0 = fmaxf(alb.x * wd, 0.03f), dk1 = fmaxf(alb.y * wd, 0.03f), dk2 = fmaxf(alb.z * wd, 0.03f);
+        float sk0 = fmaxf(spec_alb.x * sf, 0.03f), sk1 = fmaxf(spec_alb.y * sf, 0.03f), sk2 = fmaxf(spec_alb.z * sf, 0.03f);
+        float dm = (gi_mode == 16) ? 4096.0f : 1e9f;
+        if (direct_diff_out != nullptr) {
+            direct_diff_out[pix] = make_float4(fminf(direct_diff.x / dk0, dm), fminf(direct_diff.y / dk1, dm), fminf(direct_diff.z / dk2, dm), sun_blk);
+            diff_irrad_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+        } else {
+            diff_irrad_out[pix] = make_float4(fminf(direct_diff.x / dk0, dm), fminf(direct_diff.y / dk1, dm), fminf(direct_diff.z / dk2, dm), 1.0f);
+        }
+        spec_irrad_out[pix] = make_float4(fminf(direct_spec.x / sk0, dm), fminf(direct_spec.y / sk1, dm), fminf(direct_spec.z / sk2, dm), 1.0f);
+    } else {
+        f3 eff = eff_albedo_pbr(alb, spec_alb, sf);
+        f3 tot = add3(direct_diff, direct_spec);
+        diff_irrad_out[pix] = make_float4(tot.x / eff.x, tot.y / eff.y, tot.z / eff.z, 1.0f);
+        spec_irrad_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+extern "C" __global__ void tlas_v5_mb3_filter_sh_nvc_kernel(
+    const float4* __restrict__ mb3_sh_ray_in,
+    const float4* __restrict__ mb3_sh_rgb_cv_in,
+    int n_sh,
+    const float* __restrict__ nvc_params,
+    const float2* __restrict__ nvc_ema,
+    const float* __restrict__ world_box,
+    float4* __restrict__ mb3_l_known,
+    float4* __restrict__ shared_ray_out,
+    float4* __restrict__ nvc_sh_rgb_cv_out,
+    float2* __restrict__ nvc_sh_meta_out,
+    int* __restrict__ nvc_counts,
+    int nvc_mode, float nvc_p_uni, unsigned long long seed
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_sh) return;
+    atomicAdd(&nvc_counts[3], 1);
+
+    float4 r0 = __ldg(&mb3_sh_ray_in[i * 2 + 0]);
+    float4 r1 = __ldg(&mb3_sh_ray_in[i * 2 + 1]);
+    float4 rc = __ldg(&mb3_sh_rgb_cv_in[i]);
+    float q_dist = fminf(r1.w, 50.0f);
+
+    float v_hat = 0.0f;
+    float p_keep = 1.0f;
+    if (nvc_mode == 3 || nvc_mode == 5) {
+        v_hat = nvc_predict_mlp(nvc_params, world_box, r0.x, r0.y, r0.z, r1.x, r1.y, r1.z, q_dist);
+        p_keep = nvc_keep_prob(v_hat, NVC_P_MIN);
+    } else if (nvc_mode == 4) {
+        v_hat = 0.0f;
+        p_keep = fminf(fmaxf(nvc_p_uni, 0.05f), 1.0f);
+    } else if (nvc_mode == 6) {
+        v_hat = nvc_predict_hash_only(nvc_ema, world_box, r0.x, r0.y, r0.z, r1.x, r1.y, r1.z, q_dist);
+        p_keep = nvc_keep_prob(v_hat, NVC_P_MIN);
+    }
+
+    unsigned long long rng;
+    pcg_init(seed ^ 0xA17C93F1ULL, (unsigned long long)i + 53ULL, &rng);
+    if (rng_f32(&rng) < p_keep) {
+        int slot = atomicAdd(&nvc_counts[2], 1);
+        shared_ray_out[slot * 2 + 0] = r0;
+        shared_ray_out[slot * 2 + 1] = r1;
+        nvc_sh_rgb_cv_out[slot] = rc;
+        nvc_sh_meta_out[slot] = make_float2(v_hat, p_keep);
+    } else if (v_hat != 0.0f) {
+        int cv_idx = __float_as_int(rc.w);
+        atomicAdd(&mb3_l_known[cv_idx].x, rc.x * v_hat);
+        atomicAdd(&mb3_l_known[cv_idx].y, rc.y * v_hat);
+        atomicAdd(&mb3_l_known[cv_idx].z, rc.z * v_hat);
+    }
+}
+
+extern "C" __global__ void tlas_v5_mb3_accum_shadow_nvc_kernel(
+    const float4* __restrict__ shared_ray_in,
+    const float4* __restrict__ shared_hit_out,
+    const float4* __restrict__ nvc_sh_rgb_cv_in,
+    const float2* __restrict__ nvc_sh_meta_in,
+    float4* __restrict__ mb3_l_known,
+    float4* __restrict__ nvc_train_rec,
+    int* __restrict__ nvc_counts,
+    int n_sh_traced, int nvc_mode, unsigned int frame_hash
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_sh_traced) return;
+    unsigned int occ = __float_as_uint(shared_hit_out[i * 2 + 1].y);
+    float v_ray = (occ == 0U) ? 1.0f : 0.0f;
+    float2 mp = __ldg(&nvc_sh_meta_in[i]);
+    float v_hat = mp.x;
+    float p_keep = fmaxf(mp.y, 0.05f);
+    float v_est = v_hat + (v_ray - v_hat) / p_keep;
+
+    float4 rc = __ldg(&nvc_sh_rgb_cv_in[i]);
+    int cv_idx = __float_as_int(rc.w);
+    atomicAdd(&mb3_l_known[cv_idx].x, rc.x * v_est);
+    atomicAdd(&mb3_l_known[cv_idx].y, rc.y * v_est);
+    atomicAdd(&mb3_l_known[cv_idx].z, rc.z * v_est);
+
+    if ((nvc_mode == 3 || nvc_mode == 6) && (((unsigned int)i * 2654435761U ^ frame_hash) & 127U) == 0U) {
+        int ti = atomicAdd(&nvc_counts[4], 1);
+        if (ti < NVC_TRAIN_CAP) {
+            float4 r0 = __ldg(&shared_ray_in[i * 2 + 0]);
+            float4 r1 = __ldg(&shared_ray_in[i * 2 + 1]);
+            nvc_train_rec[ti * 2 + 0] = make_float4(r0.x, r0.y, r0.z, fminf(r1.w, 50.0f));
+            nvc_train_rec[ti * 2 + 1] = make_float4(r1.x, r1.y, r1.z, v_ray);
+        }
+    }
 }
 
 

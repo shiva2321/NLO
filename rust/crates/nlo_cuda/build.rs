@@ -76,9 +76,13 @@ fn main() {
         "online_kpn_reblur",
         "kpcn_wmma",
         "nedo_flux",
+        "hash_nvc",
     ] {
         let cu_path = PathBuf::from("kernels").join(format!("{name}.cu"));
         println!("cargo:rerun-if-changed={}", cu_path.display());
+        if name == "tlas_trace" || name == "hash_nvc" {
+            println!("cargo:rerun-if-changed=kernels/hash_nvc_common.cuh");
+        }
 
         let cubin_path = out_dir.join(format!("{name}.cubin"));
         if let (Ok(cu_m), Ok(cb_m)) = (std::fs::metadata(&cu_path), std::fs::metadata(&cubin_path)) {

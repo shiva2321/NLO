@@ -1311,9 +1311,17 @@ impl VkCudaHybridGiEngine {
         let d_rs_emit = t_rs.elapsed().as_secs_f64() * 1000.0;
         let t_rs_vk = Instant::now();
         if cfg.use_restir || self.has_godrays {
-            let sp_rays = if self.has_godrays { total * 3 } else { total };
-            unsafe {
-                self.dispatch_hwrt(cam_push_wf(cam, w, h, 0.0, 0.0, 2, sp_rays))?;
+            let sp_rays = if self.has_godrays {
+                total * 3
+            } else if cfg.nvc_mode != 0 {
+                self.cu_ws.last_nvc_rs_traced
+            } else {
+                total
+            };
+            if sp_rays > 0 {
+                unsafe {
+                    self.dispatch_hwrt(cam_push_wf(cam, w, h, 0.0, 0.0, 2, sp_rays))?;
+                }
             }
         }
         let d_rs_vk = t_rs_vk.elapsed().as_secs_f64() * 1000.0;
@@ -1387,28 +1395,58 @@ impl VkCudaHybridGiEngine {
                     sh_n = sh_n3;
                 }
             }
+            let mut sh_n_disp = sh_n;
             if sh_n > 0 {
                 let ts = Instant::now();
-                self.cu_ws
-                    .hwrt_mb3_copy_sh_rays(&self.cu_eng, &self.cu_kernels, ray_ptr, sh_n)
-                    .map_err(|e| format!("hwrt_mb3_copy_sh: {e:?}"))?;
-                unsafe { self.dispatch_hwrt(cam_push_wf(cam, w, h, 0.0, 0.0, 2, sh_n))?; }
+                if cfg.nvc_mode >= 3 {
+                    sh_n_disp = self
+                        .cu_ws
+                        .hwrt_mb3_filter_sh_nvc(&self.cu_eng, &self.cu_kernels, cfg, seed, ray_ptr, sh_n)
+                        .map_err(|e| format!("hwrt_mb3_filter_sh_nvc: {e:?}"))?;
+                } else {
+                    self.cu_ws
+                        .hwrt_mb3_copy_sh_rays(&self.cu_eng, &self.cu_kernels, ray_ptr, sh_n)
+                        .map_err(|e| format!("hwrt_mb3_copy_sh: {e:?}"))?;
+                }
+                if sh_n_disp > 0 {
+                    unsafe { self.dispatch_hwrt(cam_push_wf(cam, w, h, 0.0, 0.0, 2, sh_n_disp))?; }
+                }
                 d_mb_sh = ts.elapsed().as_secs_f64() * 1000.0;
             }
             let mb3_ms = if prof { t_mb3.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
             let (hdr, ev_fin_ms, svgf_ms, sk, tr, dsk, dtr, ssk, str_) = self
                 .cu_ws
                 .hwrt_mb3_finalize_and_composite(
-                    &self.cu_eng, &self.cu_kernels, cam, cfg, seed, cv_n, sh_n, hit_ptr, rgba_ptr, readback_hdr,
+                    &self.cu_eng, &self.cu_kernels, cam, cfg, seed, cv_n, sh_n_disp, ray_ptr, hit_ptr, rgba_ptr, readback_hdr,
                 )
                 .map_err(|e| format!("hwrt_mb3_finalize_and_composite: {e:?}"))?;
+            let t_nvc_tr = Instant::now();
+            let nvc_train_ms = if cfg.nvc_mode == 2 || cfg.nvc_mode == 3 || cfg.nvc_mode == 6 {
+                self.cu_ws
+                    .run_nvc_train_step(&self.cu_eng, &self.cu_kernels, cfg.nvc_mode)
+                    .map_err(|e| format!("run_nvc_train_step: {e:?}"))?;
+                if prof {
+                    self.cu_eng.stream.synchronize().map_err(|e| format!("nvc sync: {e:?}"))?;
+                    t_nvc_tr.elapsed().as_secs_f64() * 1000.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            if prof && nvc_train_ms > 0.0 {
+                // Keep nvc_train_ms inside gpu_only_ms without counting readback_hdr PCIe copy!
+                if let Some(prev) = self.cu_ws.last_gpu_end {
+                    self.cu_ws.last_gpu_end = Some(prev + std::time::Duration::from_secs_f64(nvc_train_ms / 1000.0));
+                }
+            }
             if prof_sub {
                 eprintln!(
-                    "SUB_FRAME gbuf={:.3} v5_tr={:.3} v5_ev={:.3} 4a={:.3} b1_vk={:.3} mb_b1={:.3}(cv={}) mb_b2={:.3}(n={}) mb_b3={:.3}(n={}) mb_sh={:.3}(n={}) ev_fin={:.3} svgf_raw={:.3} sol={:.3} taa={:.3}",
-                    gbuf_ms, v3_train_ms, v3_eval_ms, d_4a, hwrt_bounce_ms, d_mb_b1, cv_n, d_mb_b2, b2_n, d_mb_b3, b3_n_log, d_mb_sh, sh_n, ev_fin_ms, svgf_ms, self.cu_ws.last_solver_ms, self.cu_ws.last_taa_ms
+                    "SUB_FRAME gbuf={:.3} v5_tr={:.3} v5_ev={:.3} 4a={:.3} b1_vk={:.3} mb_b1={:.3}(cv={}) mb_b2={:.3}(n={}) mb_b3={:.3}(n={}) mb_sh={:.3}(n={}/{}) nvc_tr={:.3} ev_fin={:.3} svgf_raw={:.3} sol={:.3} taa={:.3}",
+                    gbuf_ms, v3_train_ms, v3_eval_ms, d_4a, hwrt_bounce_ms, d_mb_b1, cv_n, d_mb_b2, b2_n, d_mb_b3, b3_n_log, d_mb_sh, sh_n_disp, sh_n, nvc_train_ms, ev_fin_ms, svgf_ms, self.cu_ws.last_solver_ms, self.cu_ws.last_taa_ms
                 );
             }
-            (hdr, mb3_ms + ev_fin_ms, svgf_ms, sk, tr, dsk, dtr, ssk, str_)
+            (hdr, mb3_ms + ev_fin_ms + nvc_train_ms, svgf_ms, sk, tr, dsk, dtr, ssk, str_)
         } else {
             self.cu_ws
                 .hwrt_finish_spec_and_composite(
@@ -1451,6 +1489,10 @@ impl VkCudaHybridGiEngine {
             diffuse_rays_traced: diff_tr,
             shad_rays_skipped: shad_sk,
             shad_rays_traced: shad_tr,
+            nvc_rs_traced: self.cu_ws.last_nvc_rs_traced,
+            nvc_rs_active: self.cu_ws.last_nvc_rs_active,
+            nvc_sh_traced: self.cu_ws.last_nvc_sh_traced,
+            nvc_sh_active: self.cu_ws.last_nvc_sh_active,
         })
     }
 }
