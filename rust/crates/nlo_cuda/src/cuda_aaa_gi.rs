@@ -396,6 +396,9 @@ pub struct CudaAaaGiKernels {
     fn_v4_direct_recon: CudaFunction,
     // EXP_022: N-BSRF 5.0 Neural-First (Demodulated 48-wide WMMA + Online Folded-vMF Guiding + Sun-Gated Head 2 + Mirror-into-Mirror)
     fn_collect_train_v5: CudaFunction,
+    fn_collect_train_v5_bd: CudaFunction,
+    fn_psr_emit: CudaFunction,
+    fn_psr_shade: CudaFunction,
     fn_v5_gi_emit_rays: CudaFunction,
     fn_v5_gi_shade_hits: CudaFunction,
     fn_copy_ray_pair: CudaFunction,
@@ -654,6 +657,9 @@ impl CudaAaaGiKernels {
             fn_v4_fused_recon: mod_svgf.load_function("svgf_v4_fused_recon_kernel")?,
             fn_v4_direct_recon: mod_svgf.load_function("svgf_v4_direct_recon_kernel")?,
             fn_collect_train_v5: mod_tlas.load_function("tlas_collect_v5_train_kernel")?,
+            fn_collect_train_v5_bd: mod_tlas.load_function("tlas_collect_v5_train_bd_kernel")?,
+            fn_psr_emit: mod_tlas.load_function("tlas_psr_emit_kernel")?,
+            fn_psr_shade: mod_tlas.load_function("tlas_psr_shade_kernel")?,
             fn_v5_gi_emit_rays: mod_tlas.load_function("tlas_v5_gi_emit_rays_kernel")?,
             fn_v5_gi_shade_hits: mod_tlas.load_function("tlas_v5_gi_shade_hits_kernel")?,
             fn_copy_ray_pair: mod_tlas.load_function("tlas_copy_ray_pair_kernel")?,
@@ -3132,7 +3138,12 @@ impl CudaAaaGiWorkspace {
                     let prof_tr = std::env::var_os("NLO_PROF_TRAIN").is_some();
                     let tflag = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
                     let ev0 = if prof_tr { Some(st.record_event(tflag)?) } else { None };
-                    let mut bc = st.launch_builder(&kernels.fn_collect_train_v5);
+                    let fn_ct = if (cfg.fast_opts & 512) != 0 {
+                        &kernels.fn_collect_train_v5_bd
+                    } else {
+                        &kernels.fn_collect_train_v5
+                    };
+                    let mut bc = st.launch_builder(fn_ct);
                     bc.arg(&self.d_tlas_nodes)
                         .arg(&self.d_tlas_instances)
                         .arg(&self.d_blas_nodes)
@@ -6542,6 +6553,105 @@ impl CudaAaaGiWorkspace {
         Ok((train_ms, dispatch_rays))
     }
 
+    /// exp_041: Emit primary mirror PSR rays (`rough < 0.08 && spec_frac > 0.25`) into `shared_ray_in`.
+    pub fn hwrt_psr_emit(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cam: &McCamera3D,
+        shared_ray_in_ptr: u64,
+    ) -> Result<u32, DriverError> {
+        let st = &eng.stream;
+        let total = self.width * self.height;
+        let total_i = total as i32;
+        let cur = self.frame_idx & 1;
+        st.memset_zeros(&mut self.d_mb3_counts)?;
+        let grid_pix = LaunchConfig {
+            grid_dim: (div_ceil(total, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut b = st.launch_builder(&kernels.fn_psr_emit);
+            b.arg(&self.d_g_pos_t[cur])
+                .arg(&self.d_g_norm_r[cur])
+                .arg(&self.d_g_spec_alb)
+                .arg(&shared_ray_in_ptr)
+                .arg(&mut self.d_mb3_b_cv_flags[0])
+                .arg(&mut self.d_mb3_b_w_pdf[0])
+                .arg(&mut self.d_mb3_counts)
+                .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                .arg(&total_i);
+            b.launch(grid_pix)?;
+        }
+        let cnts = st.clone_dtoh(&self.d_mb3_counts)?;
+        Ok(cnts[0].clamp(0, total_i) as u32)
+    }
+
+    /// exp_041: Shade PSR reflection hit (`bounce_id = 1` or `2`), replacing primary G-buffer slot on room hit.
+    pub fn hwrt_psr_shade(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        bounce_id: i32,
+        n_in: u32,
+        shared_ray_in_ptr: u64,
+        shared_hit_out_ptr: u64,
+    ) -> Result<u32, DriverError> {
+        if n_in == 0 { return Ok(0); }
+        let st = &eng.stream;
+        let total = self.width * self.height;
+        let max_i = total as i32;
+        let n_i = n_in as i32;
+        let ntex_i = self.num_textures as i32;
+        let cur = self.frame_idx & 1;
+        let grid = LaunchConfig {
+            grid_dim: (div_ceil(n_in as usize, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (flags_a, flags_b) = self.d_mb3_b_cv_flags.split_at_mut(1);
+        let (thru_a, thru_b) = self.d_mb3_b_w_pdf.split_at_mut(1);
+        let (pix_in, pix_out) = if bounce_id == 1 { (&flags_a[0], &mut flags_b[0]) } else { (&flags_b[0], &mut flags_a[0]) };
+        let (th_in, th_out) = if bounce_id == 1 { (&thru_a[0], &mut thru_b[0]) } else { (&thru_b[0], &mut thru_a[0]) };
+        unsafe {
+            let mut b = st.launch_builder(&kernels.fn_psr_shade);
+            b.arg(&shared_ray_in_ptr)
+                .arg(&shared_hit_out_ptr)
+                .arg(pix_in)
+                .arg(th_in)
+                .arg(&n_i)
+                .arg(&bounce_id)
+                .arg(&self.d_tlas_instances)
+                .arg(&self.d_blas_tri_isect)
+                .arg(&self.d_blas_tri_shade)
+                .arg(&self.d_mats)
+                .arg(&self.d_atlas_ar)
+                .arg(&self.d_atlas_nm)
+                .arg(&ntex_i)
+                .arg(&self.d_env)
+                .arg(&mut self.d_g_pos_t[cur])
+                .arg(&mut self.d_g_norm_r[cur])
+                .arg(&mut self.d_g_diff_alb)
+                .arg(&mut self.d_g_spec_alb)
+                .arg(&mut self.d_g_emit)
+                .arg(&mut self.d_g_mat_id[cur])
+                .arg(&mut self.d_mb3_b_ray)
+                .arg(pix_out)
+                .arg(th_out)
+                .arg(&mut self.d_mb3_counts)
+                .arg(&max_i);
+            b.launch(grid)?;
+        }
+        if bounce_id == 1 {
+            let cnts = st.clone_dtoh(&self.d_mb3_counts)?;
+            Ok(cnts[1].clamp(0, max_i) as u32)
+        } else {
+            st.synchronize()?;
+            Ok(0)
+        }
+    }
+
     /// exp_036: Pure-HWRT Wavefront MB3 bounce-1 shading + bounce-2 & shadow ray emission (zero SW-BVH).
     pub fn hwrt_mb3_shade_b1(
         &mut self,
@@ -8307,7 +8417,7 @@ impl CudaAaaGiWorkspace {
         };
         let use_envbrdf_i: i32 = if cfg.unc_mode == 7 || cfg.unc_mode == 8 { 1 } else { 0 };
         let resp_mode_i: i32 = match cfg.unc_mode {
-            8 | 9 | 16 | 17 => 1,
+            8 | 9 | 16 | 17 | 20 => 1,
             _ => 0,
         };
         let guide_mode_i: i32 = match cfg.unc_mode {

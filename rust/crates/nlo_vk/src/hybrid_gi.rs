@@ -1204,6 +1204,30 @@ impl VkCudaHybridGiEngine {
         self.cu_ws
             .hwrt_shade_gbuffer(&self.cu_eng, &self.cu_kernels, cam, cfg, hit_ptr)
             .map_err(|e| format!("hwrt_shade_gbuffer: {e:?}"))?;
+        // 1P. exp_041: Optional 2-Bounce Mirror Primary Surface Replacement (fast_opts & 256)
+        if (cfg.fast_opts & 256) != 0 {
+            let n1 = self
+                .cu_ws
+                .hwrt_psr_emit(&self.cu_eng, &self.cu_kernels, cam, ray_ptr)
+                .map_err(|e| format!("hwrt_psr_emit: {e:?}"))?;
+            if n1 > 0 {
+                unsafe { self.dispatch_hwrt(cam_push_wf(cam, w, h, 0.0, 0.0, 1, n1))?; }
+                let n2 = self
+                    .cu_ws
+                    .hwrt_psr_shade(&self.cu_eng, &self.cu_kernels, 1, n1, ray_ptr, hit_ptr)
+                    .map_err(|e| format!("hwrt_psr_shade1: {e:?}"))?;
+                if n2 > 0 {
+                    self.cu_ws
+                        .hwrt_mb3_copy_b_rays(&self.cu_eng, &self.cu_kernels, ray_ptr, n2)
+                        .map_err(|e| format!("hwrt_psr_copy2: {e:?}"))?;
+                    unsafe { self.dispatch_hwrt(cam_push_wf(cam, w, h, 0.0, 0.0, 1, n2))?; }
+                    let _ = self
+                        .cu_ws
+                        .hwrt_psr_shade(&self.cu_eng, &self.cu_kernels, 2, n2, ray_ptr, hit_ptr)
+                        .map_err(|e| format!("hwrt_psr_shade2: {e:?}"))?;
+                }
+            }
+        }
         if prof {
             self.cu_eng.stream.synchronize().map_err(|e| format!("sync: {e:?}"))?;
         }
