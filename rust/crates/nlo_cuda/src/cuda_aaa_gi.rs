@@ -259,10 +259,18 @@ pub struct AaaGiConfig {
     pub unc_mode: usize,
     /// Enable Head 3 (`MLP_shad`) neural sun visibility + 0.90m Contact AO in `gi_mode == 7` (ablation toggle).
     pub use_shadow_head: bool,
-    /// `exp_040` exact speed opts bitmask: `1`=skip Stage 2S when `!has_sun`, `2`=fused SMEM `reproject_blend_nosplit`, `4`=lean `restir_spatial_emit` + drop redundant syncs, `8`=block-skip `eval_cv_bounce_fast` + honest event `svgf_ms`.
+    /// `exp_040`/`exp_040b` speed opts bitmask:
+    /// `1`=skip Stage 2S when `!has_sun`, `2`=fused SMEM `reproject_blend_nosplit`, `4`=lean `restir_spatial_emit` + drop syncs,
+    /// `8`=lean `eval_cv_bounce_fast` + CUDA-event `svgf_ms`, `16`=WMMA `eval_tail_fast`, `32`=lean `eval_primary_fast`, `64`=checkerboard `eval_primary`.
     pub fast_opts: u32,
     /// Online training amortization cadence (`1` = every frame, `2` = every 2nd frame after warmup `frame_idx < 2`).
     pub train_every: usize,
+    /// Warmup frames using full `train_steps` before switching to `steady_steps` (`0` = disabled).
+    pub warmup_frames: usize,
+    /// Steady-state online training steps after `warmup_frames` (`0` = keep `train_steps`).
+    pub steady_steps: usize,
+    /// Optional max hash levels for bounce-CV `eval_cv` queries (`0` = use `max_hash_levels`).
+    pub cv_max_levels: usize,
 }
 
 impl Default for AaaGiConfig {
@@ -290,6 +298,9 @@ impl Default for AaaGiConfig {
             use_shadow_head: false,
             fast_opts: 0,
             train_every: 1,
+            warmup_frames: 0,
+            steady_steps: 0,
+            cv_max_levels: 0,
         }
     }
 }
@@ -394,7 +405,10 @@ pub struct CudaAaaGiKernels {
     fn_v5_mb3_finalize_cv: CudaFunction,
     fn_v5_sync_f16: CudaFunction,
     fn_v5_eval_primary: CudaFunction,
+    fn_v5_eval_primary_fast: CudaFunction,
+    fn_v5_eval_primary_checker: CudaFunction,
     fn_v5_eval_tail: CudaFunction,
+    fn_v5_eval_tail_fast: CudaFunction,
     fn_v5_backup_targets: CudaFunction,
     fn_v5_eval_cv_bounce: CudaFunction,
     fn_v5_eval_cv_bounce_fast: CudaFunction,
@@ -649,7 +663,31 @@ impl CudaAaaGiKernels {
             fn_v5_mb3_finalize_cv: mod_tlas.load_function("tlas_v5_mb3_finalize_cv_kernel")?,
             fn_v5_sync_f16: mod_v5.load_function("hash_nbsrf_v5_sync_fp16_kernel")?,
             fn_v5_eval_primary: mod_v5.load_function("hash_nbsrf_v5_eval_primary_kernel")?,
+            fn_v5_eval_primary_fast: {
+                let f = mod_v5.load_function("hash_nbsrf_v5_eval_primary_fast_kernel")?;
+                let _ = f.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    50,
+                );
+                f
+            },
+            fn_v5_eval_primary_checker: {
+                let f = mod_v5.load_function("hash_nbsrf_v5_eval_primary_checker_kernel")?;
+                let _ = f.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    50,
+                );
+                f
+            },
             fn_v5_eval_tail: mod_v5.load_function("hash_nbsrf_v5_eval_tail_kernel")?,
+            fn_v5_eval_tail_fast: {
+                let f = mod_v5.load_function("hash_nbsrf_v5_eval_tail_fast_kernel")?;
+                let _ = f.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    50,
+                );
+                f
+            },
             fn_v5_backup_targets: mod_v5.load_function("hash_nbsrf_v5_backup_targets_kernel")?,
             fn_v5_eval_cv_bounce: mod_v5.load_function("hash_nbsrf_v5_eval_cv_bounce_kernel")?,
             fn_v5_eval_cv_bounce_fast: {
@@ -2951,7 +2989,12 @@ impl CudaAaaGiWorkspace {
             return Ok(());
         }
 
-        for step in 0..cfg.train_steps {
+        let eff_steps = if use_v5 && cfg.warmup_frames > 0 && cfg.steady_steps > 0 && self.frame_idx >= cfg.warmup_frames {
+            cfg.steady_steps
+        } else {
+            cfg.train_steps
+        };
+        for step in 0..eff_steps {
             let s_tr = seed
                 ^ ((self.frame_idx as u64).wrapping_mul(0xD1B54A32D192ED03))
                 ^ ((step as u64).wrapping_mul(0x94D049BB133111EB));
@@ -3086,6 +3129,9 @@ impl CudaAaaGiWorkspace {
                     continue;
                 }
                 if use_v5 {
+                    let prof_tr = std::env::var_os("NLO_PROF_TRAIN").is_some();
+                    let tflag = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+                    let ev0 = if prof_tr { Some(st.record_event(tflag)?) } else { None };
                     let mut bc = st.launch_builder(&kernels.fn_collect_train_v5);
                     bc.arg(&self.d_tlas_nodes)
                         .arg(&self.d_tlas_instances)
@@ -3111,18 +3157,37 @@ impl CudaAaaGiWorkspace {
                         .arg(&mut self.d_v5_tail_aux)
                         .arg(&m_rays_i).arg(&s_tr);
                     bc.launch(cfg_rays)?;
+                    let ev1 = if prof_tr { Some(st.record_event(tflag)?) } else { None };
 
                     st.memset_zeros(&mut self.d_v5_grads)?;
                     if use_tail_i != 0 {
-                        let mut bt = st.launch_builder(&kernels.fn_v5_eval_tail);
-                        bt.arg(&self.d_tail_geom)
-                            .arg(&self.d_v5_tail_aux)
-                            .arg(&self.d_v5_params_ema)
-                            .arg(&self.d_world_box)
-                            .arg(&mut self.d_tail_raw3)
-                            .arg(&m_rays_i).arg(&blind_i).arg(&max_lvls_v3_i);
-                        bt.launch(cfg_rays)?;
+                        if (cfg.fast_opts & 16) != 0 {
+                            let cfg_tail_256 = LaunchConfig {
+                                grid_dim: (div_ceil(m_rays, 256), 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            };
+                            let mut bt = st.launch_builder(&kernels.fn_v5_eval_tail_fast);
+                            bt.arg(&self.d_tail_geom)
+                                .arg(&self.d_v5_tail_aux)
+                                .arg(&self.d_v5_params_ema)
+                                .arg(&self.d_v5_ema_f16_t)
+                                .arg(&self.d_world_box)
+                                .arg(&mut self.d_tail_raw3)
+                                .arg(&m_rays_i).arg(&blind_i).arg(&max_lvls_v3_i);
+                            bt.launch(cfg_tail_256)?;
+                        } else {
+                            let mut bt = st.launch_builder(&kernels.fn_v5_eval_tail);
+                            bt.arg(&self.d_tail_geom)
+                                .arg(&self.d_v5_tail_aux)
+                                .arg(&self.d_v5_params_ema)
+                                .arg(&self.d_world_box)
+                                .arg(&mut self.d_tail_raw3)
+                                .arg(&m_rays_i).arg(&blind_i).arg(&max_lvls_v3_i);
+                            bt.launch(cfg_rays)?;
+                        }
                     }
+                    let ev2 = if prof_tr { Some(st.record_event(tflag)?) } else { None };
                     let mut bb = st.launch_builder(&kernels.fn_v5_backup_targets);
                     bb.arg(&self.d_step_geom)
                         .arg(&self.d_step_dw)
@@ -3135,6 +3200,7 @@ impl CudaAaaGiWorkspace {
                         .arg(&mut self.d_tr_count)
                         .arg(&m_rays_i).arg(&max_rows_i).arg(&use_tail_i);
                     bb.launch(cfg_rays)?;
+                    let ev3 = if prof_tr { Some(st.record_event(tflag)?) } else { None };
 
                     for head_id in [0i32, 1i32] {
                         let mut bf = st.launch_builder(&kernels.fn_v5_train_head_wmma);
@@ -3198,6 +3264,7 @@ impl CudaAaaGiWorkspace {
                         bfs.launch(cfg_shad_wmma)?;
                     }
 
+                    let ev4 = if prof_tr { Some(st.record_event(tflag)?) } else { None };
                     self.v5_adam_step += 1;
                     let step_i = self.v5_adam_step as i32;
                     let lr_grid = cfg.lr * 1.35f32;
@@ -3215,6 +3282,7 @@ impl CudaAaaGiWorkspace {
                         .arg(&self.d_v5_grads)
                         .arg(&lr_grid).arg(&lr_mlp).arg(&cfg.ema_decay).arg(&step_i);
                     ba.launch(cfg_v5_adam)?;
+                    let ev5 = if prof_tr { Some(st.record_event(tflag)?) } else { None };
 
                     let cfg_v5_f16 = LaunchConfig {
                         grid_dim: (div_ceil(V5_F16_WEIGHTS, 256), 1, 1),
@@ -3227,6 +3295,14 @@ impl CudaAaaGiWorkspace {
                     let mut bs2 = st.launch_builder(&kernels.fn_v5_sync_f16);
                     bs2.arg(&self.d_v5_params_ema).arg(&mut self.d_v5_ema_f16_t).arg(&mut self.d_v5_ema_f16_nt);
                     bs2.launch(cfg_v5_f16)?;
+                    if let (Some(e0), Some(e1), Some(e2), Some(e3), Some(e4), Some(e5)) = (ev0, ev1, ev2, ev3, ev4, ev5) {
+                        let e6 = st.record_event(tflag)?;
+                        if step == 0 {
+                            eprintln!("SUB_TR collect={:.3} tail={:.3} backup={:.3} wmma={:.3} adam={:.3} sync={:.3}",
+                                e0.elapsed_ms(&e1)?, e1.elapsed_ms(&e2)?, e2.elapsed_ms(&e3)?,
+                                e3.elapsed_ms(&e4)?, e4.elapsed_ms(&e5)?, e5.elapsed_ms(&e6)?);
+                        }
+                    }
                     continue;
                 } else if use_v4 {
                     let mut bc = st.launch_builder(&kernels.fn_collect_train_v4);
@@ -3865,22 +3941,53 @@ impl CudaAaaGiWorkspace {
             shared_mem_bytes: 0,
         };
         unsafe {
-            let mut be = st.launch_builder(&kernels.fn_v5_eval_primary);
-            be.arg(&self.d_g_pos_t[cur])
-                .arg(&self.d_g_norm_r[cur])
-                .arg(&self.d_g_diff_alb)
-                .arg(&self.d_g_spec_alb)
-                .arg(&self.d_v5_params_ema)
-                .arg(&self.d_v5_ema_f16_t)
-                .arg(&self.d_world_box)
-                .arg(&self.d_env)
-                .arg(&mut self.d_v5_diff_pred_unc)
-                .arg(&mut self.d_v5_spec_pred_unc)
-                .arg(&mut self.d_v5_shad_pred_unc)
-                .arg(&mut self.d_v5_guide_pred)
-                .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
-                .arg(&w_i).arg(&h_i).arg(&blind_i).arg(&max_lvls_v5_i).arg(&use_shad_i);
-            be.launch(cfg_eval_v5)?;
+            if (cfg.fast_opts & 64) != 0 && self.frame_idx >= 1 && (self.width & 1) == 0 {
+                let half_total = (self.width >> 1) * self.height;
+                let cfg_eval_chkr = LaunchConfig {
+                    grid_dim: (div_ceil(half_total, 256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let parity_i = (self.frame_idx & 1) as i32;
+                let mut be = st.launch_builder(&kernels.fn_v5_eval_primary_checker);
+                be.arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_v5_params_ema)
+                    .arg(&self.d_v5_ema_f16_t)
+                    .arg(&self.d_world_box)
+                    .arg(&self.d_env)
+                    .arg(&mut self.d_v5_diff_pred_unc)
+                    .arg(&mut self.d_v5_spec_pred_unc)
+                    .arg(&mut self.d_v5_shad_pred_unc)
+                    .arg(&mut self.d_v5_guide_pred)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&blind_i).arg(&max_lvls_v5_i).arg(&use_shad_i).arg(&parity_i);
+                be.launch(cfg_eval_chkr)?;
+            } else {
+                let fn_ep = if (cfg.fast_opts & 32) != 0 {
+                    &kernels.fn_v5_eval_primary_fast
+                } else {
+                    &kernels.fn_v5_eval_primary
+                };
+                let mut be = st.launch_builder(fn_ep);
+                be.arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_v5_params_ema)
+                    .arg(&self.d_v5_ema_f16_t)
+                    .arg(&self.d_world_box)
+                    .arg(&self.d_env)
+                    .arg(&mut self.d_v5_diff_pred_unc)
+                    .arg(&mut self.d_v5_spec_pred_unc)
+                    .arg(&mut self.d_v5_shad_pred_unc)
+                    .arg(&mut self.d_v5_guide_pred)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&w_i).arg(&h_i).arg(&blind_i).arg(&max_lvls_v5_i).arg(&use_shad_i);
+                be.launch(cfg_eval_v5)?;
+            }
         }
         Ok(())
     }
@@ -6661,6 +6768,11 @@ impl CudaAaaGiWorkspace {
                     } else {
                         &kernels.fn_v5_eval_cv_bounce
                     };
+                    let cv_lvls_i = if cfg.cv_max_levels > 0 {
+                        cfg.cv_max_levels.clamp(1, HASH_LEVELS) as i32
+                    } else {
+                        max_lvls_v3_i
+                    };
                     let mut bev = st.launch_builder(fn_ev);
                     bev.arg(&self.d_q_cv_geom)
                         .arg(&self.d_q_cv_thru)
@@ -6671,7 +6783,7 @@ impl CudaAaaGiWorkspace {
                         .arg(&self.d_world_box)
                         .arg(&mut self.d_diff_raw)
                         .arg(&mut self.d_spec_raw)
-                        .arg(&max_cv_i).arg(&blind_i).arg(&max_lvls_v3_i);
+                        .arg(&max_cv_i).arg(&blind_i).arg(&cv_lvls_i);
                     bev.launch(grid_cv)?;
                 }
                 if prof_sub { ev_ec_e = Some(st.record_event(timing_flag)?); }

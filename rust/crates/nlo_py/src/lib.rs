@@ -1807,7 +1807,7 @@ impl RustAaaGiEngine {
         train_steps=2, train_rays=2048, lr=0.015, ema_decay=0.90, max_hash_levels=5,
         blind_zero=false, jitter_aa=true, profile_stages=true, exposure=1.0, seed=1,
         tau_unc=0.35, unc_mode=0, use_hwrt=false, use_shadow_head=false,
-        fast_opts=0, train_every=1
+        fast_opts=0, train_every=1, warmup_frames=0, steady_steps=0, cv_max_levels=0
     ))]
     pub fn render_frame<'py>(
         &mut self,
@@ -1840,6 +1840,9 @@ impl RustAaaGiEngine {
         use_shadow_head: bool,
         fast_opts: u32,
         train_every: usize,
+        warmup_frames: usize,
+        steady_steps: usize,
+        cv_max_levels: usize,
     ) -> PyResult<(Bound<'py, PyArray3<f32>>, Bound<'py, PyDict>)> {
         let cam = McCamera3D { pos: cam_pos, look_at, up, fov_deg };
         let cfg = nlo_cuda::cuda_aaa_gi::AaaGiConfig {
@@ -1865,6 +1868,9 @@ impl RustAaaGiEngine {
             use_shadow_head,
             fast_opts,
             train_every,
+            warmup_frames,
+            steady_steps,
+            cv_max_levels,
         };
         #[cfg(windows)]
         let res = if use_hwrt {

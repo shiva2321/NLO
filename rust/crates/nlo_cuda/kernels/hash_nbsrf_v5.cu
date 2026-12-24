@@ -1295,20 +1295,27 @@ extern "C" __global__ void hash_nbsrf_v5_adamw_ema_step_kernel(
     params_ema[i] = ema_decay * pe + (1.0f - ema_decay) * p;
 }
 
-// exp_040 OPT-4d: 256-thread exact-math CV bounce eval reusing single-layer s_wt[2304]
-// Total static SMEM = 30,352 B (< 32 KB) so 64 KB SMEM / 64 KB L1 fits 2 blocks/SM (2.28x L1 vs 100 KB SMEM)!
+// exp_040 OPT-4d / exp_040b OPT-5a/5b/6a: 256-thread exact-math WMMA lean helper reusing single-layer s_wt[2304]
+// Total static SMEM = 30,352 B (31,136 B w/ guide) < 32 KB so 64 KB SMEM / 64 KB L1 fits 2 blocks/SM (2.28x L1 vs 100 KB SMEM)!
 __inline__ __device__ void run_v5_head_wmma_256_lean(
     half* s_wt, half* s_a, float* s_b0, float* s_b1,
     float* s_w2, float* s_b2, const float* gp, const half* ft,
-    int tid, int wid, int lane, float* z_out
+    int tid, int wid, int lane, float* z_out,
+    const float* guide_p = nullptr, float* s_gw2 = nullptr, float* s_gb2 = nullptr, float* zg_out = nullptr
 ) {
     half* w_a = s_a + wid * (32 * 48);
     if (tid < 48) {
         s_b0[tid] = __ldg(&gp[V5_OFF_B0 + tid]);
         s_b1[tid] = __ldg(&gp[V5_OFF_B1 + tid]);
     }
-    if (tid < 192) s_w2[tid] = __ldg(&gp[V5_OFF_W2 + tid]);
-    if (tid < 4)   s_b2[tid] = __ldg(&gp[V5_OFF_B2 + tid]);
+    if (tid < 192) {
+        s_w2[tid] = __ldg(&gp[V5_OFF_W2 + tid]);
+        if (guide_p != nullptr) s_gw2[tid] = __ldg(&guide_p[V5_GUIDE_W2_OFF + tid]);
+    }
+    if (tid < 4) {
+        s_b2[tid] = __ldg(&gp[V5_OFF_B2 + tid]);
+        if (guide_p != nullptr) s_gb2[tid] = __ldg(&guide_p[V5_GUIDE_B2_OFF + tid]);
+    }
 
     for (int layer = 0; layer < 2; ++layer) {
         const half* ft_l = ft + layer * V5_F16_PER_MAT;
@@ -1358,6 +1365,15 @@ __inline__ __device__ void run_v5_head_wmma_256_lean(
         #pragma unroll
         for (int k = 0; k < 48; ++k) acc = fmaf(__half2float(row_a[k]), row_w[k], acc);
         z_out[c] = acc;
+    }
+    if (guide_p != nullptr) {
+        for (int c = 0; c < 4; ++c) {
+            float acc = s_gb2[c];
+            const float* row_w = s_gw2 + c * 48;
+            #pragma unroll
+            for (int k = 0; k < 48; ++k) acc = fmaf(__half2float(row_a[k]), row_w[k], acc);
+            zg_out[c] = acc;
+        }
     }
     __syncthreads();
 }
@@ -1476,5 +1492,430 @@ extern "C" __global__ void hash_nbsrf_v5_eval_cv_bounce_fast_kernel(
             cur.z + __ldg(&q_thru_soa[2 * max_q + idx]) * r2,
             cur.w
         );
+    }
+}
+
+// exp_040b OPT-5a: FP16 WMMA bounce-tail eval (replaces scalar FP32 384B-spill eval_tail_kernel: 1.0ms -> ~0.12ms!)
+extern "C" __global__ void hash_nbsrf_v5_eval_tail_fast_kernel(
+    const float* __restrict__ geom,
+    const float* __restrict__ tail_aux,
+    const float* __restrict__ params_ema,
+    const half*  __restrict__ mlp_ema_f16_t,
+    const float* __restrict__ world_box,
+    float* __restrict__ tail_raw3,
+    int N, int blind_zero, int max_levels
+) {
+    __shared__ alignas(16) half s_wt[2304];
+    __shared__ alignas(16) half s_a[256 * 48];
+    __shared__ float s_b0[48], s_b1[48], s_w2[192], s_b2[4];
+
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int idx = blockIdx.x * 256 + tid;
+
+    bool valid = (idx < N);
+    const float* gp = valid ? (geom + idx * V5_QUERY_STRIDE) : nullptr;
+    if (valid && __ldg(&gp[15]) < 0.5f) {
+        tail_raw3[idx * 3 + 0] = 0.0f;
+        tail_raw3[idx * 3 + 1] = 0.0f;
+        tail_raw3[idx * 3 + 2] = 0.0f;
+        valid = false;
+    }
+    if (!__syncthreads_or(valid ? 1 : 0)) return;
+
+    float g_loc[15];
+    float g20[20];
+    float nxb = 0.0f, nyb = 0.0f, nzb = 0.0f;
+    float sf = 0.0f, wd = 0.0f;
+    float3 da = make_float3(1.0f, 1.0f, 1.0f), sa = make_float3(1.0f, 1.0f, 1.0f);
+    if (valid) {
+        #pragma unroll
+        for (int k = 0; k < 15; ++k) g_loc[k] = __ldg(&gp[k]);
+        nxb = fminf(fmaxf((g_loc[0] - world_box[0]) * world_box[3], 0.0f), 0.99999f);
+        nyb = fminf(fmaxf((g_loc[1] - world_box[1]) * world_box[4], 0.0f), 0.99999f);
+        nzb = fminf(fmaxf((g_loc[2] - world_box[2]) * world_box[5], 0.0f), 0.99999f);
+        if (!blind_zero) lookup_spatial_f4_v5(params_ema, max_levels, nxb, nyb, nzb, g_loc[6], g_loc[7], g_loc[8], g20);
+        sf = fminf(fmaxf(g_loc[13], 0.0f), 0.96f);
+        wd = 1.0f - sf;
+        da = (tail_aux != nullptr && !blind_zero) ? unpack_rgb8_v5(__float_as_uint(__ldg(&tail_aux[idx * 2 + 0]))) : make_float3(g_loc[9], g_loc[10], g_loc[11]);
+        sa = (tail_aux != nullptr && !blind_zero) ? unpack_rgb8_v5(__float_as_uint(__ldg(&tail_aux[idx * 2 + 1]))) : make_float3(g_loc[9], g_loc[10], g_loc[11]);
+    }
+
+    half* my_a = s_a + wid * (32 * 48) + lane * 48;
+    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f;
+
+    bool need_diff = (valid && wd > 0.02f);
+    if (__syncthreads_or(need_diff ? 1 : 0)) {
+        if (need_diff) {
+            float gtmp[15];
+            #pragma unroll
+            for (int k = 0; k < 15; ++k) gtmp[k] = g_loc[k];
+            gtmp[9] = da.x * wd; gtmp[10] = da.y * wd; gtmp[11] = da.z * wd;
+            float xd[48];
+            pack_diff_48_v5(g20, gtmp, nxb, nyb, nzb, xd, blind_zero);
+            #pragma unroll
+            for (int k = 0; k < 48; ++k) my_a[k] = __float2half(xd[k]);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 48; ++k) my_a[k] = __float2half(0.0f);
+        }
+        float zd[4];
+        run_v5_head_wmma_256_lean(s_wt, s_a, s_b0, s_b1, s_w2, s_b2, params_ema + V5_HEAD_DIFF_BASE, mlp_ema_f16_t + 0 * V5_F16_PER_HEAD, tid, wid, lane, zd);
+        if (need_diff) {
+            float a0 = blind_zero ? 1.0f : (da.x * wd), a1 = blind_zero ? 1.0f : (da.y * wd), a2 = blind_zero ? 1.0f : (da.z * wd);
+            r0 += softplus_v5(zd[0]) * a0;
+            r1 += softplus_v5(zd[1]) * a1;
+            r2 += softplus_v5(zd[2]) * a2;
+        }
+    }
+
+    bool need_spec = (valid && sf > 0.06f);
+    if (__syncthreads_or(need_spec ? 1 : 0)) {
+        if (need_spec) {
+            float gtmp[15];
+            #pragma unroll
+            for (int k = 0; k < 15; ++k) gtmp[k] = g_loc[k];
+            gtmp[9] = sa.x * sf; gtmp[10] = sa.y * sf; gtmp[11] = sa.z * sf;
+            float xs[48];
+            pack_spec_48_v5(g20, gtmp, nxb, nyb, nzb, xs, blind_zero);
+            #pragma unroll
+            for (int k = 0; k < 48; ++k) my_a[k] = __float2half(xs[k]);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 48; ++k) my_a[k] = __float2half(0.0f);
+        }
+        float zs[4];
+        run_v5_head_wmma_256_lean(s_wt, s_a, s_b0, s_b1, s_w2, s_b2, params_ema + V5_HEAD_SPEC_BASE, mlp_ema_f16_t + 1 * V5_F16_PER_HEAD, tid, wid, lane, zs);
+        if (need_spec) {
+            float s0 = blind_zero ? 1.0f : (sa.x * sf), s1 = blind_zero ? 1.0f : (sa.y * sf), s2 = blind_zero ? 1.0f : (sa.z * sf);
+            r0 += softplus_v5(zs[0]) * s0;
+            r1 += softplus_v5(zs[1]) * s1;
+            r2 += softplus_v5(zs[2]) * s2;
+        }
+    }
+
+    if (valid) {
+        auto inv_sp = [](float y) -> float {
+            float c = fmaxf(y, 1e-4f);
+            return (c > 16.0f) ? c : logf(fmaxf(expm1f(c), 1e-5f));
+        };
+        tail_raw3[idx * 3 + 0] = inv_sp(r0);
+        tail_raw3[idx * 3 + 1] = inv_sp(r1);
+        tail_raw3[idx * 3 + 2] = inv_sp(r2);
+    }
+}
+
+// exp_040b OPT-5b: Primary eval reusing single-layer s_wt[2304] (31,136 B SMEM < 32 KB -> 2 blocks/SM + 64 KB L1!)
+extern "C" __global__ void hash_nbsrf_v5_eval_primary_fast_kernel(
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    const float*  __restrict__ params_ema,
+    const half*   __restrict__ mlp_ema_f16_t,
+    const float*  __restrict__ world_box,
+    const float*  __restrict__ env,
+    float4* __restrict__ diff_pred_unc,
+    float4* __restrict__ spec_pred_unc,
+    float4* __restrict__ shad_pred_unc,
+    float4* __restrict__ guide_pred,
+    float cx, float cy, float cz,
+    int W, int H, int blind_zero, int max_levels, int use_shadow_head
+) {
+    __shared__ alignas(16) half s_wt[2304];
+    __shared__ alignas(16) half s_a[256 * 48];
+    __shared__ float s_b0[48], s_b1[48], s_w2[192], s_b2[4], s_gw2[192], s_gb2[4];
+
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int pix = blockIdx.x * 256 + tid;
+    int total = W * H;
+    bool valid = (pix < total);
+
+    float4 pt = valid ? __ldg(&g_pos_t[pix]) : make_float4(0.0f, 0.0f, 0.0f, -1.0f);
+    bool hit = valid && (pt.w >= 0.0f);
+    if (!__syncthreads_or(hit ? 1 : 0)) {
+        if (valid) {
+            diff_pred_unc[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            spec_pred_unc[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            guide_pred[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            shad_pred_unc[pix] = make_float4(1.0f, 1.0f, 1.0f, 0.0f);
+        }
+        return;
+    }
+
+    float4 nr = hit ? __ldg(&g_norm_r[pix]) : make_float4(0.0f, 1.0f, 0.0f, 1.0f);
+    float4 da = hit ? __ldg(&g_diff_alb[pix]) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 sa = hit ? __ldg(&g_spec_alb[pix]) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float rough = nr.w, sf = sa.w, wd = 1.0f - sf;
+
+    float dx = cx - pt.x, dy = cy - pt.y, dz = cz - pt.z;
+    float inv_l = rsqrtf(fmaxf(dx * dx + dy * dy + dz * dz, 1e-12f));
+    float wox = dx * inv_l, woy = dy * inv_l, woz = dz * inv_l;
+
+    float geom[15];
+    geom[0] = pt.x; geom[1] = pt.y; geom[2] = pt.z;
+    geom[3] = wox;  geom[4] = woy;  geom[5] = woz;
+    geom[6] = nr.x; geom[7] = nr.y; geom[8] = nr.z;
+    geom[12] = rough; geom[13] = sf;
+    geom[14] = fabsf(nr.x * wox + nr.y * woy + nr.z * woz);
+
+    float nxb = fminf(fmaxf((pt.x - world_box[0]) * world_box[3], 0.0f), 0.99999f);
+    float nyb = fminf(fmaxf((pt.y - world_box[1]) * world_box[4], 0.0f), 0.99999f);
+    float nzb = fminf(fmaxf((pt.z - world_box[2]) * world_box[5], 0.0f), 0.99999f);
+
+    float g20[20];
+    if (hit && !blind_zero) {
+        lookup_spatial_f4_v5(params_ema, max_levels, nxb, nyb, nzb, nr.x, nr.y, nr.z, g20);
+    }
+
+    half* my_a = s_a + wid * (32 * 48) + lane * 48;
+
+    bool need_diff = (hit && wd > 0.02f);
+    if (__syncthreads_or(need_diff ? 1 : 0)) {
+        if (need_diff) {
+            geom[9] = da.x * wd; geom[10] = da.y * wd; geom[11] = da.z * wd;
+            float xd[48];
+            pack_diff_48_v5(g20, geom, nxb, nyb, nzb, xd, blind_zero);
+            #pragma unroll
+            for (int k = 0; k < 48; ++k) my_a[k] = __float2half(xd[k]);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 48; ++k) my_a[k] = __float2half(0.0f);
+        }
+        float zd[4], zg[4];
+        run_v5_head_wmma_256_lean(
+            s_wt, s_a, s_b0, s_b1, s_w2, s_b2,
+            params_ema + V5_HEAD_DIFF_BASE, mlp_ema_f16_t + 0 * V5_F16_PER_HEAD,
+            tid, wid, lane, zd,
+            params_ema + V5_GUIDE_BASE, s_gw2, s_gb2, zg
+        );
+        if (need_diff) {
+            float a0 = blind_zero ? 1.0f : (da.x * wd);
+            float a1 = blind_zero ? 1.0f : (da.y * wd);
+            float a2 = blind_zero ? 1.0f : (da.z * wd);
+            diff_pred_unc[pix] = make_float4(softplus_v5(zd[0]) * a0, softplus_v5(zd[1]) * a1, softplus_v5(zd[2]) * a2, softplus_v5(zd[3]));
+            float gx = blind_zero ? nr.x : tanhf(zg[0]);
+            float gy = blind_zero ? nr.y : tanhf(zg[1]);
+            float gz = blind_zero ? nr.z : tanhf(zg[2]);
+            float gconf = blind_zero ? 0.0f : sigmoid_v5(zg[3]);
+            guide_pred[pix] = make_float4(gx, gy, gz, gconf);
+        } else if (valid) {
+            diff_pred_unc[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            guide_pred[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    } else if (valid) {
+        diff_pred_unc[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        guide_pred[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    bool need_spec = (hit && sf > 0.04f);
+    if (__syncthreads_or(need_spec ? 1 : 0)) {
+        if (need_spec) {
+            geom[9] = sa.x * sf; geom[10] = sa.y * sf; geom[11] = sa.z * sf;
+            float xs[48];
+            pack_spec_48_v5(g20, geom, nxb, nyb, nzb, xs, blind_zero);
+            #pragma unroll
+            for (int k = 0; k < 48; ++k) my_a[k] = __float2half(xs[k]);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 48; ++k) my_a[k] = __float2half(0.0f);
+        }
+        float zs[4];
+        run_v5_head_wmma_256_lean(s_wt, s_a, s_b0, s_b1, s_w2, s_b2, params_ema + V5_HEAD_SPEC_BASE, mlp_ema_f16_t + 1 * V5_F16_PER_HEAD, tid, wid, lane, zs);
+        if (need_spec) {
+            float s0 = blind_zero ? 1.0f : (sa.x * sf);
+            float s1 = blind_zero ? 1.0f : (sa.y * sf);
+            float s2 = blind_zero ? 1.0f : (sa.z * sf);
+            spec_pred_unc[pix] = make_float4(softplus_v5(zs[0]) * s0, softplus_v5(zs[1]) * s1, softplus_v5(zs[2]) * s2, softplus_v5(zs[3]));
+        } else if (valid) {
+            spec_pred_unc[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    } else if (valid) {
+        spec_pred_unc[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    bool has_sun = ((env[4] + env[5] + env[6]) > 1e-4f);
+    if (!has_sun || use_shadow_head == 0) {
+        if (valid) shad_pred_unc[pix] = make_float4(1.0f, 1.0f, 1.0f, 0.0f);
+        return;
+    }
+
+    if (hit) {
+        float s8[8];
+        if (!blind_zero) {
+            lookup_shad_f2_v5(params_ema, max_levels, nxb, nyb, nzb, nr.x, nr.y, nr.z, env[0], env[1], env[2], s8);
+        }
+        float xv[48];
+        pack_shad_48_v5(s8, geom, env, nxb, nyb, nzb, xv, blind_zero);
+        #pragma unroll
+        for (int k = 0; k < 48; ++k) my_a[k] = __float2half(xv[k]);
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 48; ++k) my_a[k] = __float2half(0.0f);
+    }
+    float zv[4];
+    run_v5_head_wmma_256_lean(s_wt, s_a, s_b0, s_b1, s_w2, s_b2, params_ema + V5_HEAD_SHAD_BASE, mlp_ema_f16_t + 2 * V5_F16_PER_HEAD, tid, wid, lane, zv);
+    if (hit) {
+        shad_pred_unc[pix] = make_float4(sigmoid_v5(zv[0]), sigmoid_v5(zv[1]), sigmoid_v5(zv[2]), softplus_v5(zv[3]));
+    } else if (valid) {
+        shad_pred_unc[pix] = make_float4(1.0f, 1.0f, 1.0f, 0.0f);
+    }
+}
+
+// exp_040b OPT-6a: Alternating checkerboard primary eval (2x fewer queries; copies to geometry-matched horizontal neighbor, zeros disjoint edges!)
+extern "C" __global__ void hash_nbsrf_v5_eval_primary_checker_kernel(
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    const float*  __restrict__ params_ema,
+    const half*   __restrict__ mlp_ema_f16_t,
+    const float*  __restrict__ world_box,
+    const float*  __restrict__ env,
+    float4* __restrict__ diff_pred_unc,
+    float4* __restrict__ spec_pred_unc,
+    float4* __restrict__ shad_pred_unc,
+    float4* __restrict__ guide_pred,
+    float cx, float cy, float cz,
+    int W, int H, int blind_zero, int max_levels, int use_shadow_head, int parity
+) {
+    __shared__ alignas(16) half s_wt[2304];
+    __shared__ alignas(16) half s_a[256 * 48];
+    __shared__ float s_b0[48], s_b1[48], s_w2[192], s_b2[4], s_gw2[192], s_gb2[4];
+
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int half_w = W >> 1;
+    int pidx = blockIdx.x * 256 + tid;
+    int half_total = half_w * H;
+    bool valid = (pidx < half_total);
+    int py = valid ? (pidx / half_w) : 0;
+    int px = valid ? (((pidx - py * half_w) << 1) + ((py & 1) ^ parity)) : 0;
+    int pix = py * W + px;
+    int pix_n = py * W + (px ^ 1);
+
+    float4 pt = valid ? __ldg(&g_pos_t[pix]) : make_float4(0.0f, 0.0f, 0.0f, -1.0f);
+    bool hit = valid && (pt.w >= 0.0f);
+    float4 nr = hit ? __ldg(&g_norm_r[pix]) : make_float4(0.0f, 1.0f, 0.0f, 1.0f);
+    bool copy_ok = false;
+    if (valid && (px ^ 1) < W) {
+        float4 pt_n = __ldg(&g_pos_t[pix_n]);
+        if (hit && pt_n.w >= 0.0f) {
+            float4 nr_n = __ldg(&g_norm_r[pix_n]);
+            copy_ok = (fabsf(pt_n.w - pt.w) <= 0.08f * fmaxf(pt.w, 0.25f))
+                && ((nr.x * nr_n.x + nr.y * nr_n.y + nr.z * nr_n.z) > 0.85f);
+        }
+    }
+
+    float4 d_out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 g_out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 s_out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 sh_out = make_float4(1.0f, 1.0f, 1.0f, 0.0f);
+
+    if (__syncthreads_or(hit ? 1 : 0)) {
+        float4 da = hit ? __ldg(&g_diff_alb[pix]) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 sa = hit ? __ldg(&g_spec_alb[pix]) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float rough = nr.w, sf = sa.w, wd = 1.0f - sf;
+
+        float dx = cx - pt.x, dy = cy - pt.y, dz = cz - pt.z;
+        float inv_l = rsqrtf(fmaxf(dx * dx + dy * dy + dz * dz, 1e-12f));
+        float wox = dx * inv_l, woy = dy * inv_l, woz = dz * inv_l;
+
+        float geom[15];
+        geom[0] = pt.x; geom[1] = pt.y; geom[2] = pt.z;
+        geom[3] = wox;  geom[4] = woy;  geom[5] = woz;
+        geom[6] = nr.x; geom[7] = nr.y; geom[8] = nr.z;
+        geom[12] = rough; geom[13] = sf;
+        geom[14] = fabsf(nr.x * wox + nr.y * woy + nr.z * woz);
+
+        float nxb = fminf(fmaxf((pt.x - world_box[0]) * world_box[3], 0.0f), 0.99999f);
+        float nyb = fminf(fmaxf((pt.y - world_box[1]) * world_box[4], 0.0f), 0.99999f);
+        float nzb = fminf(fmaxf((pt.z - world_box[2]) * world_box[5], 0.0f), 0.99999f);
+        float g20[20];
+        if (hit && !blind_zero) {
+            lookup_spatial_f4_v5(params_ema, max_levels, nxb, nyb, nzb, nr.x, nr.y, nr.z, g20);
+        }
+
+        half* my_a = s_a + wid * (32 * 48) + lane * 48;
+        bool need_diff = (hit && wd > 0.02f);
+        if (__syncthreads_or(need_diff ? 1 : 0)) {
+            if (need_diff) {
+                geom[9] = da.x * wd; geom[10] = da.y * wd; geom[11] = da.z * wd;
+                float xd[48];
+                pack_diff_48_v5(g20, geom, nxb, nyb, nzb, xd, blind_zero);
+                #pragma unroll
+                for (int k = 0; k < 48; ++k) my_a[k] = __float2half(xd[k]);
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 48; ++k) my_a[k] = __float2half(0.0f);
+            }
+            float zd[4], zg[4];
+            run_v5_head_wmma_256_lean(
+                s_wt, s_a, s_b0, s_b1, s_w2, s_b2,
+                params_ema + V5_HEAD_DIFF_BASE, mlp_ema_f16_t + 0 * V5_F16_PER_HEAD,
+                tid, wid, lane, zd,
+                params_ema + V5_GUIDE_BASE, s_gw2, s_gb2, zg
+            );
+            if (need_diff) {
+                float a0 = blind_zero ? 1.0f : (da.x * wd), a1 = blind_zero ? 1.0f : (da.y * wd), a2 = blind_zero ? 1.0f : (da.z * wd);
+                d_out = make_float4(softplus_v5(zd[0]) * a0, softplus_v5(zd[1]) * a1, softplus_v5(zd[2]) * a2, softplus_v5(zd[3]));
+                g_out = make_float4(blind_zero ? nr.x : tanhf(zg[0]), blind_zero ? nr.y : tanhf(zg[1]), blind_zero ? nr.z : tanhf(zg[2]), blind_zero ? 0.0f : sigmoid_v5(zg[3]));
+            }
+        }
+
+        bool need_spec = (hit && sf > 0.04f);
+        if (__syncthreads_or(need_spec ? 1 : 0)) {
+            if (need_spec) {
+                geom[9] = sa.x * sf; geom[10] = sa.y * sf; geom[11] = sa.z * sf;
+                float xs[48];
+                pack_spec_48_v5(g20, geom, nxb, nyb, nzb, xs, blind_zero);
+                #pragma unroll
+                for (int k = 0; k < 48; ++k) my_a[k] = __float2half(xs[k]);
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 48; ++k) my_a[k] = __float2half(0.0f);
+            }
+            float zs[4];
+            run_v5_head_wmma_256_lean(s_wt, s_a, s_b0, s_b1, s_w2, s_b2, params_ema + V5_HEAD_SPEC_BASE, mlp_ema_f16_t + 1 * V5_F16_PER_HEAD, tid, wid, lane, zs);
+            if (need_spec) {
+                float s0 = blind_zero ? 1.0f : (sa.x * sf), s1 = blind_zero ? 1.0f : (sa.y * sf), s2 = blind_zero ? 1.0f : (sa.z * sf);
+                s_out = make_float4(softplus_v5(zs[0]) * s0, softplus_v5(zs[1]) * s1, softplus_v5(zs[2]) * s2, softplus_v5(zs[3]));
+            }
+        }
+
+        bool has_sun = ((env[4] + env[5] + env[6]) > 1e-4f);
+        if (has_sun && use_shadow_head != 0) {
+            if (hit) {
+                float s8[8];
+                if (!blind_zero) lookup_shad_f2_v5(params_ema, max_levels, nxb, nyb, nzb, nr.x, nr.y, nr.z, env[0], env[1], env[2], s8);
+                float xv[48];
+                pack_shad_48_v5(s8, geom, env, nxb, nyb, nzb, xv, blind_zero);
+                #pragma unroll
+                for (int k = 0; k < 48; ++k) my_a[k] = __float2half(xv[k]);
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 48; ++k) my_a[k] = __float2half(0.0f);
+            }
+            float zv[4];
+            run_v5_head_wmma_256_lean(s_wt, s_a, s_b0, s_b1, s_w2, s_b2, params_ema + V5_HEAD_SHAD_BASE, mlp_ema_f16_t + 2 * V5_F16_PER_HEAD, tid, wid, lane, zv);
+            if (hit) sh_out = make_float4(sigmoid_v5(zv[0]), sigmoid_v5(zv[1]), sigmoid_v5(zv[2]), softplus_v5(zv[3]));
+        }
+    }
+
+    if (valid) {
+        diff_pred_unc[pix] = d_out;
+        spec_pred_unc[pix] = s_out;
+        guide_pred[pix] = g_out;
+        shad_pred_unc[pix] = sh_out;
+        if ((px ^ 1) < W) {
+            diff_pred_unc[pix_n] = copy_ok ? d_out : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            spec_pred_unc[pix_n] = copy_ok ? s_out : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            guide_pred[pix_n] = copy_ok ? g_out : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            shad_pred_unc[pix_n] = copy_ok ? sh_out : make_float4(1.0f, 1.0f, 1.0f, 0.0f);
+        }
     }
 }

@@ -88,6 +88,9 @@ class AaaRenderConfig:
     use_shadow_head: bool = False
     fast_opts: int = 0
     train_every: int = 1
+    warmup_frames: int = 0
+    steady_steps: int = 0
+    cv_max_levels: int = 0
 
     def as_kwargs(self) -> Dict[str, object]:
         return {
@@ -114,6 +117,9 @@ class AaaRenderConfig:
             "use_shadow_head": bool(self.use_shadow_head),
             "fast_opts": int(self.fast_opts),
             "train_every": int(self.train_every),
+            "warmup_frames": int(self.warmup_frames),
+            "steady_steps": int(self.steady_steps),
+            "cv_max_levels": int(self.cv_max_levels),
         }
 
 
