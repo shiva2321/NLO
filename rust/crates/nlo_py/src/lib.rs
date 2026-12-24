@@ -1899,6 +1899,7 @@ impl RustAaaGiEngine {
         d.set_item("total_ms", res.total_ms)?;
         d.set_item("gpu_only_ms", res.gpu_only_ms)?;
         d.set_item("solver_ms", res.solver_ms)?;
+        d.set_item("taa_ms", res.taa_ms)?;
         d.set_item("nedo_did_train", res.nedo_did_train)?;
         d.set_item("glossy_rays_skipped", res.glossy_rays_skipped)?;
         d.set_item("glossy_rays_traced", res.glossy_rays_traced)?;
@@ -2050,6 +2051,38 @@ impl RustAaaGiEngine {
         d.set_item("cons_err", res.2)?;
         d.set_item("init_parity_err", res.3)?;
         d.set_item("max_rel_fd", res.4)?;
+        Ok(d)
+    }
+
+    #[pyo3(signature = (cap_mode=2, pass_k=0, use_live_gb=false, seed=39))]
+    pub fn lean_sym_spec_audit_invariants<'py>(
+        &mut self,
+        py: Python<'py>,
+        cap_mode: i32,
+        pass_k: i32,
+        use_live_gb: bool,
+        seed: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let res = if let Some(ws) = self.ws.as_mut() {
+            ws.lean_sym_spec_audit_invariants(&self.eng, &self.kernels, cap_mode, pass_k, use_live_gb, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?
+        } else {
+            #[cfg(windows)]
+            {
+                let hw = self.hwrt.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+                hw.lean_sym_spec_audit_invariants(cap_mode, pass_k, use_live_gb, seed)
+                    .map_err(PyRuntimeError::new_err)?
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(PyRuntimeError::new_err("No AAA workspace"));
+            }
+        };
+        let d = PyDict::new(py);
+        d.set_item("sym_err", res.0)?;
+        d.set_item("max_prin_viol", res.1)?;
+        d.set_item("cons_err", res.2)?;
+        d.set_item("smem_vs_ref_max_abs", res.3)?;
         Ok(d)
     }
 

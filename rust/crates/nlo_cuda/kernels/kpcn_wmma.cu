@@ -1530,3 +1530,1014 @@ extern "C" __global__ void kpcn_spatial_p2_composite_kernel(
         out_rgba8[pix] = rb | (gb << 8) | (bb << 16) | 0xFF000000U;
     }
 }
+
+// ====================================================================================================
+// exp_039a Lean Pure-SMEM Symmetric Conservative Specular Flux (dz == 0, zero h8, zero MLP, zero train)
+// Diffuse & direct stay bit-for-bit identical to H9 (`kpcn_spatial_p0/p1/p2`), while specular runs
+// strictly symmetric conservative flux: CAP=0 (fixed8: c_pq <= 1/8), CAP=2 (lazy_sym: w/(1+max(Sp,Sq))).
+// ====================================================================================================
+
+__device__ __forceinline__ float kpcn_pow16(float x) {
+    float x2 = x * x; float x4 = x2 * x2; float x8 = x4 * x4; return x8 * x8;
+}
+__device__ __forceinline__ float kpcn_pow64(float x) {
+    float x16 = kpcn_pow16(x); float x32 = x16 * x16; return x32 * x32;
+}
+__device__ __forceinline__ float kpcn_pow128(float x) {
+    float x64 = kpcn_pow64(x); return x64 * x64;
+}
+
+template<int CAP>
+__device__ __forceinline__ float kpcn_sym_spec_w_raw(
+    float tp, float3 np, float rp, float htp, unsigned int midp, float3 ptp,
+    int xq, int yq, uint4 gbq,
+    int pass_k, float kd,
+    int W, int H,
+    float fx, float fy, float fz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float jx, float jy
+) {
+    float tq = __uint_as_float(gbq.x);
+    if (tq < 0.0f || gbq.w != midp) return 0.0f;
+    float2 rhq = __half22float2(*reinterpret_cast<const half2*>(&gbq.z));
+    float rq = rhq.x, htq = rhq.y;
+    if (pass_k == 1 && (rp < 0.12f || rq < 0.12f)) return 0.0f;
+    if (pass_k == 2 && (rp < 0.22f || rq < 0.22f)) return 0.0f;
+    float3 nq = kpcn_unpack_oct16(gbq.y);
+    float nd = fmaxf(fminf(np.x * nq.x + np.y * nq.y + np.z * nq.z, 1.0f), 0.0f);
+    float r_mean = 0.5f * (rp + rq);
+    float dr = fabsf(rp - rq);
+    bool is_mir = (pass_k == 0) && (r_mean < 0.055f);
+    bool bumpy = (pass_k == 2) ? true : (!is_mir && r_mean >= 0.14f);
+    float nd_min = is_mir ? 0.96f : (bumpy ? 0.68f : 0.88f);
+    float dr_tol = is_mir ? 0.02f : (bumpy ? (0.05f + 0.12f * r_mean) : 0.04f);
+    if (nd < nd_min || dr > dr_tol) return 0.0f;
+    if (is_mir && (htp > 0.02f || htq > 0.02f)) {
+        if (!(htp > 0.02f && htq > 0.02f && fabsf(htp - htq) <= fmaxf(0.18f * fmaxf(htp, htq), 0.20f))) {
+            return 0.0f;
+        }
+    }
+    float3 ptq = kpcn_reconstruct_rel_pos(xq, yq, tq, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+    float vx = ptq.x - ptp.x, vy = ptq.y - ptp.y, vz = ptq.z - ptp.z;
+    float dp_sym = fmaxf(fabsf(vx * np.x + vy * np.y + vz * np.z), fabsf(vx * nq.x + vy * nq.y + vz * nq.z));
+    float t_sym = fmaxf(0.5f * (tp + tq), 0.0f);
+    float sigma_ps = fmaxf(0.030f * t_sym, 0.012f);
+    float dp_tol = is_mir ? (sigma_ps * 2.0f) : (bumpy ? (sigma_ps * 4.0f) : (sigma_ps * 3.5f));
+    if (dp_sym > dp_tol) return 0.0f;
+    float nd_p = is_mir ? kpcn_pow128(nd) : (bumpy ? kpcn_pow16(nd) : kpcn_pow128(nd));
+    float dr_sig = is_mir ? 0.015f : (bumpy ? 0.05f : 0.03f);
+    float k_mul = (pass_k == 0) ? 1.0f : ((pass_k == 1) ? 0.80f : 0.55f);
+    float w0 = k_mul * kd * nd_p * __expf(-dp_sym / sigma_ps - dr / dr_sig);
+    float lo = (CAP == 2) ? 0.002f : 0.02f;
+    float hi = (CAP == 2) ? 0.995f : 0.96f;
+    float u = fminf(fmaxf(w0, lo), hi);
+    return (CAP == 2) ? u : (0.125f * u);
+}
+
+// Pass 0: Fixed8 (18x18 SMEM, zero extra bytes, zero extra barriers vs H9)
+extern "C" __global__ void kpcn_sym_spec_p0_fixed8_kernel(
+    const float4* __restrict__ diff_hist,
+    const float4* __restrict__ spec_hist,
+    const float4* __restrict__ dir_hist,
+    const float4* __restrict__ chat_d_in,
+    const float4* __restrict__ chat_s_in,
+    const uint4*  __restrict__ pack_gb,
+    KpcnHalf4* __restrict__ diff_out,
+    KpcnHalf4* __restrict__ spec_out,
+    KpcnHalf4* __restrict__ dir_out,
+    int W, int H, int split_mode,
+    float fx, float fy, float fz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float jx, float jy
+) {
+    __shared__ uint4     s_gb[18 * 18];
+    __shared__ KpcnHalf4 s_d[18 * 18];
+    __shared__ KpcnHalf4 s_s[18 * 18];
+    __shared__ KpcnHalf4 s_r[18 * 18];
+
+    int bx = (int)blockIdx.x * 16;
+    int by = (int)blockIdx.y * 16;
+    int tid = (int)threadIdx.y * 16 + (int)threadIdx.x;
+
+    for (int i = tid; i < 18 * 18; i += 256) {
+        int ty = i / 18;
+        int tx = i - ty * 18;
+        int gx = bx + tx - 1;
+        int gy = by + ty - 1;
+        if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
+            int p = gy * W + gx;
+            uint4 gb = __ldg(&pack_gb[p]);
+            s_gb[i] = gb;
+            if (__uint_as_float(gb.x) >= 0.0f) {
+                float4 dv = __ldg(&diff_hist[p]);
+                float4 sv = __ldg(&spec_hist[p]);
+                float4 rv = __ldg(&dir_hist[p]);
+                if (split_mode == 1) {
+                    float4 cd = __ldg(&chat_d_in[p]);
+                    float4 cs = __ldg(&chat_s_in[p]);
+                    dv.x -= cd.x; dv.y -= cd.y; dv.z -= cd.z;
+                    sv.x -= cs.x; sv.y -= cs.y; sv.z -= cs.z;
+                }
+                s_d[i] = kpcn_f3_to_h4(dv.x, dv.y, dv.z);
+                s_s[i] = kpcn_f3_to_h4(sv.x, sv.y, sv.z);
+                s_r[i] = kpcn_f3_to_h4(rv.x, rv.y, rv.z);
+            } else {
+                KpcnHalf4 z = kpcn_f3_to_h4(0.0f, 0.0f, 0.0f);
+                s_d[i] = z; s_s[i] = z; s_r[i] = z;
+            }
+        } else {
+            s_gb[i] = make_uint4(__float_as_uint(-1.0f), 0U, 0U, 0U);
+            KpcnHalf4 z = kpcn_f3_to_h4(0.0f, 0.0f, 0.0f);
+            s_d[i] = z; s_s[i] = z; s_r[i] = z;
+        }
+    }
+    __syncthreads();
+
+    int x = bx + (int)threadIdx.x;
+    int y = by + (int)threadIdx.y;
+    if (x >= W || y >= H) return;
+    int pix = y * W + x;
+    int si = ((int)threadIdx.y + 1) * 18 + ((int)threadIdx.x + 1);
+    uint4 gbc = s_gb[si];
+    float tc = __uint_as_float(gbc.x);
+    if (tc < 0.0f) {
+        KpcnHalf4 z = kpcn_f3_to_h4(0.0f, 0.0f, 0.0f);
+        diff_out[pix] = z; spec_out[pix] = z; dir_out[pix] = z;
+        return;
+    }
+
+    float3 nr = kpcn_unpack_oct16(gbc.y);
+    float2 rhc = __half22float2(*reinterpret_cast<const half2*>(&gbc.z));
+    float rough = rhc.x, ht_c = rhc.y;
+    unsigned int mid_c = gbc.w;
+    float3 pt = kpcn_reconstruct_rel_pos(x, y, tc, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+
+    float3 cd = kpcn_h4_to_f3(s_d[si]);
+    float3 cs = kpcn_h4_to_f3(s_s[si]);
+    float3 cr = kpcn_h4_to_f3(s_r[si]);
+
+    float sigma_pd = fmaxf(0.045f * tc, 0.018f) * 1.25f;
+    float sigma_pr = fmaxf(0.022f * tc, 0.009f);
+    float3 d_acc = cd, r_acc = cr, s_acc = cs;
+    float d_ws = 1.0f, r_ws = 1.0f;
+
+    #pragma unroll
+    for (int dy = -1; dy <= 1; ++dy) {
+        #pragma unroll
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int qi = si + dy * 18 + dx;
+            uint4 gbq = s_gb[qi];
+            float tq = __uint_as_float(gbq.x);
+            if (tq < 0.0f) continue;
+            float3 nrq = kpcn_unpack_oct16(gbq.y);
+            float nd = fmaxf(nr.x * nrq.x + nr.y * nrq.y + nr.z * nrq.z, 0.0f);
+            float3 ptq = kpcn_reconstruct_rel_pos(x + dx, y + dy, tq, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+            float dp = fabsf((ptq.x - pt.x) * nr.x + (ptq.y - pt.y) * nr.y + (ptq.z - pt.z) * nr.z);
+            bool same_m = (gbq.w == mid_c);
+            float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+
+            if (nd >= 0.72f && dp <= sigma_pd * 4.0f) {
+                float3 dq = kpcn_h4_to_f3(s_d[qi]);
+                float w = kd * powf(nd, 64.0f) * expf(-dp / sigma_pd) * (same_m ? 1.0f : 0.35f);
+                d_acc.x += w * dq.x; d_acc.y += w * dq.y; d_acc.z += w * dq.z;
+                d_ws += w;
+            }
+            if (same_m && nd >= 0.85f && dp <= sigma_pr * 3.5f) {
+                float3 rq = kpcn_h4_to_f3(s_r[qi]);
+                float wr = 0.225f * powf(nd, 128.0f) * expf(-dp / sigma_pr);
+                r_acc.x += wr * rq.x; r_acc.y += wr * rq.y; r_acc.z += wr * rq.z;
+                r_ws += wr;
+            }
+            float cs_pq = kpcn_sym_spec_w_raw<0>(
+                tc, nr, rough, ht_c, mid_c, pt, x + dx, y + dy, gbq, 0, kd,
+                W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy
+            );
+            if (cs_pq > 0.0f) {
+                float3 sq = kpcn_h4_to_f3(s_s[qi]);
+                s_acc.x += cs_pq * (sq.x - cs.x);
+                s_acc.y += cs_pq * (sq.y - cs.y);
+                s_acc.z += cs_pq * (sq.z - cs.z);
+            }
+        }
+    }
+
+    float idw = 1.0f / fmaxf(d_ws, 1e-8f);
+    float irw = 1.0f / fmaxf(r_ws, 1e-8f);
+    diff_out[pix] = kpcn_f3_to_h4(d_acc.x * idw, d_acc.y * idw, d_acc.z * idw);
+    dir_out[pix]  = kpcn_f3_to_h4(r_acc.x * irw, r_acc.y * irw, r_acc.z * irw);
+    spec_out[pix] = kpcn_f3_to_h4(s_acc.x, s_acc.y, s_acc.z);
+}
+
+// Pass 0: LazySym (20x20 s_gb + 18x18 s_S in SMEM, zero extra DRAM/launch)
+extern "C" __global__ void kpcn_sym_spec_p0_lazy_kernel(
+    const float4* __restrict__ diff_hist,
+    const float4* __restrict__ spec_hist,
+    const float4* __restrict__ dir_hist,
+    const float4* __restrict__ chat_d_in,
+    const float4* __restrict__ chat_s_in,
+    const uint4*  __restrict__ pack_gb,
+    KpcnHalf4* __restrict__ diff_out,
+    KpcnHalf4* __restrict__ spec_out,
+    KpcnHalf4* __restrict__ dir_out,
+    int W, int H, int split_mode,
+    float fx, float fy, float fz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float jx, float jy
+) {
+    __shared__ uint4     s_gb[20 * 20];
+    __shared__ KpcnHalf4 s_d[18 * 18];
+    __shared__ KpcnHalf4 s_s[18 * 18];
+    __shared__ KpcnHalf4 s_r[18 * 18];
+    __shared__ float     s_S[18 * 18];
+
+    int bx = (int)blockIdx.x * 16;
+    int by = (int)blockIdx.y * 16;
+    int tid = (int)threadIdx.y * 16 + (int)threadIdx.x;
+
+    for (int i = tid; i < 20 * 20; i += 256) {
+        int ty = i / 20;
+        int tx = i - ty * 20;
+        int gx = bx + tx - 2;
+        int gy = by + ty - 2;
+        if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
+            s_gb[i] = __ldg(&pack_gb[gy * W + gx]);
+        } else {
+            s_gb[i] = make_uint4(__float_as_uint(-1.0f), 0U, 0U, 0U);
+        }
+    }
+    for (int i = tid; i < 18 * 18; i += 256) {
+        int ty = i / 18;
+        int tx = i - ty * 18;
+        int gx = bx + tx - 1;
+        int gy = by + ty - 1;
+        if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
+            int p = gy * W + gx;
+            float4 dv = __ldg(&diff_hist[p]);
+            float4 sv = __ldg(&spec_hist[p]);
+            float4 rv = __ldg(&dir_hist[p]);
+            if (split_mode == 1) {
+                float4 cd = __ldg(&chat_d_in[p]);
+                float4 cs = __ldg(&chat_s_in[p]);
+                dv.x -= cd.x; dv.y -= cd.y; dv.z -= cd.z;
+                sv.x -= cs.x; sv.y -= cs.y; sv.z -= cs.z;
+            }
+            s_d[i] = kpcn_f3_to_h4(dv.x, dv.y, dv.z);
+            s_s[i] = kpcn_f3_to_h4(sv.x, sv.y, sv.z);
+            s_r[i] = kpcn_f3_to_h4(rv.x, rv.y, rv.z);
+        } else {
+            KpcnHalf4 z = kpcn_f3_to_h4(0.0f, 0.0f, 0.0f);
+            s_d[i] = z; s_s[i] = z; s_r[i] = z;
+        }
+    }
+    __syncthreads();
+
+    // Compute exact S_p for all 18x18 sites in SMEM using the 20x20 s_gb halo
+    for (int i = tid; i < 18 * 18; i += 256) {
+        int ly = i / 18;
+        int lx = i - ly * 18;
+        int gi = (ly + 1) * 20 + (lx + 1);
+        uint4 gbp = s_gb[gi];
+        float tp = __uint_as_float(gbp.x);
+        if (tp < 0.0f) {
+            s_S[i] = 0.0f;
+            continue;
+        }
+        int gx = bx + lx - 1;
+        int gy = by + ly - 1;
+        float3 np = kpcn_unpack_oct16(gbp.y);
+        float2 rhp = __half22float2(*reinterpret_cast<const half2*>(&gbp.z));
+        float3 ptp = kpcn_reconstruct_rel_pos(gx, gy, tp, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+        float sp = 0.0f;
+        #pragma unroll
+        for (int dy = -1; dy <= 1; ++dy) {
+            #pragma unroll
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+                sp += kpcn_sym_spec_w_raw<2>(
+                    tp, np, rhp.x, rhp.y, gbp.w, ptp, gx + dx, gy + dy, s_gb[gi + dy * 20 + dx],
+                    0, kd, W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy
+                );
+            }
+        }
+        s_S[i] = sp;
+    }
+    __syncthreads();
+
+    int x = bx + (int)threadIdx.x;
+    int y = by + (int)threadIdx.y;
+    if (x >= W || y >= H) return;
+    int pix = y * W + x;
+    int si = ((int)threadIdx.y + 1) * 18 + ((int)threadIdx.x + 1);
+    int gi = ((int)threadIdx.y + 2) * 20 + ((int)threadIdx.x + 2);
+    uint4 gbc = s_gb[gi];
+    float tc = __uint_as_float(gbc.x);
+    if (tc < 0.0f) {
+        KpcnHalf4 z = kpcn_f3_to_h4(0.0f, 0.0f, 0.0f);
+        diff_out[pix] = z; spec_out[pix] = z; dir_out[pix] = z;
+        return;
+    }
+
+    float3 nr = kpcn_unpack_oct16(gbc.y);
+    float2 rhc = __half22float2(*reinterpret_cast<const half2*>(&gbc.z));
+    float rough = rhc.x, ht_c = rhc.y;
+    unsigned int mid_c = gbc.w;
+    float3 pt = kpcn_reconstruct_rel_pos(x, y, tc, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+    float sp_c = s_S[si];
+
+    float3 cd = kpcn_h4_to_f3(s_d[si]);
+    float3 cs = kpcn_h4_to_f3(s_s[si]);
+    float3 cr = kpcn_h4_to_f3(s_r[si]);
+
+    float sigma_pd = fmaxf(0.045f * tc, 0.018f) * 1.25f;
+    float sigma_pr = fmaxf(0.022f * tc, 0.009f);
+    float3 d_acc = cd, r_acc = cr, s_acc = cs;
+    float d_ws = 1.0f, r_ws = 1.0f;
+
+    #pragma unroll
+    for (int dy = -1; dy <= 1; ++dy) {
+        #pragma unroll
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int qi = si + dy * 18 + dx;
+            uint4 gbq = s_gb[gi + dy * 20 + dx];
+            float tq = __uint_as_float(gbq.x);
+            if (tq < 0.0f) continue;
+            float3 nrq = kpcn_unpack_oct16(gbq.y);
+            float nd = fmaxf(nr.x * nrq.x + nr.y * nrq.y + nr.z * nrq.z, 0.0f);
+            float3 ptq = kpcn_reconstruct_rel_pos(x + dx, y + dy, tq, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+            float dp = fabsf((ptq.x - pt.x) * nr.x + (ptq.y - pt.y) * nr.y + (ptq.z - pt.z) * nr.z);
+            bool same_m = (gbq.w == mid_c);
+            float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+
+            if (nd >= 0.72f && dp <= sigma_pd * 4.0f) {
+                float3 dq = kpcn_h4_to_f3(s_d[qi]);
+                float w = kd * powf(nd, 64.0f) * expf(-dp / sigma_pd) * (same_m ? 1.0f : 0.35f);
+                d_acc.x += w * dq.x; d_acc.y += w * dq.y; d_acc.z += w * dq.z;
+                d_ws += w;
+            }
+            if (same_m && nd >= 0.85f && dp <= sigma_pr * 3.5f) {
+                float3 rq = kpcn_h4_to_f3(s_r[qi]);
+                float wr = 0.225f * powf(nd, 128.0f) * expf(-dp / sigma_pr);
+                r_acc.x += wr * rq.x; r_acc.y += wr * rq.y; r_acc.z += wr * rq.z;
+                r_ws += wr;
+            }
+            float w_raw = kpcn_sym_spec_w_raw<2>(
+                tc, nr, rough, ht_c, mid_c, pt, x + dx, y + dy, gbq, 0, kd,
+                W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy
+            );
+            if (w_raw > 0.0f) {
+                float cs_pq = w_raw / (1.0f + fmaxf(sp_c, s_S[qi]));
+                float3 sq = kpcn_h4_to_f3(s_s[qi]);
+                s_acc.x += cs_pq * (sq.x - cs.x);
+                s_acc.y += cs_pq * (sq.y - cs.y);
+                s_acc.z += cs_pq * (sq.z - cs.z);
+            }
+        }
+    }
+
+    float idw = 1.0f / fmaxf(d_ws, 1e-8f);
+    float irw = 1.0f / fmaxf(r_ws, 1e-8f);
+    diff_out[pix] = kpcn_f3_to_h4(d_acc.x * idw, d_acc.y * idw, d_acc.z * idw);
+    dir_out[pix]  = kpcn_f3_to_h4(r_acc.x * irw, r_acc.y * irw, r_acc.z * irw);
+    spec_out[pix] = kpcn_f3_to_h4(s_acc.x, s_acc.y, s_acc.z);
+}
+
+// Pass 1: Fixed8 (matches H9 __ldg layout, symmetric fixed8 specular)
+extern "C" __global__ void kpcn_sym_spec_p1_fixed8_kernel(
+    const KpcnHalf4* __restrict__ diff_in,
+    const KpcnHalf4* __restrict__ spec_in,
+    const uint4*     __restrict__ pack_gb,
+    KpcnHalf4* __restrict__ diff_out,
+    KpcnHalf4* __restrict__ spec_out,
+    int W, int H,
+    float fx, float fy, float fz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float jx, float jy
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pix >= W * H) return;
+    uint4 gbc = __ldg(&pack_gb[pix]);
+    float tc = __uint_as_float(gbc.x);
+    if (tc < 0.0f) {
+        KpcnHalf4 z = kpcn_f3_to_h4(0.0f, 0.0f, 0.0f);
+        diff_out[pix] = z; spec_out[pix] = z;
+        return;
+    }
+
+    int x = pix % W, y = pix / W;
+    float3 nr = kpcn_unpack_oct16(gbc.y);
+    float2 rhc = __half22float2(*reinterpret_cast<const half2*>(&gbc.z));
+    float rough = rhc.x, ht_c = rhc.y;
+    unsigned int mid_c = gbc.w;
+    float3 pt = kpcn_reconstruct_rel_pos(x, y, tc, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+
+    float3 cd = kpcn_h4_to_f3(kpcn_ldg_h4(&diff_in[pix]));
+    float3 cs = kpcn_h4_to_f3(kpcn_ldg_h4(&spec_in[pix]));
+    float sigma_pd = fmaxf(0.045f * tc, 0.018f) * 1.75f;
+    float3 d_acc = cd;
+    float d_ws = 1.0f;
+
+    #pragma unroll
+    for (int dy = -1; dy <= 1; ++dy) {
+        int py = y + dy * 3;
+        if (py < 0 || py >= H) continue;
+        #pragma unroll
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int px = x + dx * 3;
+            if (px < 0 || px >= W) continue;
+            int qp = py * W + px;
+            uint4 gbq = __ldg(&pack_gb[qp]);
+            float tq = __uint_as_float(gbq.x);
+            if (tq < 0.0f) continue;
+            float3 nrq = kpcn_unpack_oct16(gbq.y);
+            float nd = fmaxf(nr.x * nrq.x + nr.y * nrq.y + nr.z * nrq.z, 0.0f);
+            if (nd < 0.72f) continue;
+            float3 ptq = kpcn_reconstruct_rel_pos(px, py, tq, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+            float dp = fabsf((ptq.x - pt.x) * nr.x + (ptq.y - pt.y) * nr.y + (ptq.z - pt.z) * nr.z);
+            if (dp > sigma_pd * 4.0f) continue;
+            float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+            float w = kd * powf(nd, 64.0f) * expf(-dp / sigma_pd) * ((gbq.w == mid_c) ? 1.0f : 0.35f);
+            float3 dq = kpcn_h4_to_f3(kpcn_ldg_h4(&diff_in[qp]));
+            d_acc.x += w * dq.x; d_acc.y += w * dq.y; d_acc.z += w * dq.z;
+            d_ws += w;
+        }
+    }
+    float idw = 1.0f / fmaxf(d_ws, 1e-8f);
+    diff_out[pix] = kpcn_f3_to_h4(d_acc.x * idw, d_acc.y * idw, d_acc.z * idw);
+
+    if (rough < 0.12f) {
+        spec_out[pix] = kpcn_f3_to_h4(cs.x, cs.y, cs.z);
+        return;
+    }
+    float3 s_acc = cs;
+    #pragma unroll
+    for (int dy = -1; dy <= 1; ++dy) {
+        int py = y + dy * 2;
+        if (py < 0 || py >= H) continue;
+        #pragma unroll
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int px = x + dx * 2;
+            if (px < 0 || px >= W) continue;
+            int qp = py * W + px;
+            uint4 gbq = __ldg(&pack_gb[qp]);
+            float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+            float cs_pq = kpcn_sym_spec_w_raw<0>(
+                tc, nr, rough, ht_c, mid_c, pt, px, py, gbq, 1, kd,
+                W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy
+            );
+            if (cs_pq > 0.0f) {
+                float3 sq = kpcn_h4_to_f3(kpcn_ldg_h4(&spec_in[qp]));
+                s_acc.x += cs_pq * (sq.x - cs.x);
+                s_acc.y += cs_pq * (sq.y - cs.y);
+                s_acc.z += cs_pq * (sq.z - cs.z);
+            }
+        }
+    }
+    spec_out[pix] = kpcn_f3_to_h4(s_acc.x, s_acc.y, s_acc.z);
+}
+
+// Pass 1: LazySym (24x24 s_gb + 20x20 s_S in SMEM for stride=2 specular; diffuse stride=3 stays __ldg)
+extern "C" __global__ void kpcn_sym_spec_p1_lazy_kernel(
+    const KpcnHalf4* __restrict__ diff_in,
+    const KpcnHalf4* __restrict__ spec_in,
+    const uint4*     __restrict__ pack_gb,
+    KpcnHalf4* __restrict__ diff_out,
+    KpcnHalf4* __restrict__ spec_out,
+    int W, int H,
+    float fx, float fy, float fz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float jx, float jy
+) {
+    __shared__ uint4 s_gb[24 * 24];
+    __shared__ float s_S[20 * 20];
+
+    int bx = (int)blockIdx.x * 16;
+    int by = (int)blockIdx.y * 16;
+    int tid = (int)threadIdx.y * 16 + (int)threadIdx.x;
+
+    for (int i = tid; i < 24 * 24; i += 256) {
+        int uy = i / 24;
+        int ux_ = i - uy * 24;
+        int gx = bx + ux_ - 4;
+        int gy = by + uy - 4;
+        if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
+            s_gb[i] = __ldg(&pack_gb[gy * W + gx]);
+        } else {
+            s_gb[i] = make_uint4(__float_as_uint(-1.0f), 0U, 0U, 0U);
+        }
+    }
+    __syncthreads();
+
+    for (int i = tid; i < 20 * 20; i += 256) {
+        int sy = i / 20;
+        int sx = i - sy * 20;
+        int gi = (sy + 2) * 24 + (sx + 2);
+        uint4 gbp = s_gb[gi];
+        float tp = __uint_as_float(gbp.x);
+        if (tp < 0.0f) { s_S[i] = 0.0f; continue; }
+        float2 rhp = __half22float2(*reinterpret_cast<const half2*>(&gbp.z));
+        if (rhp.x < 0.12f) { s_S[i] = 0.0f; continue; }
+        int gx = bx + sx - 2;
+        int gy = by + sy - 2;
+        float3 np = kpcn_unpack_oct16(gbp.y);
+        float3 ptp = kpcn_reconstruct_rel_pos(gx, gy, tp, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+        float sp = 0.0f;
+        #pragma unroll
+        for (int dy = -1; dy <= 1; ++dy) {
+            #pragma unroll
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+                sp += kpcn_sym_spec_w_raw<2>(
+                    tp, np, rhp.x, rhp.y, gbp.w, ptp, gx + dx * 2, gy + dy * 2,
+                    s_gb[gi + (dy * 2) * 24 + (dx * 2)], 1, kd,
+                    W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy
+                );
+            }
+        }
+        s_S[i] = sp;
+    }
+    __syncthreads();
+
+    int x = bx + (int)threadIdx.x;
+    int y = by + (int)threadIdx.y;
+    if (x >= W || y >= H) return;
+    int pix = y * W + x;
+    int si = ((int)threadIdx.y + 2) * 20 + ((int)threadIdx.x + 2);
+    int gi = ((int)threadIdx.y + 4) * 24 + ((int)threadIdx.x + 4);
+    uint4 gbc = s_gb[gi];
+    float tc = __uint_as_float(gbc.x);
+    if (tc < 0.0f) {
+        KpcnHalf4 z = kpcn_f3_to_h4(0.0f, 0.0f, 0.0f);
+        diff_out[pix] = z; spec_out[pix] = z;
+        return;
+    }
+
+    float3 nr = kpcn_unpack_oct16(gbc.y);
+    float2 rhc = __half22float2(*reinterpret_cast<const half2*>(&gbc.z));
+    float rough = rhc.x, ht_c = rhc.y;
+    unsigned int mid_c = gbc.w;
+    float3 pt = kpcn_reconstruct_rel_pos(x, y, tc, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+
+    float3 cd = kpcn_h4_to_f3(kpcn_ldg_h4(&diff_in[pix]));
+    float3 cs = kpcn_h4_to_f3(kpcn_ldg_h4(&spec_in[pix]));
+    float sigma_pd = fmaxf(0.045f * tc, 0.018f) * 1.75f;
+    float3 d_acc = cd;
+    float d_ws = 1.0f;
+
+    #pragma unroll
+    for (int dy = -1; dy <= 1; ++dy) {
+        int py = y + dy * 3;
+        if (py < 0 || py >= H) continue;
+        #pragma unroll
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int px = x + dx * 3;
+            if (px < 0 || px >= W) continue;
+            int qp = py * W + px;
+            uint4 gbq = __ldg(&pack_gb[qp]);
+            float tq = __uint_as_float(gbq.x);
+            if (tq < 0.0f) continue;
+            float3 nrq = kpcn_unpack_oct16(gbq.y);
+            float nd = fmaxf(nr.x * nrq.x + nr.y * nrq.y + nr.z * nrq.z, 0.0f);
+            if (nd < 0.72f) continue;
+            float3 ptq = kpcn_reconstruct_rel_pos(px, py, tq, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+            float dp = fabsf((ptq.x - pt.x) * nr.x + (ptq.y - pt.y) * nr.y + (ptq.z - pt.z) * nr.z);
+            if (dp > sigma_pd * 4.0f) continue;
+            float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+            float w = kd * powf(nd, 64.0f) * expf(-dp / sigma_pd) * ((gbq.w == mid_c) ? 1.0f : 0.35f);
+            float3 dq = kpcn_h4_to_f3(kpcn_ldg_h4(&diff_in[qp]));
+            d_acc.x += w * dq.x; d_acc.y += w * dq.y; d_acc.z += w * dq.z;
+            d_ws += w;
+        }
+    }
+    float idw = 1.0f / fmaxf(d_ws, 1e-8f);
+    diff_out[pix] = kpcn_f3_to_h4(d_acc.x * idw, d_acc.y * idw, d_acc.z * idw);
+
+    if (rough < 0.12f) {
+        spec_out[pix] = kpcn_f3_to_h4(cs.x, cs.y, cs.z);
+        return;
+    }
+    float sp_c = s_S[si];
+    float3 s_acc = cs;
+    #pragma unroll
+    for (int dy = -1; dy <= 1; ++dy) {
+        int py = y + dy * 2;
+        if (py < 0 || py >= H) continue;
+        #pragma unroll
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int px = x + dx * 2;
+            if (px < 0 || px >= W) continue;
+            uint4 gbq = s_gb[gi + (dy * 2) * 24 + (dx * 2)];
+            float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+            float w_raw = kpcn_sym_spec_w_raw<2>(
+                tc, nr, rough, ht_c, mid_c, pt, px, py, gbq, 1, kd,
+                W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy
+            );
+            if (w_raw > 0.0f) {
+                float cs_pq = w_raw / (1.0f + fmaxf(sp_c, s_S[si + (dy * 2) * 20 + (dx * 2)]));
+                float3 sq = kpcn_h4_to_f3(kpcn_ldg_h4(&spec_in[py * W + px]));
+                s_acc.x += cs_pq * (sq.x - cs.x);
+                s_acc.y += cs_pq * (sq.y - cs.y);
+                s_acc.z += cs_pq * (sq.z - cs.z);
+            }
+        }
+    }
+    spec_out[pix] = kpcn_f3_to_h4(s_acc.x, s_acc.y, s_acc.z);
+}
+
+// Pass 2 + Composite: Fixed8 (matches H9 __ldg layout, symmetric fixed8 specular)
+extern "C" __global__ void kpcn_sym_spec_p2_comp_fixed8_kernel(
+    const KpcnHalf4* __restrict__ diff_in,
+    const KpcnHalf4* __restrict__ spec_in,
+    const KpcnHalf4* __restrict__ dir_in,
+    const float4* __restrict__ vol_in,
+    const uint4*  __restrict__ pack_gb,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    const float4* __restrict__ g_emit,
+    const float4* __restrict__ chat_d_in,
+    const float4* __restrict__ chat_s_in,
+    float* __restrict__ out_rgb,
+    unsigned int* __restrict__ out_rgba8,
+    int W, int H, float exposure, int split_mode,
+    float fx, float fy, float fz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float jx, float jy,
+    int use_envbrdf
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pix >= W * H) return;
+
+    float4 em = __ldg(&g_emit[pix]);
+    float r = em.x, g = em.y, b = em.z;
+    uint4 gbc = __ldg(&pack_gb[pix]);
+    float tc = __uint_as_float(gbc.x);
+    if (tc >= 0.0f) {
+        int x = pix % W, y = pix / W;
+        float3 nr = kpcn_unpack_oct16(gbc.y);
+        float2 rhc = __half22float2(*reinterpret_cast<const half2*>(&gbc.z));
+        float rough = rhc.x, ht_c = rhc.y;
+        unsigned int mid_c = gbc.w;
+        float3 pt = kpcn_reconstruct_rel_pos(x, y, tc, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+
+        float3 cd = kpcn_h4_to_f3(kpcn_ldg_h4(&diff_in[pix]));
+        float3 cs = kpcn_h4_to_f3(kpcn_ldg_h4(&spec_in[pix]));
+        float3 dd = kpcn_h4_to_f3(kpcn_ldg_h4(&dir_in[pix]));
+        float sigma_pd = fmaxf(0.045f * tc, 0.018f) * 2.75f;
+        float3 d_acc = cd;
+        float d_ws = 1.0f;
+
+        #pragma unroll
+        for (int dy = -1; dy <= 1; ++dy) {
+            int py = y + dy * 7;
+            if (py < 0 || py >= H) continue;
+            #pragma unroll
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int px = x + dx * 7;
+                if (px < 0 || px >= W) continue;
+                int qp = py * W + px;
+                uint4 gbq = __ldg(&pack_gb[qp]);
+                float tq = __uint_as_float(gbq.x);
+                if (tq < 0.0f) continue;
+                float3 nrq = kpcn_unpack_oct16(gbq.y);
+                float nd = fmaxf(nr.x * nrq.x + nr.y * nrq.y + nr.z * nrq.z, 0.0f);
+                if (nd < 0.72f) continue;
+                float3 ptq = kpcn_reconstruct_rel_pos(px, py, tq, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+                float dp = fabsf((ptq.x - pt.x) * nr.x + (ptq.y - pt.y) * nr.y + (ptq.z - pt.z) * nr.z);
+                if (dp > sigma_pd * 4.0f) continue;
+                float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+                float w = 0.5f * kd * powf(nd, 64.0f) * expf(-dp / sigma_pd) * ((gbq.w == mid_c) ? 1.0f : 0.35f);
+                float3 dq = kpcn_h4_to_f3(kpcn_ldg_h4(&diff_in[qp]));
+                d_acc.x += w * dq.x; d_acc.y += w * dq.y; d_acc.z += w * dq.z;
+                d_ws += w;
+            }
+        }
+        float idw = 1.0f / fmaxf(d_ws, 1e-8f);
+        float3 di = make_float3(d_acc.x * idw, d_acc.y * idw, d_acc.z * idw);
+
+        float3 si = cs;
+        if (rough >= 0.22f) {
+            #pragma unroll
+            for (int dy = -1; dy <= 1; ++dy) {
+                int py = y + dy * 3;
+                if (py < 0 || py >= H) continue;
+                #pragma unroll
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    int px = x + dx * 3;
+                    if (px < 0 || px >= W) continue;
+                    int qp = py * W + px;
+                    uint4 gbq = __ldg(&pack_gb[qp]);
+                    float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+                    float cs_pq = kpcn_sym_spec_w_raw<0>(
+                        tc, nr, rough, ht_c, mid_c, pt, px, py, gbq, 2, kd,
+                        W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy
+                    );
+                    if (cs_pq > 0.0f) {
+                        float3 sq = kpcn_h4_to_f3(kpcn_ldg_h4(&spec_in[qp]));
+                        si.x += cs_pq * (sq.x - cs.x);
+                        si.y += cs_pq * (sq.y - cs.y);
+                        si.z += cs_pq * (sq.z - cs.z);
+                    }
+                }
+            }
+        }
+
+        float3 chat_d = make_float3(0.0f, 0.0f, 0.0f), chat_s = make_float3(0.0f, 0.0f, 0.0f);
+        if (split_mode == 1) {
+            float4 cd4 = __ldg(&chat_d_in[pix]);
+            float4 cs4 = __ldg(&chat_s_in[pix]);
+            chat_d = make_float3(cd4.x, cd4.y, cd4.z);
+            chat_s = make_float3(cs4.x, cs4.y, cs4.z);
+        }
+        float4 da = __ldg(&g_diff_alb[pix]);
+        float4 sa = __ldg(&g_spec_alb[pix]);
+        float wd = da.w, sf = sa.w;
+        float dk0 = fmaxf(da.x * wd, 0.03f), dk1 = fmaxf(da.y * wd, 0.03f), dk2 = fmaxf(da.z * wd, 0.03f);
+        float sk0 = fmaxf(sa.x * sf, 0.03f), sk1 = fmaxf(sa.y * sf, 0.03f), sk2 = fmaxf(sa.z * sf, 0.03f);
+        if (use_envbrdf != 0) {
+            float il_p = rsqrtf(fmaxf(pt.x * pt.x + pt.y * pt.y + pt.z * pt.z, 1e-12f));
+            float ndotv_p = fmaxf(-(pt.x * nr.x + pt.y * nr.y + pt.z * nr.z) * il_p, 1e-3f);
+            kpcn_env_brdf_sk(make_float3(sa.x, sa.y, sa.z), sf, rough, ndotv_p, &sk0, &sk1, &sk2);
+        }
+        r += fmaxf(di.x + chat_d.x + dd.x, 0.0f) * dk0 + fmaxf(si.x + chat_s.x, 0.0f) * sk0;
+        g += fmaxf(di.y + chat_d.y + dd.y, 0.0f) * dk1 + fmaxf(si.y + chat_s.y, 0.0f) * sk1;
+        b += fmaxf(di.z + chat_d.z + dd.z, 0.0f) * dk2 + fmaxf(si.z + chat_s.z, 0.0f) * sk2;
+        if (vol_in != nullptr) {
+            float4 vv = __ldg(&vol_in[pix]);
+            r += fmaxf(vv.x, 0.0f); g += fmaxf(vv.y, 0.0f); b += fmaxf(vv.z, 0.0f);
+        }
+    }
+    r = (isfinite(r) && r > 0.0f) ? r : 0.0f;
+    g = (isfinite(g) && g > 0.0f) ? g : 0.0f;
+    b = (isfinite(b) && b > 0.0f) ? b : 0.0f;
+    out_rgb[pix * 3 + 0] = r;
+    out_rgb[pix * 3 + 1] = g;
+    out_rgb[pix * 3 + 2] = b;
+    if (out_rgba8 != nullptr) {
+        unsigned int rb = kpcn_lin_to_srgb_u8(r * exposure);
+        unsigned int gb = kpcn_lin_to_srgb_u8(g * exposure);
+        unsigned int bb = kpcn_lin_to_srgb_u8(b * exposure);
+        out_rgba8[pix] = rb | (gb << 8) | (bb << 16) | 0xFF000000U;
+    }
+}
+
+// Pass 2 + Composite: LazySym (28x28 s_gb + 22x22 s_S in SMEM for stride=3 specular; diffuse stride=7 stays __ldg)
+extern "C" __global__ void kpcn_sym_spec_p2_comp_lazy_kernel(
+    const KpcnHalf4* __restrict__ diff_in,
+    const KpcnHalf4* __restrict__ spec_in,
+    const KpcnHalf4* __restrict__ dir_in,
+    const float4* __restrict__ vol_in,
+    const uint4*  __restrict__ pack_gb,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    const float4* __restrict__ g_emit,
+    const float4* __restrict__ chat_d_in,
+    const float4* __restrict__ chat_s_in,
+    float* __restrict__ out_rgb,
+    unsigned int* __restrict__ out_rgba8,
+    int W, int H, float exposure, int split_mode,
+    float fx, float fy, float fz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float jx, float jy,
+    int use_envbrdf
+) {
+    __shared__ uint4 s_gb[28 * 28];
+    __shared__ float s_S[22 * 22];
+
+    int bx = (int)blockIdx.x * 16;
+    int by = (int)blockIdx.y * 16;
+    int tid = (int)threadIdx.y * 16 + (int)threadIdx.x;
+
+    for (int i = tid; i < 28 * 28; i += 256) {
+        int uy = i / 28;
+        int ux_ = i - uy * 28;
+        int gx = bx + ux_ - 6;
+        int gy = by + uy - 6;
+        if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
+            s_gb[i] = __ldg(&pack_gb[gy * W + gx]);
+        } else {
+            s_gb[i] = make_uint4(__float_as_uint(-1.0f), 0U, 0U, 0U);
+        }
+    }
+    __syncthreads();
+
+    for (int i = tid; i < 22 * 22; i += 256) {
+        int sy = i / 22;
+        int sx = i - sy * 22;
+        int gi = (sy + 3) * 28 + (sx + 3);
+        uint4 gbp = s_gb[gi];
+        float tp = __uint_as_float(gbp.x);
+        if (tp < 0.0f) { s_S[i] = 0.0f; continue; }
+        float2 rhp = __half22float2(*reinterpret_cast<const half2*>(&gbp.z));
+        if (rhp.x < 0.22f) { s_S[i] = 0.0f; continue; }
+        int gx = bx + sx - 3;
+        int gy = by + sy - 3;
+        float3 np = kpcn_unpack_oct16(gbp.y);
+        float3 ptp = kpcn_reconstruct_rel_pos(gx, gy, tp, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+        float sp = 0.0f;
+        #pragma unroll
+        for (int dy = -1; dy <= 1; ++dy) {
+            #pragma unroll
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+                sp += kpcn_sym_spec_w_raw<2>(
+                    tp, np, rhp.x, rhp.y, gbp.w, ptp, gx + dx * 3, gy + dy * 3,
+                    s_gb[gi + (dy * 3) * 28 + (dx * 3)], 2, kd,
+                    W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy
+                );
+            }
+        }
+        s_S[i] = sp;
+    }
+    __syncthreads();
+
+    int x = bx + (int)threadIdx.x;
+    int y = by + (int)threadIdx.y;
+    if (x >= W || y >= H) return;
+    int pix = y * W + x;
+    int s_idx = ((int)threadIdx.y + 3) * 22 + ((int)threadIdx.x + 3);
+    int gi = ((int)threadIdx.y + 6) * 28 + ((int)threadIdx.x + 6);
+
+    float4 em = __ldg(&g_emit[pix]);
+    float r = em.x, g = em.y, b = em.z;
+    uint4 gbc = s_gb[gi];
+    float tc = __uint_as_float(gbc.x);
+    if (tc >= 0.0f) {
+        float3 nr = kpcn_unpack_oct16(gbc.y);
+        float2 rhc = __half22float2(*reinterpret_cast<const half2*>(&gbc.z));
+        float rough = rhc.x, ht_c = rhc.y;
+        unsigned int mid_c = gbc.w;
+        float3 pt = kpcn_reconstruct_rel_pos(x, y, tc, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+
+        float3 cd = kpcn_h4_to_f3(kpcn_ldg_h4(&diff_in[pix]));
+        float3 cs = kpcn_h4_to_f3(kpcn_ldg_h4(&spec_in[pix]));
+        float3 dd = kpcn_h4_to_f3(kpcn_ldg_h4(&dir_in[pix]));
+        float sigma_pd = fmaxf(0.045f * tc, 0.018f) * 2.75f;
+        float3 d_acc = cd;
+        float d_ws = 1.0f;
+
+        #pragma unroll
+        for (int dy = -1; dy <= 1; ++dy) {
+            int py = y + dy * 7;
+            if (py < 0 || py >= H) continue;
+            #pragma unroll
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int px = x + dx * 7;
+                if (px < 0 || px >= W) continue;
+                int qp = py * W + px;
+                uint4 gbq = __ldg(&pack_gb[qp]);
+                float tq = __uint_as_float(gbq.x);
+                if (tq < 0.0f) continue;
+                float3 nrq = kpcn_unpack_oct16(gbq.y);
+                float nd = fmaxf(nr.x * nrq.x + nr.y * nrq.y + nr.z * nrq.z, 0.0f);
+                if (nd < 0.72f) continue;
+                float3 ptq = kpcn_reconstruct_rel_pos(px, py, tq, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+                float dp = fabsf((ptq.x - pt.x) * nr.x + (ptq.y - pt.y) * nr.y + (ptq.z - pt.z) * nr.z);
+                if (dp > sigma_pd * 4.0f) continue;
+                float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+                float w = 0.5f * kd * powf(nd, 64.0f) * expf(-dp / sigma_pd) * ((gbq.w == mid_c) ? 1.0f : 0.35f);
+                float3 dq = kpcn_h4_to_f3(kpcn_ldg_h4(&diff_in[qp]));
+                d_acc.x += w * dq.x; d_acc.y += w * dq.y; d_acc.z += w * dq.z;
+                d_ws += w;
+            }
+        }
+        float idw = 1.0f / fmaxf(d_ws, 1e-8f);
+        float3 di = make_float3(d_acc.x * idw, d_acc.y * idw, d_acc.z * idw);
+
+        float3 si = cs;
+        if (rough >= 0.22f) {
+            float sp_c = s_S[s_idx];
+            #pragma unroll
+            for (int dy = -1; dy <= 1; ++dy) {
+                int py = y + dy * 3;
+                if (py < 0 || py >= H) continue;
+                #pragma unroll
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    int px = x + dx * 3;
+                    if (px < 0 || px >= W) continue;
+                    uint4 gbq = s_gb[gi + (dy * 3) * 28 + (dx * 3)];
+                    float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+                    float w_raw = kpcn_sym_spec_w_raw<2>(
+                        tc, nr, rough, ht_c, mid_c, pt, px, py, gbq, 2, kd,
+                        W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy
+                    );
+                    if (w_raw > 0.0f) {
+                        float cs_pq = w_raw / (1.0f + fmaxf(sp_c, s_S[s_idx + (dy * 3) * 22 + (dx * 3)]));
+                        float3 sq = kpcn_h4_to_f3(kpcn_ldg_h4(&spec_in[py * W + px]));
+                        si.x += cs_pq * (sq.x - cs.x);
+                        si.y += cs_pq * (sq.y - cs.y);
+                        si.z += cs_pq * (sq.z - cs.z);
+                    }
+                }
+            }
+        }
+
+        float3 chat_d = make_float3(0.0f, 0.0f, 0.0f), chat_s = make_float3(0.0f, 0.0f, 0.0f);
+        if (split_mode == 1) {
+            float4 cd4 = __ldg(&chat_d_in[pix]);
+            float4 cs4 = __ldg(&chat_s_in[pix]);
+            chat_d = make_float3(cd4.x, cd4.y, cd4.z);
+            chat_s = make_float3(cs4.x, cs4.y, cs4.z);
+        }
+        float4 da = __ldg(&g_diff_alb[pix]);
+        float4 sa = __ldg(&g_spec_alb[pix]);
+        float wd = da.w, sf = sa.w;
+        float dk0 = fmaxf(da.x * wd, 0.03f), dk1 = fmaxf(da.y * wd, 0.03f), dk2 = fmaxf(da.z * wd, 0.03f);
+        float sk0 = fmaxf(sa.x * sf, 0.03f), sk1 = fmaxf(sa.y * sf, 0.03f), sk2 = fmaxf(sa.z * sf, 0.03f);
+        if (use_envbrdf != 0) {
+            float il_p = rsqrtf(fmaxf(pt.x * pt.x + pt.y * pt.y + pt.z * pt.z, 1e-12f));
+            float ndotv_p = fmaxf(-(pt.x * nr.x + pt.y * nr.y + pt.z * nr.z) * il_p, 1e-3f);
+            kpcn_env_brdf_sk(make_float3(sa.x, sa.y, sa.z), sf, rough, ndotv_p, &sk0, &sk1, &sk2);
+        }
+        r += fmaxf(di.x + chat_d.x + dd.x, 0.0f) * dk0 + fmaxf(si.x + chat_s.x, 0.0f) * sk0;
+        g += fmaxf(di.y + chat_d.y + dd.y, 0.0f) * dk1 + fmaxf(si.y + chat_s.y, 0.0f) * sk1;
+        b += fmaxf(di.z + chat_d.z + dd.z, 0.0f) * dk2 + fmaxf(si.z + chat_s.z, 0.0f) * sk2;
+        if (vol_in != nullptr) {
+            float4 vv = __ldg(&vol_in[pix]);
+            r += fmaxf(vv.x, 0.0f); g += fmaxf(vv.y, 0.0f); b += fmaxf(vv.z, 0.0f);
+        }
+    }
+    r = (isfinite(r) && r > 0.0f) ? r : 0.0f;
+    g = (isfinite(g) && g > 0.0f) ? g : 0.0f;
+    b = (isfinite(b) && b > 0.0f) ? b : 0.0f;
+    out_rgb[pix * 3 + 0] = r;
+    out_rgb[pix * 3 + 1] = g;
+    out_rgb[pix * 3 + 2] = b;
+    if (out_rgba8 != nullptr) {
+        unsigned int rb = kpcn_lin_to_srgb_u8(r * exposure);
+        unsigned int gb = kpcn_lin_to_srgb_u8(g * exposure);
+        unsigned int bb = kpcn_lin_to_srgb_u8(b * exposure);
+        out_rgba8[pix] = rb | (gb << 8) | (bb << 16) | 0xFF000000U;
+    }
+}
+
+// Audit kernel: emits exact raw weights (8 slots per pixel) + S_p from the identical device helper
+// so host checks sym_err == 0, max_prin_viol == 0, and FP64 cons_err < 1e-8 directly against GPU output.
+extern "C" __global__ void kpcn_sym_spec_audit_edges_kernel(
+    const uint4* __restrict__ pack_gb,
+    float* __restrict__ w_out, // [W*H*8] row-major dy,dx skipping (0,0)
+    float* __restrict__ s_out, // [W*H]
+    int W, int H, int pass_k, int cap_mode,
+    float fx, float fy, float fz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float jx, float jy
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pix >= W * H) return;
+    int x = pix % W, y = pix / W;
+    int stride = (pass_k == 0) ? 1 : ((pass_k == 1) ? 2 : 3);
+    uint4 gbp = __ldg(&pack_gb[pix]);
+    float tp = __uint_as_float(gbp.x);
+    float sp = 0.0f;
+    if (tp < 0.0f) {
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) w_out[pix * 8 + s] = 0.0f;
+        s_out[pix] = 0.0f;
+        return;
+    }
+    float3 np = kpcn_unpack_oct16(gbp.y);
+    float2 rhp = __half22float2(*reinterpret_cast<const half2*>(&gbp.z));
+    float3 ptp = kpcn_reconstruct_rel_pos(x, y, tp, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+    int slot = 0;
+    #pragma unroll
+    for (int dy = -1; dy <= 1; ++dy) {
+        #pragma unroll
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int px = x + dx * stride, py = y + dy * stride;
+            float w = 0.0f;
+            if (px >= 0 && px < W && py >= 0 && py < H) {
+                uint4 gbq = __ldg(&pack_gb[py * W + px]);
+                float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+                if (cap_mode == 2) {
+                    w = kpcn_sym_spec_w_raw<2>(tp, np, rhp.x, rhp.y, gbp.w, ptp, px, py, gbq, pass_k, kd, W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy);
+                } else {
+                    w = kpcn_sym_spec_w_raw<0>(tp, np, rhp.x, rhp.y, gbp.w, ptp, px, py, gbq, pass_k, kd, W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy);
+                }
+            }
+            w_out[pix * 8 + slot] = w;
+            sp += w;
+            slot++;
+        }
+    }
+    s_out[pix] = sp;
+}

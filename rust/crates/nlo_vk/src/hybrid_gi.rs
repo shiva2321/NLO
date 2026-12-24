@@ -1142,6 +1142,18 @@ impl VkCudaHybridGiEngine {
             .map_err(|e| format!("nedo38_audit_invariants: {e:?}"))
     }
 
+    pub fn lean_sym_spec_audit_invariants(
+        &mut self,
+        cap_mode: i32,
+        pass_k: i32,
+        use_live_gb: bool,
+        seed: u64,
+    ) -> Result<(f64, f64, f64, f64), String> {
+        self.cu_ws
+            .lean_sym_spec_audit_invariants(&self.cu_eng, &self.cu_kernels, cap_mode, pass_k, use_live_gb, seed)
+            .map_err(|e| format!("lean_sym_spec_audit_invariants: {e:?}"))
+    }
+
     pub fn nedo_audit_invariants(
         &mut self,
         cap_mode: i32,
@@ -1364,6 +1376,7 @@ impl VkCudaHybridGiEngine {
             total_ms,
             gpu_only_ms: self.cu_ws.last_gpu_end.map(|t| t.duration_since(t_total).as_secs_f64() * 1000.0).unwrap_or(total_ms),
             solver_ms: self.cu_ws.last_solver_ms,
+            taa_ms: self.cu_ws.last_taa_ms,
             nedo_did_train: self.cu_ws.last_nedo_did_train,
             glossy_rays_skipped: skipped,
             glossy_rays_traced: traced,

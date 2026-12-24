@@ -301,6 +301,7 @@ pub struct AaaFrameResult {
     pub total_ms: f64,
     pub gpu_only_ms: f64,
     pub solver_ms: f64,
+    pub taa_ms: f64,
     pub nedo_did_train: bool,
     pub glossy_rays_skipped: u32,
     pub glossy_rays_traced: u32,
@@ -506,6 +507,14 @@ pub struct CudaAaaGiKernels {
     fn_kpcn_p0_tiled: CudaFunction,
     fn_kpcn_p1_packed: CudaFunction,
     fn_kpcn_p2_composite: CudaFunction,
+    // exp_039a: Lean pure-SMEM symmetric conservative specular kernels (dz == 0)
+    fn_sym_spec_p0_fixed8: CudaFunction,
+    fn_sym_spec_p0_lazy: CudaFunction,
+    fn_sym_spec_p1_fixed8: CudaFunction,
+    fn_sym_spec_p1_lazy: CudaFunction,
+    fn_sym_spec_p2_fixed8: CudaFunction,
+    fn_sym_spec_p2_lazy: CudaFunction,
+    fn_sym_spec_audit_edges: CudaFunction,
     // exp_037: NeDO Symmetric Bounded-Conductance Residual Flux Solver (unc_mode = 10..12)
     fn_nedo_init_params: CudaFunction,
     fn_nedo_extract_r0_var: CudaFunction,
@@ -740,6 +749,13 @@ impl CudaAaaGiKernels {
             fn_kpcn_p0_tiled: mod_kpcn.load_function("kpcn_spatial_p0_tiled_kernel")?,
             fn_kpcn_p1_packed: mod_kpcn.load_function("kpcn_spatial_p1_packed_kernel")?,
             fn_kpcn_p2_composite: mod_kpcn.load_function("kpcn_spatial_p2_composite_kernel")?,
+            fn_sym_spec_p0_fixed8: mod_kpcn.load_function("kpcn_sym_spec_p0_fixed8_kernel")?,
+            fn_sym_spec_p0_lazy: mod_kpcn.load_function("kpcn_sym_spec_p0_lazy_kernel")?,
+            fn_sym_spec_p1_fixed8: mod_kpcn.load_function("kpcn_sym_spec_p1_fixed8_kernel")?,
+            fn_sym_spec_p1_lazy: mod_kpcn.load_function("kpcn_sym_spec_p1_lazy_kernel")?,
+            fn_sym_spec_p2_fixed8: mod_kpcn.load_function("kpcn_sym_spec_p2_comp_fixed8_kernel")?,
+            fn_sym_spec_p2_lazy: mod_kpcn.load_function("kpcn_sym_spec_p2_comp_lazy_kernel")?,
+            fn_sym_spec_audit_edges: mod_kpcn.load_function("kpcn_sym_spec_audit_edges_kernel")?,
             fn_nedo_init_params: mod_nedo.load_function("nedo_init_params_kernel")?,
             fn_nedo_extract_r0_var: mod_nedo.load_function("nedo_extract_r0_and_var_kernel")?,
             fn_nedo_node_embed: mod_nedo.load_function("nedo_node_embed_kernel")?,
@@ -1446,6 +1462,7 @@ pub struct CudaAaaGiWorkspace {
     nedo_cfg: NedoConfig,
     nedo_adam_step: i32,
     pub last_solver_ms: f64,
+    pub last_taa_ms: f64,
     pub last_nedo_did_train: bool,
     pub last_gpu_end: Option<Instant>,
     pub last_nedo_loss: f32,
@@ -2111,6 +2128,7 @@ impl CudaAaaGiWorkspace {
             nedo_cfg: NedoConfig::default(),
             nedo_adam_step: 0,
             last_solver_ms: 0.0,
+            last_taa_ms: 0.0,
             last_nedo_did_train: false,
             last_gpu_end: None,
             last_nedo_loss: 0.0,
@@ -2514,6 +2532,7 @@ impl CudaAaaGiWorkspace {
             st.memset_zeros(&mut self.d_nedo_var_hist[1])?;
             self.nedo_adam_step = 0;
             self.last_solver_ms = 0.0;
+            self.last_taa_ms = 0.0;
             self.last_nedo_did_train = false;
             self.last_gpu_end = None;
             self.last_nedo_loss = 0.0;
@@ -5186,6 +5205,7 @@ impl CudaAaaGiWorkspace {
             total_ms,
             gpu_only_ms: self.last_gpu_end.map(|t| (t.duration_since(t_total_start)).as_secs_f64() * 1000.0).unwrap_or(total_ms),
             solver_ms: self.last_solver_ms,
+            taa_ms: self.last_taa_ms,
             nedo_did_train: self.last_nedo_did_train,
             glossy_rays_skipped,
             glossy_rays_traced,
@@ -8083,12 +8103,15 @@ impl CudaAaaGiWorkspace {
         let blind_i = if cfg.blind_zero { 1i32 } else { 0i32 };
         let uniform_null_i = if cfg.unc_mode >= 1 { 1i32 } else { 0i32 };
         let split_mode_i: i32 = match cfg.unc_mode {
-            1 | 2 | 4 | 6 | 7 | 8 | 9 => 1,
+            1 | 2 | 4 | 6 | 7 | 8 | 9 | 16 | 17 => 1,
             3 | 5 => 2,
             _ => 0,
         };
         let use_envbrdf_i: i32 = if cfg.unc_mode == 7 || cfg.unc_mode == 8 { 1 } else { 0 };
-        let resp_mode_i: i32 = if cfg.unc_mode == 8 || cfg.unc_mode == 9 { 1 } else { 0 };
+        let resp_mode_i: i32 = match cfg.unc_mode {
+            8 | 9 | 16 | 17 => 1,
+            _ => 0,
+        };
         let guide_mode_i: i32 = match cfg.unc_mode {
             1 | 3 => 1,
             2 => 2,
@@ -8217,8 +8240,121 @@ impl CudaAaaGiWorkspace {
             bb.launch(grid_pix)?;
 
             // 5. Spatial filter + Composite:
-            //    exp_038 Lobe-Split/LazySym NeDO (unc_mode >= 13), exp_037 NeDO (10..12), exp_036 tiled (4, 6..9); legacy (0..3, 5).
+            //    exp_039a Lean pure-SMEM symmetric specular (unc_mode 16..19),
+            //    exp_038 Lobe-Split/LazySym NeDO (13..15), exp_037 NeDO (10..12), exp_036 tiled (4, 6..9); legacy (0..3, 5).
             self.last_nedo_did_train = false;
+            self.last_taa_ms = 0.0;
+            if cfg.unc_mode >= 16 {
+                let (fv, rs, us, _, _, _, _, _) = cam_basis(cam, w, h);
+                let (jx, jy) = self.current_frame_jitter(cfg);
+                let is_lazy = cfg.unc_mode == 17;
+                let is_h9_ctrl = cfg.unc_mode == 18;
+                let timing_flag = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+                let ev_s = if cfg.profile_stages { Some(st.record_event(timing_flag)?) } else { None };
+                let grid_tile = LaunchConfig {
+                    grid_dim: (div_ceil(w, 16), div_ceil(h, 16), 1),
+                    block_dim: (16, 16, 1),
+                    shared_mem_bytes: 0,
+                };
+                let (d_in0, d_out0) = split_pair(&mut self.d_kpcn_d_f16, 0);
+                let (s_in0, s_out0) = split_pair(&mut self.d_kpcn_s_f16, 0);
+                let (_, r_out0) = split_pair(&mut self.d_kpcn_r_f16, 0);
+                let _ = (d_in0, s_in0);
+                let fn_p0 = if is_h9_ctrl {
+                    &kernels.fn_kpcn_p0_tiled
+                } else if is_lazy {
+                    &kernels.fn_sym_spec_p0_lazy
+                } else {
+                    &kernels.fn_sym_spec_p0_fixed8
+                };
+                let mut bp0 = st.launch_builder(fn_p0);
+                bp0.arg(&self.d_kpcn_diff_hist[cur])
+                    .arg(&self.d_kpcn_spec_hist[cur])
+                    .arg(&self.d_kpcn_dir_hist[cur])
+                    .arg(&self.d_kpcn_chat_d)
+                    .arg(&self.d_kpcn_chat_s)
+                    .arg(&self.d_kpcn_pack_gb)
+                    .arg(d_out0).arg(s_out0).arg(r_out0)
+                    .arg(&w_i).arg(&h_i).arg(&split_mode_i)
+                    .arg(&fv[0]).arg(&fv[1]).arg(&fv[2])
+                    .arg(&rs[0]).arg(&rs[1]).arg(&rs[2])
+                    .arg(&us[0]).arg(&us[1]).arg(&us[2])
+                    .arg(&jx).arg(&jy);
+                bp0.launch(grid_tile)?;
+
+                let (d_in1, d_out1) = split_pair(&mut self.d_kpcn_d_f16, 1);
+                let (s_in1, s_out1) = split_pair(&mut self.d_kpcn_s_f16, 1);
+                let fn_p1 = if is_h9_ctrl {
+                    &kernels.fn_kpcn_p1_packed
+                } else if is_lazy {
+                    &kernels.fn_sym_spec_p1_lazy
+                } else {
+                    &kernels.fn_sym_spec_p1_fixed8
+                };
+                let mut bp1 = st.launch_builder(fn_p1);
+                bp1.arg(d_in1).arg(s_in1)
+                    .arg(&self.d_kpcn_pack_gb)
+                    .arg(d_out1).arg(s_out1)
+                    .arg(&w_i).arg(&h_i)
+                    .arg(&fv[0]).arg(&fv[1]).arg(&fv[2])
+                    .arg(&rs[0]).arg(&rs[1]).arg(&rs[2])
+                    .arg(&us[0]).arg(&us[1]).arg(&us[2])
+                    .arg(&jx).arg(&jy);
+                bp1.launch(if is_lazy { grid_tile } else { grid_pix })?;
+
+                let zero_rgba: u64 = 0;
+                let fn_p2 = if is_h9_ctrl {
+                    &kernels.fn_kpcn_p2_composite
+                } else if is_lazy {
+                    &kernels.fn_sym_spec_p2_lazy
+                } else {
+                    &kernels.fn_sym_spec_p2_fixed8
+                };
+                let mut bp2 = st.launch_builder(fn_p2);
+                bp2.arg(&self.d_kpcn_d_f16[1])
+                    .arg(&self.d_kpcn_s_f16[1])
+                    .arg(&self.d_kpcn_r_f16[0])
+                    .arg(&self.d_vol_shaft)
+                    .arg(&self.d_kpcn_pack_gb)
+                    .arg(&self.d_g_diff_alb)
+                    .arg(&self.d_g_spec_alb)
+                    .arg(&self.d_g_emit)
+                    .arg(&self.d_kpcn_chat_d)
+                    .arg(&self.d_kpcn_chat_s)
+                    .arg(&mut self.d_taa_raw)
+                    .arg(&zero_rgba)
+                    .arg(&w_i).arg(&h_i).arg(&cfg.exposure).arg(&split_mode_i)
+                    .arg(&fv[0]).arg(&fv[1]).arg(&fv[2])
+                    .arg(&rs[0]).arg(&rs[1]).arg(&rs[2])
+                    .arg(&us[0]).arg(&us[1]).arg(&us[2])
+                    .arg(&jx).arg(&jy)
+                    .arg(&use_envbrdf_i);
+                bp2.launch(if is_lazy { grid_tile } else { grid_pix })?;
+                if let Some(es) = ev_s {
+                    let ee = st.record_event(timing_flag)?;
+                    self.last_solver_ms = es.elapsed_ms(&ee)? as f64;
+                }
+
+                let ev_ts = if cfg.profile_stages { Some(st.record_event(timing_flag)?) } else { None };
+                let (ta, tb) = self.d_taa_hist.split_at_mut(1);
+                let (taa_hp, taa_hc) = if cur == 0 { (&tb[0], &mut ta[0]) } else { (&ta[0], &mut tb[0]) };
+                let mut btaa = st.launch_builder(&kernels.fn_kpcn_taa_unbiased);
+                btaa.arg(&self.d_taa_raw)
+                    .arg(taa_hp)
+                    .arg(&self.d_g_motion)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(taa_hc)
+                    .arg(&mut self.d_out_rgb)
+                    .arg(&ext_rgba8_dev_ptr)
+                    .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&cfg.exposure)
+                    .arg(&self.d_g_norm_r[cur]).arg(&self.d_g_spec_alb);
+                btaa.launch(grid_pix)?;
+                if let Some(ets) = ev_ts {
+                    let ete = st.record_event(timing_flag)?;
+                    self.last_taa_ms = ets.elapsed_ms(&ete)? as f64;
+                }
+                return Ok(());
+            }
             if cfg.unc_mode >= 13 {
                 let (fv, rs, us, _, _, _, _, _) = cam_basis(cam, w, h);
                 let (jx, jy) = self.current_frame_jitter(cfg);
@@ -8374,6 +8510,7 @@ impl CudaAaaGiWorkspace {
                 }
 
                 // exp_035a/035b: Karis TAA parity (unc_mode == 4) vs unbiased linear-HDR TAA (unc_mode >= 6).
+                let ev_ts = if cfg.profile_stages { Some(st.record_event(timing_flag)?) } else { None };
                 let (ta, tb) = self.d_taa_hist.split_at_mut(1);
                 let (taa_hp, taa_hc) = if cur == 0 { (&tb[0], &mut ta[0]) } else { (&ta[0], &mut tb[0]) };
                 let taa_fn = if cfg.unc_mode >= 6 { &kernels.fn_kpcn_taa_unbiased } else { &kernels.fn_taa_resolve };
@@ -8388,6 +8525,10 @@ impl CudaAaaGiWorkspace {
                     .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&cfg.exposure)
                     .arg(&self.d_g_norm_r[cur]).arg(&self.d_g_spec_alb);
                 btaa.launch(grid_pix)?;
+                if let Some(ets) = ev_ts {
+                    let ete = st.record_event(timing_flag)?;
+                    self.last_taa_ms = ets.elapsed_ms(&ete)? as f64;
+                }
                 return Ok(());
             }
 
@@ -9027,24 +9168,17 @@ impl CudaAaaGiWorkspace {
             ((z & 0xFFFFFF) as f32) / 16777216.0
         };
         let pack_oct = |nx: f32, ny: f32, nz: f32| -> u32 {
-            let s = nx.abs() + ny.abs() + nz.abs() + 1e-8;
-            let (mut ox, mut oy) = (nx / s, ny / s);
+            // Exact match to kpcn_pack_oct16 (uint16 SNORM, fixing exp_037 audit mismatch!)
+            let l1 = (nx.abs() + ny.abs() + nz.abs()).max(1e-8);
+            let (mut ox, mut oy) = (nx / l1, ny / l1);
             if nz < 0.0 {
-                let tx = ox;
-                ox = (1.0 - oy.abs()) * if tx >= 0.0 { 1.0 } else { -1.0 };
-                oy = (1.0 - tx.abs()) * if oy >= 0.0 { 1.0 } else { -1.0 };
+                let (px, py) = (ox, oy);
+                ox = (1.0 - py.abs()) * if px >= 0.0 { 1.0 } else { -1.0 };
+                oy = (1.0 - px.abs()) * if py >= 0.0 { 1.0 } else { -1.0 };
             }
-            let f32_to_f16 = |x: f32| -> u16 {
-                // Minimal round-to-nearest IEEE 754 binary16 encoder
-                let bits = x.to_bits();
-                let sign = ((bits >> 16) & 0x8000) as u16;
-                let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
-                let mant = bits & 0x7FFFFF;
-                if exp <= 0 { sign }
-                else if exp >= 31 { sign | 0x7C00 }
-                else { sign | ((exp as u16) << 10) | ((mant >> 13) as u16) }
-            };
-            (f32_to_f16(ox) as u32) | ((f32_to_f16(oy) as u32) << 16)
+            let ix = ((ox.clamp(-1.0, 1.0) * 32767.0).round() as i32 + 32768).clamp(0, 65535) as u32;
+            let iy = ((oy.clamp(-1.0, 1.0) * 32767.0).round() as i32 + 32768).clamp(0, 65535) as u32;
+            ix | (iy << 16)
         };
         let f32_to_f16 = |x: f32| -> u16 {
             let bits = x.to_bits();
@@ -9940,6 +10074,285 @@ impl CudaAaaGiWorkspace {
     }
 
     /// Strict mathematical invariant audit for exp_038 (cap_mode in {0, 1, 2}, spec_only in {false, true}, shared_h8).
+    /// exp_039a audit: verifies exact symmetry, discrete maximum principle, FP64 conservation,
+    /// AND production SMEM kernel (`p0`/`p1`/`p2`) parity vs FP64 host reference on either a
+    /// synthetic tile (`use_live_gb=false`) or the live scene's `d_kpcn_pack_gb` crop (`use_live_gb=true`).
+    pub fn lean_sym_spec_audit_invariants(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cap_mode: i32,
+        pass_k: i32,
+        use_live_gb: bool,
+        seed: u64,
+    ) -> Result<(f64, f64, f64, f64), DriverError> {
+        let st = &eng.stream;
+        let w = 48usize;
+        let h = 48usize;
+        let n = w * h;
+        let f32_to_f16 = |x: f32| -> u16 {
+            let b = x.to_bits();
+            let s = ((b >> 16) & 0x8000) as u16;
+            let e = ((b >> 23) & 0xFF) as i32 - 127 + 15;
+            let m = b & 0x7FFFFF;
+            if e <= 0 { s } else if e >= 31 { s | 0x7C00 } else { s | ((e as u16) << 10) | ((m >> 13) as u16) }
+        };
+        let f16_to_f32 = |hbits: u16| -> f32 {
+            let s = ((hbits & 0x8000) as u32) << 16;
+            let e = ((hbits >> 10) & 0x1F) as i32;
+            let m = (hbits & 0x03FF) as u32;
+            let bits = if e == 0 {
+                if m == 0 { s } else {
+                    let mut mm = m; let mut ee = -14i32;
+                    while (mm & 0x0400) == 0 { mm <<= 1; ee -= 1; }
+                    mm &= 0x03FF;
+                    s | (((ee + 127) as u32) << 23) | (mm << 13)
+                }
+            } else if e == 31 {
+                s | 0x7F80_0000 | (m << 13)
+            } else {
+                s | (((e - 15 + 127) as u32) << 23) | (m << 13)
+            };
+            f32::from_bits(bits)
+        };
+        let pack_oct = |nx: f32, ny: f32, nz: f32| -> u32 {
+            let l1 = (nx.abs() + ny.abs() + nz.abs()).max(1e-8);
+            let (mut ox, mut oy) = (nx / l1, ny / l1);
+            if nz < 0.0 {
+                let (px, py) = (ox, oy);
+                ox = (1.0 - py.abs()) * if px >= 0.0 { 1.0 } else { -1.0 };
+                oy = (1.0 - px.abs()) * if py >= 0.0 { 1.0 } else { -1.0 };
+            }
+            let ix = ((ox.clamp(-1.0, 1.0) * 32767.0).round() as i32 + 32768).clamp(0, 65535) as u32;
+            let iy = ((oy.clamp(-1.0, 1.0) * 32767.0).round() as i32 + 32768).clamp(0, 65535) as u32;
+            ix | (iy << 16)
+        };
+
+        let mut rng = seed ^ 0xA5A5_5A5A_1234_5678;
+        let mut nf = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 40) as u32) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        };
+
+        let mut gb_h = vec![0u32; n * 4];
+        if use_live_gb && self.width >= w && self.height >= h {
+            let full_gb = st.clone_dtoh(&self.d_kpcn_pack_gb)?;
+            let ox = (self.width - w) / 2;
+            let oy = (self.height - h) / 2;
+            for y in 0..h {
+                for x in 0..w {
+                    let src = (oy + y) * self.width + (ox + x);
+                    let dst = y * w + x;
+                    for c in 0..4 {
+                        gb_h[dst * 4 + c] = full_gb[src * 4 + c];
+                    }
+                }
+            }
+        } else {
+            for y in 0..h {
+                for x in 0..w {
+                    let p = y * w + x;
+                    if x == 0 && y == 0 {
+                        gb_h[p * 4] = (-1.0f32).to_bits();
+                        continue;
+                    }
+                    let t = 4.0 + 0.025 * (x as f32 - 24.0) + 0.02 * (y as f32 - 24.0);
+                    let rough = if y < 12 { 0.04 } else { 0.30 + 0.18 * (0.5 + 0.5 * nf()) };
+                    let ht = 2.0 + 0.12 * nf();
+                    let mid = if x < 32 { 1u32 } else { 2u32 };
+                    gb_h[p * 4] = t.to_bits();
+                    gb_h[p * 4 + 1] = pack_oct(0.06 * nf(), 0.06 * nf(), 1.0);
+                    gb_h[p * 4 + 2] = (f32_to_f16(rough) as u32) | ((f32_to_f16(ht) as u32) << 16);
+                    gb_h[p * 4 + 3] = mid;
+                }
+            }
+        }
+
+        let mut rs_f4 = vec![0.0f32; n * 4];
+        let mut rs_h4 = vec![0u16; n * 4];
+        let mut zero_f4 = vec![0.0f32; n * 4];
+        let mut zero_h4 = vec![0u16; n * 4];
+        for p in 0..n {
+            for c in 0..3 {
+                let v = if f32::from_bits(gb_h[p * 4]) >= 0.0 { 1.5 * nf() } else { 0.0 };
+                rs_f4[p * 4 + c] = v;
+                rs_h4[p * 4 + c] = f32_to_f16(v);
+            }
+            rs_h4[p * 4 + 3] = f32_to_f16(1.0);
+            zero_h4[p * 4 + 3] = f32_to_f16(1.0);
+        }
+
+        let d_gb = st.clone_htod(&gb_h)?;
+        let mut d_w = st.alloc_zeros::<f32>(n * 8)?;
+        let mut d_s = st.alloc_zeros::<f32>(n)?;
+        let w_i = w as i32;
+        let h_i = h as i32;
+        let (fx, fy, fz) = (0.0f32, 0.0f32, 1.0f32);
+        let (rx, ry, rz) = (0.5f32, 0.0f32, 0.0f32);
+        let (ux, uy, uz) = (0.0f32, 0.5f32, 0.0f32);
+        let (jx, jy) = (0.12f32, -0.07f32);
+        let g1 = LaunchConfig { grid_dim: (div_ceil(n, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let g_tile = LaunchConfig { grid_dim: (div_ceil(w, 16), div_ceil(h, 16), 1), block_dim: (16, 16, 1), shared_mem_bytes: 0 };
+
+        unsafe {
+            let mut ba = st.launch_builder(&kernels.fn_sym_spec_audit_edges);
+            ba.arg(&d_gb).arg(&mut d_w).arg(&mut d_s)
+                .arg(&w_i).arg(&h_i).arg(&pass_k).arg(&cap_mode)
+                .arg(&fx).arg(&fy).arg(&fz)
+                .arg(&rx).arg(&ry).arg(&rz)
+                .arg(&ux).arg(&uy).arg(&uz)
+                .arg(&jx).arg(&jy);
+            ba.launch(g1)?;
+        }
+        let w_h = st.clone_dtoh(&d_w)?;
+        let s_h = st.clone_dtoh(&d_s)?;
+
+        let stride = match pass_k { 0 => 1i32, 1 => 2i32, _ => 3i32 };
+        let mut offs = Vec::with_capacity(8);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if dx != 0 || dy != 0 { offs.push((dx, dy)); }
+            }
+        }
+        let mut sym_err = 0.0f64;
+        let mut max_prin_viol = 0.0f64;
+        let mut sum_in = [0.0f64; 3];
+        let mut sum_out = [0.0f64; 3];
+        let mut ref_out = vec![[0.0f64; 3]; n];
+        for y in 0..h {
+            for x in 0..w {
+                let p = y * w + x;
+                let mut sum_c = 0.0f64;
+                let mut acc = [0.0f64; 3];
+                for c in 0..3 {
+                    let vp = rs_f4[p * 4 + c] as f64;
+                    sum_in[c] += vp;
+                    acc[c] = vp;
+                }
+                for (slot, &(dx, dy)) in offs.iter().enumerate() {
+                    let qx = x as i32 + dx * stride;
+                    let qy = y as i32 + dy * stride;
+                    if qx < 0 || qx >= w as i32 || qy < 0 || qy >= h as i32 { continue; }
+                    let q = (qy as usize) * w + (qx as usize);
+                    let rev_slot = 7 - slot;
+                    let wpq = w_h[p * 8 + slot] as f64;
+                    let wqp = w_h[q * 8 + rev_slot] as f64;
+                    let cpq = if cap_mode == 2 {
+                        wpq / (1.0 + (s_h[p] as f64).max(s_h[q] as f64))
+                    } else {
+                        wpq
+                    };
+                    let cqp = if cap_mode == 2 {
+                        wqp / (1.0 + (s_h[q] as f64).max(s_h[p] as f64))
+                    } else {
+                        wqp
+                    };
+                    sym_err = sym_err.max((cpq - cqp).abs());
+                    sum_c += cpq;
+                    for c in 0..3 {
+                        acc[c] += cpq * ((rs_f4[q * 4 + c] as f64) - (rs_f4[p * 4 + c] as f64));
+                    }
+                }
+                if sum_c > 1.0 {
+                    max_prin_viol = max_prin_viol.max(sum_c - 1.0);
+                }
+                ref_out[p] = acc;
+                for c in 0..3 { sum_out[c] += acc[c]; }
+            }
+        }
+        let mut cons_err = 0.0f64;
+        for c in 0..3 {
+            cons_err = cons_err.max((sum_out[c] - sum_in[c]).abs() / (sum_in[c].abs() + n as f64));
+        }
+
+        // Verify the actual production SMEM kernel (`p0`/`p1`/`p2`) matches the FP64 reference!
+        let mut smem_vs_ref_max_abs = 0.0f64;
+        if pass_k == 0 {
+            let d_z4 = st.clone_htod(&zero_f4)?;
+            let d_rs4 = st.clone_htod(&rs_f4)?;
+            let mut d_do = st.alloc_zeros::<u16>(n * 4)?;
+            let mut d_so = st.alloc_zeros::<u16>(n * 4)?;
+            let mut d_ro = st.alloc_zeros::<u16>(n * 4)?;
+            let split_0 = 0i32;
+            let fn_p0 = if cap_mode == 2 { &kernels.fn_sym_spec_p0_lazy } else { &kernels.fn_sym_spec_p0_fixed8 };
+            unsafe {
+                let mut bp = st.launch_builder(fn_p0);
+                bp.arg(&d_z4).arg(&d_rs4).arg(&d_z4).arg(&d_z4).arg(&d_z4).arg(&d_gb)
+                    .arg(&mut d_do).arg(&mut d_so).arg(&mut d_ro)
+                    .arg(&w_i).arg(&h_i).arg(&split_0)
+                    .arg(&fx).arg(&fy).arg(&fz).arg(&rx).arg(&ry).arg(&rz).arg(&ux).arg(&uy).arg(&uz).arg(&jx).arg(&jy);
+                bp.launch(g_tile)?;
+            }
+            let so_h = st.clone_dtoh(&d_so)?;
+            for p in 0..n {
+                for c in 0..3 {
+                    let gv = f16_to_f32(so_h[p * 4 + c]) as f64;
+                    let rv = ref_out[p][c];
+                    smem_vs_ref_max_abs = smem_vs_ref_max_abs.max((gv - rv).abs());
+                }
+            }
+        } else if pass_k == 1 {
+            let d_zh = st.clone_htod(&zero_h4)?;
+            let d_rsh = st.clone_htod(&rs_h4)?;
+            let mut d_do = st.alloc_zeros::<u16>(n * 4)?;
+            let mut d_so = st.alloc_zeros::<u16>(n * 4)?;
+            let fn_p1 = if cap_mode == 2 { &kernels.fn_sym_spec_p1_lazy } else { &kernels.fn_sym_spec_p1_fixed8 };
+            unsafe {
+                let mut bp = st.launch_builder(fn_p1);
+                bp.arg(&d_zh).arg(&d_rsh).arg(&d_gb).arg(&mut d_do).arg(&mut d_so)
+                    .arg(&w_i).arg(&h_i)
+                    .arg(&fx).arg(&fy).arg(&fz).arg(&rx).arg(&ry).arg(&rz).arg(&ux).arg(&uy).arg(&uz).arg(&jx).arg(&jy);
+                bp.launch(if cap_mode == 2 { g_tile } else { g1 })?;
+            }
+            let so_h = st.clone_dtoh(&d_so)?;
+            for p in 0..n {
+                let rp = f16_to_f32((gb_h[p * 4 + 2] & 0xFFFF) as u16);
+                let base_r = if rp < 0.12 { [f16_to_f32(rs_h4[p * 4]) as f64, f16_to_f32(rs_h4[p * 4 + 1]) as f64, f16_to_f32(rs_h4[p * 4 + 2]) as f64] } else { ref_out[p] };
+                for c in 0..3 {
+                    let gv = f16_to_f32(so_h[p * 4 + c]) as f64;
+                    smem_vs_ref_max_abs = smem_vs_ref_max_abs.max((gv - base_r[c]).abs());
+                }
+            }
+        } else {
+            // Pass 2 composite: set diff_alb=0, emit=0, spec_alb=(1,1,1,1) -> output equals max(si, 0)!
+            let d_zh = st.clone_htod(&zero_h4)?;
+            let d_rsh = st.clone_htod(&rs_h4)?;
+            let d_z4 = st.clone_htod(&zero_f4)?;
+            let one4 = vec![1.0f32; n * 4];
+            let d_one4 = st.clone_htod(&one4)?;
+            let mut d_rgb = st.alloc_zeros::<f32>(n * 3)?;
+            let zero_rgba: u64 = 0;
+            let zero_vol: u64 = 0;
+            let split_0 = 0i32;
+            let env0 = 0i32;
+            let exp1 = 1.0f32;
+            let fn_p2 = if cap_mode == 2 { &kernels.fn_sym_spec_p2_lazy } else { &kernels.fn_sym_spec_p2_fixed8 };
+            unsafe {
+                let mut bp = st.launch_builder(fn_p2);
+                bp.arg(&d_zh).arg(&d_rsh).arg(&d_zh).arg(&zero_vol).arg(&d_gb)
+                    .arg(&d_z4).arg(&d_one4).arg(&d_z4).arg(&d_z4).arg(&d_z4)
+                    .arg(&mut d_rgb).arg(&zero_rgba)
+                    .arg(&w_i).arg(&h_i).arg(&exp1).arg(&split_0)
+                    .arg(&fx).arg(&fy).arg(&fz).arg(&rx).arg(&ry).arg(&rz).arg(&ux).arg(&uy).arg(&uz).arg(&jx).arg(&jy)
+                    .arg(&env0);
+                bp.launch(if cap_mode == 2 { g_tile } else { g1 })?;
+            }
+            let rgb_h = st.clone_dtoh(&d_rgb)?;
+            for p in 0..n {
+                if f32::from_bits(gb_h[p * 4]) < 0.0 { continue; }
+                let rp = f16_to_f32((gb_h[p * 4 + 2] & 0xFFFF) as u16);
+                let base_r = if rp < 0.22 { [f16_to_f32(rs_h4[p * 4]) as f64, f16_to_f32(rs_h4[p * 4 + 1]) as f64, f16_to_f32(rs_h4[p * 4 + 2]) as f64] } else { ref_out[p] };
+                for c in 0..3 {
+                    let gv = rgb_h[p * 3 + c] as f64;
+                    let rv = base_r[c].max(0.0);
+                    smem_vs_ref_max_abs = smem_vs_ref_max_abs.max((gv - rv).abs());
+                }
+            }
+        }
+        let _ = zero_f4;
+        Ok((sym_err, max_prin_viol, cons_err, smem_vs_ref_max_abs))
+    }
+
     pub fn nedo38_audit_invariants(
         &mut self,
         eng: &CudaEngine,
