@@ -14,3 +14,9 @@ exclude = [
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# nlo_cuda is thin cudarc launch glue + embedded cubins (all hot GPU math is nvcc -O3);
+# lowering LLVM opt-level matches nlo_py/Cargo.toml and avoids OOM on 12k+ line cuda_aaa_gi.rs.
+[profile.release.package.nlo_cuda]
+opt-level = 0
+codegen-units = 1

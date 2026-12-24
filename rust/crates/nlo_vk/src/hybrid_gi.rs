@@ -337,6 +337,19 @@ pub struct VkCudaHybridGiEngine {
 }
 
 #[cfg(windows)]
+pub struct SwapchainPresenter {
+    surface_ext: ash::khr::surface::Instance,
+    surface: vk::SurfaceKHR,
+    swapchain_ext: ash::khr::swapchain::Device,
+    swapchain: vk::SwapchainKHR,
+    sc_images: Vec<vk::Image>,
+    cmd_buf: vk::CommandBuffer,
+    sem_avail: vk::Semaphore,
+    sem_done: vk::Semaphore,
+    fence: vk::Fence,
+}
+
+#[cfg(windows)]
 impl VkCudaHybridGiEngine {
     pub fn new(
         scene: &TlasScene,
@@ -344,6 +357,29 @@ impl VkCudaHybridGiEngine {
         height: usize,
         seed: u64,
     ) -> Result<Self, String> {
+        let (eng, _) = Self::new_inner(scene, width, height, seed, None)?;
+        Ok(eng)
+    }
+
+    pub fn new_with_window(
+        scene: &TlasScene,
+        width: usize,
+        height: usize,
+        seed: u64,
+        disp_h: raw_window_handle::RawDisplayHandle,
+        win_h: raw_window_handle::RawWindowHandle,
+    ) -> Result<(Self, SwapchainPresenter), String> {
+        let (eng, sc_opt) = Self::new_inner(scene, width, height, seed, Some((disp_h, win_h)))?;
+        Ok((eng, sc_opt.expect("swapchain requested")))
+    }
+
+    fn new_inner(
+        scene: &TlasScene,
+        width: usize,
+        height: usize,
+        seed: u64,
+        win_handles: Option<(raw_window_handle::RawDisplayHandle, raw_window_handle::RawWindowHandle)>,
+    ) -> Result<(Self, Option<SwapchainPresenter>), String> {
         // Initialize CUDA first so the CUDA primary context is active before importing Vulkan Win32 memory!
         let cu_eng = CudaEngine::new(0).map_err(|e| format!("CUDA init: {e:?}"))?;
         let cu_kernels = CudaAaaGiKernels::new(&cu_eng).map_err(|e| format!("CUDA kernels: {e:?}"))?;
@@ -359,9 +395,29 @@ impl VkCudaHybridGiEngine {
             let app_info = vk::ApplicationInfo::default()
                 .application_name(c"nlo_vk_hybrid_gi")
                 .api_version(vk::make_api_version(0, 1, 3, 0));
+            let inst_exts: Vec<*const i8> = if let Some((disp_h, _)) = win_handles {
+                ash_window::enumerate_required_extensions(disp_h)
+                    .map_err(|e| format!("req exts: {e}"))?
+                    .to_vec()
+            } else {
+                Vec::new()
+            };
             let instance = entry
-                .create_instance(&vk::InstanceCreateInfo::default().application_info(&app_info), None)
+                .create_instance(
+                    &vk::InstanceCreateInfo::default()
+                        .application_info(&app_info)
+                        .enabled_extension_names(&inst_exts),
+                    None,
+                )
                 .map_err(|e| format!("vkCreateInstance: {e}"))?;
+            let surf_pair = if let Some((disp_h, win_h)) = win_handles {
+                let se = ash::khr::surface::Instance::new(&entry, &instance);
+                let s = ash_window::create_surface(&entry, &instance, disp_h, win_h, None)
+                    .map_err(|e| format!("create_surface: {e}"))?;
+                Some((se, s))
+            } else {
+                None
+            };
 
             let phys_devs = instance
                 .enumerate_physical_devices()
@@ -382,14 +438,27 @@ impl VkCudaHybridGiEngine {
                 if !(has_ext(ash::khr::acceleration_structure::NAME)
                     && has_ext(ash::khr::ray_query::NAME)
                     && has_ext(ash::khr::deferred_host_operations::NAME)
-                    && has_ext(ash::khr::external_memory_win32::NAME))
+                    && has_ext(ash::khr::external_memory_win32::NAME)
+                    && (surf_pair.is_none() || has_ext(ash::khr::swapchain::NAME)))
                 {
                     continue;
                 }
                 if let Some((qi, _)) = qprops
                     .iter()
                     .enumerate()
-                    .find(|(_, q)| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                    .find(|(i, q)| {
+                        let need_g = surf_pair.is_some();
+                        let flags_ok = if need_g {
+                            q.queue_flags.contains(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS)
+                        } else {
+                            q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                        };
+                        let pres_ok = match &surf_pair {
+                            Some((se, s)) => se.get_physical_device_surface_support(pd, *i as u32, *s).unwrap_or(false),
+                            None => true,
+                        };
+                        flags_ok && pres_ok
+                    })
                 {
                     chosen_pd = Some(pd);
                     chosen_qfam = qi as u32;
@@ -410,12 +479,15 @@ impl VkCudaHybridGiEngine {
             let q_infos = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(chosen_qfam)
                 .queue_priorities(&q_prios)];
-            let dev_exts = [
+            let mut dev_exts = vec![
                 ash::khr::acceleration_structure::NAME.as_ptr(),
                 ash::khr::ray_query::NAME.as_ptr(),
                 ash::khr::deferred_host_operations::NAME.as_ptr(),
                 ash::khr::external_memory_win32::NAME.as_ptr(),
             ];
+            if surf_pair.is_some() {
+                dev_exts.push(ash::khr::swapchain::NAME.as_ptr());
+            }
             let mut feat_bda = vk::PhysicalDeviceBufferDeviceAddressFeatures::default()
                 .buffer_device_address(true);
             let mut feat_as = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
@@ -582,7 +654,53 @@ impl VkCudaHybridGiEngine {
                 &shared_hit_out,
             );
 
-            Ok(Self {
+            let sc_presenter = if let Some((surface_ext, surface)) = surf_pair {
+                let caps = surface_ext
+                    .get_physical_device_surface_capabilities(pd, surface)
+                    .map_err(|e| format!("caps: {e}"))?;
+                let img_cnt = (caps.min_image_count + 1)
+                    .min(if caps.max_image_count > 0 { caps.max_image_count } else { 3 });
+                let swapchain_ext = ash::khr::swapchain::Device::new(&instance, &device);
+                let sc_info = vk::SwapchainCreateInfoKHR::default()
+                    .surface(surface)
+                    .min_image_count(img_cnt)
+                    .image_format(vk::Format::R8G8B8A8_UNORM)
+                    .image_color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR)
+                    .image_extent(vk::Extent2D { width: width as u32, height: height as u32 })
+                    .image_array_layers(1)
+                    .image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                    .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .pre_transform(caps.current_transform)
+                    .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+                    .present_mode(vk::PresentModeKHR::IMMEDIATE);
+                let swapchain = swapchain_ext
+                    .create_swapchain(&sc_info, None)
+                    .map_err(|e| format!("create_swapchain: {e}"))?;
+                let sc_images = swapchain_ext
+                    .get_swapchain_images(swapchain)
+                    .map_err(|e| format!("get_sc_images: {e}"))?;
+                let cb = device
+                    .allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(cmd_pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(1),
+                    )
+                    .map_err(|e| format!("alloc pres cb: {e}"))?[0];
+                let sem_avail = device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| format!("{e}"))?;
+                let sem_done = device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| format!("{e}"))?;
+                let sc_fence = device
+                    .create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)
+                    .map_err(|e| format!("{e}"))?;
+                Some(SwapchainPresenter {
+                    surface_ext, surface, swapchain_ext, swapchain, sc_images,
+                    cmd_buf: cb, sem_avail, sem_done, fence: sc_fence,
+                })
+            } else {
+                None
+            };
+
+            Ok((Self {
                 width,
                 height,
                 gpu_name,
@@ -613,7 +731,78 @@ impl VkCudaHybridGiEngine {
                 shared_ray_in,
                 shared_hit_out,
                 shared_rgba8,
-            })
+            }, sc_presenter))
+        }
+    }
+
+    pub fn present_swapchain(&mut self, sp: &mut SwapchainPresenter) -> Result<(), String> {
+        unsafe {
+            let _ = self.device.wait_for_fences(&[sp.fence], true, u64::MAX);
+            let _ = self.device.reset_fences(&[sp.fence]);
+            let (img_idx, _) = sp
+                .swapchain_ext
+                .acquire_next_image(sp.swapchain, u64::MAX, sp.sem_avail, vk::Fence::null())
+                .map_err(|e| format!("acquire_next_image: {e}"))?;
+            let img = sp.sc_images[img_idx as usize];
+            self.device.reset_command_buffer(sp.cmd_buf, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("{e}"))?;
+            self.device.begin_command_buffer(sp.cmd_buf, &vk::CommandBufferBeginInfo::default()).map_err(|e| format!("{e}"))?;
+            let sub = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+            let to_dst = vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .image(img)
+                .subresource_range(sub)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            self.device.cmd_pipeline_barrier(
+                sp.cmd_buf, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(), &[], &[], &[to_dst],
+            );
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                .image_extent(vk::Extent3D { width: self.width as u32, height: self.height as u32, depth: 1 });
+            self.device.cmd_copy_buffer_to_image(
+                sp.cmd_buf, self.shared_rgba8.vk_buffer, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region],
+            );
+            let to_pres = vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                .image(img)
+                .subresource_range(sub)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            self.device.cmd_pipeline_barrier(
+                sp.cmd_buf, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(), &[], &[], &[to_pres],
+            );
+            self.device.end_command_buffer(sp.cmd_buf).map_err(|e| format!("{e}"))?;
+            let wait_sems = [sp.sem_avail];
+            let sig_sems = [sp.sem_done];
+            let wait_stages = [vk::PipelineStageFlags::TRANSFER];
+            let cbs = [sp.cmd_buf];
+            self.device
+                .queue_submit(
+                    self.queue,
+                    &[vk::SubmitInfo::default().wait_semaphores(&wait_sems).wait_dst_stage_mask(&wait_stages).command_buffers(&cbs).signal_semaphores(&sig_sems)],
+                    sp.fence,
+                )
+                .map_err(|e| format!("present submit: {e}"))?;
+            let scs = [sp.swapchain];
+            let idxs = [img_idx];
+            let _ = sp.swapchain_ext.queue_present(
+                self.queue,
+                &vk::PresentInfoKHR::default().wait_semaphores(&sig_sems).swapchains(&scs).image_indices(&idxs),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn destroy_swapchain(&mut self, sp: &mut SwapchainPresenter) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_fence(sp.fence, None);
+            self.device.destroy_semaphore(sp.sem_done, None);
+            self.device.destroy_semaphore(sp.sem_avail, None);
+            sp.swapchain_ext.destroy_swapchain(sp.swapchain, None);
+            sp.surface_ext.destroy_surface(sp.surface, None);
         }
     }
 

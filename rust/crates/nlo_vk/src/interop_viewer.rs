@@ -347,10 +347,70 @@ pub fn verify_cuda_vulkan_zero_copy(
 // ---- Native Interactive Live Swapchain Viewer (Zero-Copy CUDA -> Vulkan Swapchain!) ----
 
 #[cfg(windows)]
+use crate::hybrid_gi::{SwapchainPresenter, VkCudaHybridGiEngine};
+
+/// Presets exposed in the live interactive viewer so users can compare both architectural paths
+/// (Path A Fast Hybrid vs Path B Online NVC) alongside classical ReBLUR and BlindZero in real time.
+pub fn viewer_preset_config(preset_id: usize) -> (&'static str, AaaGiConfig) {
+    let mut cfg = AaaGiConfig::default();
+    cfg.use_shadow_head = false;
+    cfg.dual_lobe = true;
+    cfg.lr = 0.016;
+    cfg.ema_decay = 0.86;
+    cfg.train_steps = 4;
+    cfg.train_rays = 2048;
+    cfg.train_every = 1;
+    cfg.warmup_frames = 12;
+    cfg.steady_steps = 2;
+    cfg.profile_stages = true;
+    let label = match preset_id {
+        1 => {
+            cfg.gi_mode = 19; cfg.unc_mode = 18; cfg.tau_unc = 1.0; cfg.fast_opts = 127 | 1024; cfg.nvc_mode = 0;
+            "PathA_Fast_u18"
+        }
+        2 => {
+            cfg.gi_mode = 19; cfg.unc_mode = 19; cfg.tau_unc = 1.0; cfg.fast_opts = 63 | 1024; cfg.nvc_mode = 0;
+            "PathA_Sharp_u19"
+        }
+        3 => {
+            cfg.gi_mode = 19; cfg.unc_mode = 18; cfg.tau_unc = 0.0; cfg.fast_opts = 127 | 1024; cfg.nvc_mode = 0;
+            "PathA_MaxFPS_T9"
+        }
+        4 => {
+            cfg.gi_mode = 19; cfg.unc_mode = 18; cfg.tau_unc = 1.0; cfg.fast_opts = 127 | 1024; cfg.nvc_mode = 3;
+            "PathB_NVC_Both [C123:slower-RTX3060]"
+        }
+        5 => {
+            cfg.gi_mode = 17; cfg.unc_mode = 1; cfg.tau_unc = 0.0; cfg.fast_opts = 1024; cfg.nvc_mode = 0;
+            "Classical_ReBLUR_m17"
+        }
+        6 => {
+            cfg.gi_mode = 19; cfg.unc_mode = 18; cfg.tau_unc = 1.0; cfg.blind_zero = true; cfg.fast_opts = 127 | 1024; cfg.nvc_mode = 0;
+            "Null_BlindZero"
+        }
+        7 => {
+            cfg.gi_mode = 19; cfg.unc_mode = 18; cfg.tau_unc = 1.0; cfg.fast_opts = 127 | 1024; cfg.nvc_mode = 6;
+            "PathB_NVC_HashOnly [C123]"
+        }
+        _ => {
+            cfg.gi_mode = preset_id.min(19);
+            cfg.unc_mode = if cfg.gi_mode == 19 { 18 } else { 1 };
+            cfg.tau_unc = if cfg.gi_mode == 19 { 1.0 } else { 0.0 };
+            cfg.fast_opts = if cfg.gi_mode == 19 { 127 | 1024 } else { 1024 };
+            cfg.nvc_mode = 0;
+            "Custom"
+        }
+    };
+    (label, cfg)
+}
+
+#[cfg(windows)]
 struct LiveViewerApp {
     scene: TlasScene,
     width: usize,
     height: usize,
+    preset_id: usize,
+    preset_label: &'static str,
     cfg: AaaGiConfig,
     cam: McCamera3D,
     yaw: f32,
@@ -362,11 +422,16 @@ struct LiveViewerApp {
     keys: [bool; 6], // W, S, A, D, Q, E
 
     window: Option<Window>,
+    // Primary RTX Hardware RT + Zero-Copy CUDA->Vulkan Swapchain path
+    hwrt: Option<VkCudaHybridGiEngine>,
+    hw_sc: Option<SwapchainPresenter>,
+
+    // Fallback SW-BVH CUDA->Vulkan Swapchain path
     eng: Option<CudaEngine>,
     kernels: Option<CudaAaaGiKernels>,
     ws: Option<CudaAaaGiWorkspace>,
 
-    // Vulkan swapchain resources
+    // Fallback Vulkan swapchain resources
     entry: Option<ash::Entry>,
     instance: Option<ash::Instance>,
     device: Option<ash::Device>,
@@ -385,8 +450,53 @@ struct LiveViewerApp {
 }
 
 #[cfg(windows)]
+impl Drop for LiveViewerApp {
+    fn drop(&mut self) {
+        if let (Some(mut hw), Some(mut sp)) = (self.hwrt.take(), self.hw_sc.take()) {
+            hw.destroy_swapchain(&mut sp);
+        }
+    }
+}
+
+#[cfg(windows)]
 impl LiveViewerApp {
+    fn apply_preset(&mut self, id: usize) {
+        let keep_psr = self.cfg.fast_opts & 256;
+        let keep_ggx = self.cfg.fast_opts & 1024;
+        let (lbl, mut next) = viewer_preset_config(id);
+        next.fast_opts = (next.fast_opts & !(256 | 1024)) | keep_psr | keep_ggx;
+        self.preset_id = id;
+        self.preset_label = lbl;
+        self.cfg = next;
+    }
+
+    fn reset_state(&mut self) {
+        if let Some(hw) = self.hwrt.as_mut() {
+            let _ = hw.cu_ws.reset_cache(&hw.cu_eng, &hw.cu_kernels, 101);
+            hw.cu_ws.reset_temporal();
+        } else if let (Some(eng), Some(kernels), Some(ws)) = (self.eng.as_ref(), self.kernels.as_ref(), self.ws.as_mut()) {
+            let _ = ws.reset_cache(eng, kernels, 101);
+            ws.reset_temporal();
+        }
+    }
+
     fn init_gpu(&mut self, win: &Window) -> Result<(), String> {
+        let disp_h = win.display_handle().map_err(|e| format!("{e}"))?.as_raw();
+        let win_h = win.window_handle().map_err(|e| format!("{e}"))?.as_raw();
+        match VkCudaHybridGiEngine::new_with_window(&self.scene, self.width, self.height, 42, disp_h, win_h) {
+            Ok((hw, sp)) => {
+                println!(
+                    "Zero-Copy HWRT+CUDA->Vulkan Swapchain Live Viewer ready on {} ({}x{}, {} eff tris)",
+                    hw.gpu_name, self.width, self.height, self.scene.effective_instanced_tris()
+                );
+                self.hwrt = Some(hw);
+                self.hw_sc = Some(sp);
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("HWRT swapchain init unavailable ({e}); falling back to SW-BVH CUDA->Vulkan.");
+            }
+        }
         let eng = CudaEngine::new(0).map_err(|e| format!("CUDA: {e:?}"))?;
         let kernels = CudaAaaGiKernels::new(&eng).map_err(|e| format!("kernels: {e:?}"))?;
         let ws = CudaAaaGiWorkspace::new(&eng, &kernels, &self.scene, self.width, self.height, 42)
@@ -562,6 +672,43 @@ impl LiveViewerApp {
             self.cam.pos[2] + fwd[2],
         ];
 
+        if let (Some(hw), Some(sp)) = (self.hwrt.as_mut(), self.hw_sc.as_mut()) {
+            let animate_now = !self.paused
+                && (self.scene.skinned_blas_id.is_some()
+                    || !self.scene.dynamic_light_instances.is_empty()
+                    || !self.scene.dynamic_prop_instances.is_empty());
+            if animate_now {
+                self.sim_time += dt;
+                self.scene.animate(self.sim_time);
+                let _ = hw.update_dynamic_scene(&self.scene);
+            }
+            let seed = 9001u64.wrapping_add(hw.cu_ws.frame_idx as u64);
+            let res = match hw.render_frame_hwrt(&self.cam, self.cfg, seed, 0, false) {
+                Ok(r) => r,
+                Err(_) => return,
+            };
+            let _ = hw.present_swapchain(sp);
+            let ms = res.gpu_only_ms.max(0.1);
+            let fps = 1000.0 / ms;
+            self.fps_ema = if self.fps_ema <= 0.1 { fps } else { self.fps_ema * 0.9 + fps * 0.1 };
+            if let Some(w) = &self.window {
+                let psr_s = if (self.cfg.fast_opts & 256) != 0 { "PSR:ON[C121!]" } else { "PSR:OFF" };
+                let ggx_s = if (self.cfg.fast_opts & 1024) != 0 { "GGX:0.001" } else { "GGX:0.012" };
+                let nvc_s = if self.cfg.nvc_mode != 0 && res.nvc_rs_active > 0 {
+                    let rsk = res.nvc_rs_traced as f32 / res.nvc_rs_active as f32;
+                    let shk = if res.nvc_sh_active > 0 { res.nvc_sh_traced as f32 / res.nvc_sh_active as f32 } else { 1.0 };
+                    format!(" | rs_k={rsk:.2} sh_k={shk:.2}")
+                } else {
+                    String::new()
+                };
+                w.set_title(&format!(
+                    "NLO [HWRT] | {} | [{}] {} | {psr_s} {ggx_s} | {:.1} FPS ({:.1} ms){nvc_s} | 1-7 Mode P:PSR G:GGX R:Reset",
+                    self.scene.family.name(), self.preset_id, self.preset_label, self.fps_ema, ms
+                ));
+            }
+            return;
+        }
+
         let (Some(eng), Some(kernels), Some(ws), Some(device), Some(sc_ext), Some(shared)) = (
             self.eng.as_ref(),
             self.kernels.as_ref(),
@@ -591,22 +738,11 @@ impl LiveViewerApp {
         let fps = 1000.0 / res.total_ms.max(0.1);
         self.fps_ema = if self.fps_ema <= 0.1 { fps } else { self.fps_ema * 0.9 + fps * 0.1 };
         if let Some(w) = &self.window {
-            let mname = match self.cfg.gi_mode {
-                0 => "ZeroInd",
-                1 => "Hyb1B",
-                2 => "SplitLobe",
-                3 => "ReSTIR_GI",
-                4 => "NbsrfAdaptive",
-                5 => "NbsrfFullSpec",
-                6 => "CvNbsrfPcss",
-                7 => "NbsrfV3",
-                8 => "NbsrfV4",
-                9 => "NbsrfV35Hybrid",
-                _ => "NbsrfV5NeuralFirst",
-            };
+            let psr_s = if (self.cfg.fast_opts & 256) != 0 { "PSR:ON" } else { "PSR:OFF" };
+            let ggx_s = if (self.cfg.fast_opts & 1024) != 0 { "GGX:0.001" } else { "GGX:0.012" };
             w.set_title(&format!(
-                "NLO Neural GI [Zero-Copy CUDA->Vulkan] | {} | {} | {:.1} FPS ({:.1} ms) | 1-6 Mode | Space Pause | WASD Move",
-                self.scene.family.name(), mname, self.fps_ema, res.total_ms
+                "NLO [SW-BVH] | {} | [{}] {} | {psr_s} {ggx_s} | {:.1} FPS ({:.1} ms) | 1-7 Mode P:PSR G:GGX R:Reset",
+                self.scene.family.name(), self.preset_id, self.preset_label, self.fps_ema, res.total_ms
             ));
         }
 
@@ -741,12 +877,16 @@ impl ApplicationHandler for LiveViewerApp {
                     KeyCode::ArrowUp if down => self.pitch = (self.pitch + 0.06).clamp(-1.2, 1.2),
                     KeyCode::ArrowDown if down => self.pitch = (self.pitch - 0.06).clamp(-1.2, 1.2),
                     KeyCode::Space if down => self.paused = !self.paused,
-                    KeyCode::Digit1 if down => self.cfg.gi_mode = 0,
-                    KeyCode::Digit2 if down => self.cfg.gi_mode = 1,
-                    KeyCode::Digit3 if down => self.cfg.gi_mode = 2,
-                    KeyCode::Digit4 if down => self.cfg.gi_mode = 3,
-                    KeyCode::Digit5 if down => self.cfg.gi_mode = 4,
-                    KeyCode::Digit6 if down => self.cfg.gi_mode = 5,
+                    KeyCode::Digit1 if down => self.apply_preset(1),
+                    KeyCode::Digit2 if down => self.apply_preset(2),
+                    KeyCode::Digit3 if down => self.apply_preset(3),
+                    KeyCode::Digit4 if down => self.apply_preset(4),
+                    KeyCode::Digit5 if down => self.apply_preset(5),
+                    KeyCode::Digit6 if down => self.apply_preset(6),
+                    KeyCode::Digit7 if down => self.apply_preset(7),
+                    KeyCode::KeyP if down => self.cfg.fast_opts ^= 256,
+                    KeyCode::KeyG if down => self.cfg.fast_opts ^= 1024,
+                    KeyCode::KeyR if down => self.reset_state(),
                     _ => {}
                 }
             }
@@ -788,9 +928,7 @@ pub fn run_live_swapchain_viewer(
     let yaw = dx.atan2(-dz);
     let pitch = (dy / dl).clamp(-0.99, 0.99).asin();
 
-    let mut cfg = AaaGiConfig::default();
-    cfg.gi_mode = gi_mode;
-    cfg.profile_stages = false;
+    let (preset_label, cfg) = viewer_preset_config(gi_mode);
 
     let el = EventLoop::new().map_err(|e| format!("EventLoop: {e}"))?;
     el.set_control_flow(ControlFlow::Poll);
@@ -798,6 +936,8 @@ pub fn run_live_swapchain_viewer(
         scene,
         width,
         height,
+        preset_id: gi_mode,
+        preset_label,
         cfg,
         cam,
         yaw,
@@ -808,6 +948,8 @@ pub fn run_live_swapchain_viewer(
         fps_ema: 0.0,
         keys: [false; 6],
         window: None,
+        hwrt: None,
+        hw_sc: None,
         eng: None,
         kernels: None,
         ws: None,
@@ -839,4 +981,36 @@ pub fn run_live_swapchain_viewer(
     _gi_mode: usize,
 ) -> Result<(), String> {
     Err("Opaque Win32 swapchain viewer is Windows-only".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::viewer_preset_config;
+
+    #[test]
+    fn test_viewer_presets_match_paths() {
+        let (l1, c1) = viewer_preset_config(1);
+        assert_eq!(l1, "PathA_Fast_u18");
+        assert_eq!((c1.gi_mode, c1.unc_mode, c1.nvc_mode, c1.fast_opts), (19, 18, 0, 127 | 1024));
+        assert!((c1.fast_opts & 256) == 0, "PSR must default OFF (C121)");
+
+        let (_, c2) = viewer_preset_config(2);
+        assert_eq!((c2.gi_mode, c2.unc_mode, c2.nvc_mode), (19, 19, 0));
+
+        let (_, c3) = viewer_preset_config(3);
+        assert_eq!((c3.gi_mode, c3.unc_mode, c3.tau_unc, c3.nvc_mode), (19, 18, 0.0, 0));
+
+        let (l4, c4) = viewer_preset_config(4);
+        assert!(l4.contains("PathB_NVC"));
+        assert_eq!((c4.gi_mode, c4.unc_mode, c4.nvc_mode), (19, 18, 3));
+
+        let (_, c5) = viewer_preset_config(5);
+        assert_eq!((c5.gi_mode, c5.unc_mode, c5.nvc_mode), (17, 1, 0));
+
+        let (_, c6) = viewer_preset_config(6);
+        assert!(c6.blind_zero);
+
+        let (_, c7) = viewer_preset_config(7);
+        assert_eq!(c7.nvc_mode, 6);
+    }
 }

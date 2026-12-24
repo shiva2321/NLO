@@ -145,9 +145,10 @@ fn main() {
         let scene = args.get(2).map(|s| s.as_str()).unwrap_or("SkinnedArena");
         let width: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1280);
         let height: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(720);
-        let gi_mode: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(2);
+        let preset_id: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(1);
         println!("=== Neural Light Optimizer Zero-Copy CUDA->Vulkan Live Swapchain Viewer ===");
-        render_3d::run_cli_vk_live(scene, width, height, gi_mode);
+        println!("Keys: 1=PathA_u18  2=PathA_u19  3=PathA_T9  4=PathB_NVC  5=ReBLUR_m17  6=BlindZero  7=NVC_HashOnly | P=PSR G=GGX R=Reset Space=Pause WASD/QE/Arrows");
+        render_3d::run_cli_vk_live(scene, width, height, preset_id);
         return;
     }
     if args.get(1).map(|s| s.as_str()) == Some("--aaa") {

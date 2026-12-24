@@ -566,9 +566,14 @@ pub fn run_cli_aaa(
     }
 }
 
-pub fn run_cli_vk_live(scene_name: &str, width: usize, height: usize, gi_mode: usize) {
+pub fn run_cli_vk_live(scene_name: &str, width: usize, height: usize, preset_id: usize) {
     use nlo_core::tlas_bvh::{AaaSceneFamily, TlasScene};
-    let fam = AaaSceneFamily::from_name(scene_name).unwrap_or(AaaSceneFamily::SkinnedArena);
-    let sc = TlasScene::generate(fam, 11000);
-    nlo_vk::run_live_swapchain_viewer(sc, width, height, gi_mode).expect("Vulkan live viewer failed");
+    let sc = if scene_name.to_ascii_lowercase().ends_with(".obj") {
+        TlasScene::from_obj_file(std::path::Path::new(scene_name))
+            .unwrap_or_else(|e| panic!("Failed loading OBJ {scene_name}: {e}"))
+    } else {
+        let fam = AaaSceneFamily::from_name(scene_name).unwrap_or(AaaSceneFamily::SkinnedArena);
+        TlasScene::generate(fam, 11000)
+    };
+    nlo_vk::run_live_swapchain_viewer(sc, width, height, preset_id).expect("Vulkan live viewer failed");
 }

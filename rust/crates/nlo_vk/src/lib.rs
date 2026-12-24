@@ -12,5 +12,5 @@ pub mod interop_viewer;
 
 pub use hw_rt::{bench_vk_hw_rt_scene, HwRtBenchResult};
 #[cfg(windows)]
-pub use hybrid_gi::VkCudaHybridGiEngine;
-pub use interop_viewer::{run_live_swapchain_viewer, verify_cuda_vulkan_zero_copy, ZeroCopyVerifyResult};
+pub use hybrid_gi::{SwapchainPresenter, VkCudaHybridGiEngine};
+pub use interop_viewer::{run_live_swapchain_viewer, verify_cuda_vulkan_zero_copy, viewer_preset_config, ZeroCopyVerifyResult};
