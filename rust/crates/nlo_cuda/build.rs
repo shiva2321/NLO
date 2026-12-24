@@ -75,6 +75,7 @@ fn main() {
         "svgf_dual",
         "online_kpn_reblur",
         "kpcn_wmma",
+        "nedo_flux",
     ] {
         let cu_path = PathBuf::from("kernels").join(format!("{name}.cu"));
         println!("cargo:rerun-if-changed={}", cu_path.display());

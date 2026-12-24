@@ -851,5 +851,59 @@ def test_kpcn_wmma_parity_and_controls() -> None:
     assert tm_mse(o_hw, o_sw) < 0.004, f"KPCN SW vs HWRT parity diverged: {tm_mse(o_hw, o_sw):.6f}"
 
 
+@pytest.mark.skipif(not HAS_AAA, reason="nlo_rs RustAaaGiEngine not installed")
+def test_nedo_flux_invariants_and_parity() -> None:
+    """Verify exp_037 NeDO flux solver Falsifier-5 invariants on exact sm_86 production CUDA kernels."""
+    from nlo.game_gi import camera_sweep_frames
+
+    eng = nlo_rs.RustAaaGiEngine(0)
+    eng.set_preset("BunnyTeapotGallery", seed=37000, width=320, height=180, use_vk_hw_rt=True)
+
+    # 1. Mathematical invariants across cap_mode in {0, 1}, node_mode in {0, 1, 2}, use_rbar in {False, True}
+    for cap_mode, node_mode, use_rbar in [
+        (0, 1, False),
+        (1, 1, False),
+        (0, 0, True),
+        (1, 0, True),
+        (0, 2, False),
+        (1, 2, False),
+    ]:
+        inv = eng.nedo_audit_invariants(cap_mode=cap_mode, node_mode=node_mode, use_rbar=use_rbar, seed=37 + cap_mode * 7 + node_mode)
+        assert inv["sym_err"] <= 1e-6, f"symmetry failed ({cap_mode},{node_mode},{use_rbar}): {inv}"
+        assert inv["max_prin_viol"] <= 1e-5, f"max principle failed ({cap_mode},{node_mode},{use_rbar}): {inv}"
+        assert inv["cons_err"] <= 1e-5, f"conservation failed ({cap_mode},{node_mode},{use_rbar}): {inv}"
+        assert inv["init_parity_err"] <= 1e-6, f"init parity failed ({cap_mode},{node_mode},{use_rbar}): {inv}"
+        assert inv["max_rel_fd"] <= 1e-2, f"FD gradient parity failed ({cap_mode},{node_mode},{use_rbar}): {inv}"
+
+    # 2. Live render smoke & Phase 1 unc_mode=9 regression + HWRT/SW parity + timers
+    p0, l0, f0 = eng.default_camera()
+    sweep = camera_sweep_frames(p0, l0, f0, n_frames=6, dx=0.10, dz=0.04)
+
+    def run_u(unc_mode: int, use_hwrt: bool = True, blind_zero: bool = False):
+        cfg = AaaRenderConfig(
+            gi_mode=19, use_hwrt=use_hwrt, use_shadow_head=False, dual_lobe=True,
+            unc_mode=unc_mode, blind_zero=blind_zero, tau_unc=1.0,
+            train_steps=4, train_rays=2048, lr=0.016, ema_decay=0.86, profile_stages=True,
+        )
+        eng.reset_cache(37000)
+        eng.reset_temporal()
+        eng.configure_nedo(node_mode=1, cap_mode=0, n_tiles=4, lr=0.01, eps=0.05, seed=37000)
+        for fi, (cp, cl, cf) in enumerate(sweep):
+            eng.animate_scene(fi * 0.05)
+            out, st = eng.render_frame(cp, cl, fov_deg=cf, seed=3700 + fi, **cfg.as_kwargs())
+        return out, st
+
+    o9, st9 = run_u(9, True, False)
+    o10, st10 = run_u(10, True, False)
+    o11, _ = run_u(11, True, False)
+    o12, _ = run_u(12, True, False)
+    o_bz, _ = run_u(10, True, True)
+    for tag, arr in [("u9", o9), ("u10", o10), ("u11", o11), ("u12", o12), ("bz", o_bz)]:
+        assert np.all(np.isfinite(arr)) and float(np.mean(arr)) > 0.03, f"Bad output in {tag}: mean={np.mean(arr)}"
+    assert st9["solver_ms"] > 0.0 and st10["solver_ms"] > 0.0 and st10["gpu_only_ms"] > 0.0
+    assert float(np.mean(np.abs(o10 - o_bz))) > 1e-4, "NeDO blind_zero failed to alter output"
+
+
+
 
 

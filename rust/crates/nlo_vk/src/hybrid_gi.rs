@@ -1124,6 +1124,24 @@ impl VkCudaHybridGiEngine {
             .map_err(|e| format!("randomize_kpn_weights: {e:?}"))
     }
 
+    pub fn configure_nedo(&mut self, cfg: nlo_cuda::cuda_aaa_gi::NedoConfig, seed: u64) -> Result<(), String> {
+        self.cu_ws
+            .configure_nedo(&self.cu_eng, &self.cu_kernels, cfg, seed)
+            .map_err(|e| format!("configure_nedo: {e:?}"))
+    }
+
+    pub fn nedo_audit_invariants(
+        &mut self,
+        cap_mode: i32,
+        node_mode: i32,
+        use_rbar: bool,
+        seed: u64,
+    ) -> Result<(f64, f64, f64, f64, f64), String> {
+        self.cu_ws
+            .nedo_audit_invariants(&self.cu_eng, &self.cu_kernels, cap_mode, node_mode, use_rbar, seed)
+            .map_err(|e| format!("nedo_audit_invariants: {e:?}"))
+    }
+
     pub fn read_uncertainty_map(&self) -> Result<Vec<f32>, String> {
         self.cu_ws
             .read_uncertainty_map(&self.cu_eng)
@@ -1332,6 +1350,8 @@ impl VkCudaHybridGiEngine {
                 svgf_ms
             },
             total_ms,
+            gpu_only_ms: self.cu_ws.last_gpu_end.map(|t| t.duration_since(t_total).as_secs_f64() * 1000.0).unwrap_or(total_ms),
+            solver_ms: self.cu_ws.last_solver_ms,
             glossy_rays_skipped: skipped,
             glossy_rays_traced: traced,
             diffuse_rays_skipped: diff_sk,

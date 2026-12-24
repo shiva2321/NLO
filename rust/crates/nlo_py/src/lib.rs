@@ -1897,6 +1897,8 @@ impl RustAaaGiEngine {
         d.set_item("nrc_eval_ms", res.nrc_eval_ms)?;
         d.set_item("svgf_ms", res.svgf_ms)?;
         d.set_item("total_ms", res.total_ms)?;
+        d.set_item("gpu_only_ms", res.gpu_only_ms)?;
+        d.set_item("solver_ms", res.solver_ms)?;
         d.set_item("glossy_rays_skipped", res.glossy_rays_skipped)?;
         d.set_item("glossy_rays_traced", res.glossy_rays_traced)?;
         d.set_item("diffuse_rays_skipped", res.diffuse_rays_skipped)?;
@@ -1904,6 +1906,73 @@ impl RustAaaGiEngine {
         d.set_item("shad_rays_skipped", res.shad_rays_skipped)?;
         d.set_item("shad_rays_traced", res.shad_rays_traced)?;
         Ok((arr, d))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (node_mode=1, cap_mode=0, n_tiles=4, lr=0.01, eps=0.05, wd_edge=1e-4, max_grad_norm=5.0, seed=42))]
+    pub fn configure_nedo(
+        &mut self,
+        node_mode: i32,
+        cap_mode: i32,
+        n_tiles: usize,
+        lr: f32,
+        eps: f32,
+        wd_edge: f32,
+        max_grad_norm: f32,
+        seed: u64,
+    ) -> PyResult<()> {
+        let cfg = nlo_cuda::cuda_aaa_gi::NedoConfig {
+            node_mode,
+            cap_mode,
+            n_tiles,
+            lr,
+            eps,
+            wd_edge,
+            max_grad_norm,
+        };
+        if let Some(ws) = self.ws.as_mut() {
+            ws.configure_nedo(&self.eng, &self.kernels, cfg, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        }
+        #[cfg(windows)]
+        if let Some(hw) = self.hwrt.as_mut() {
+            hw.configure_nedo(cfg, seed)
+                .map_err(PyRuntimeError::new_err)?;
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (cap_mode=0, node_mode=1, use_rbar=false, seed=37))]
+    pub fn nedo_audit_invariants<'py>(
+        &mut self,
+        py: Python<'py>,
+        cap_mode: i32,
+        node_mode: i32,
+        use_rbar: bool,
+        seed: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let res = if let Some(ws) = self.ws.as_mut() {
+            ws.nedo_audit_invariants(&self.eng, &self.kernels, cap_mode, node_mode, use_rbar, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?
+        } else {
+            #[cfg(windows)]
+            {
+                let hw = self.hwrt.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+                hw.nedo_audit_invariants(cap_mode, node_mode, use_rbar, seed)
+                    .map_err(PyRuntimeError::new_err)?
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(PyRuntimeError::new_err("No AAA workspace"));
+            }
+        };
+        let d = PyDict::new(py);
+        d.set_item("sym_err", res.0)?;
+        d.set_item("max_prin_viol", res.1)?;
+        d.set_item("cons_err", res.2)?;
+        d.set_item("init_parity_err", res.3)?;
+        d.set_item("max_rel_fd", res.4)?;
+        Ok(d)
     }
 
     pub fn set_offline_unet_weights(&mut self, weights: PyReadonlyArray1<'_, f32>) -> PyResult<()> {

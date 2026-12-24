@@ -1,0 +1,259 @@
+{
+  "elapsed_s": 327.7640883999993,
+  "phase1_anchor": {
+    "name": "Phase1_Anchor_u9",
+    "tm_mse": 0.00326237358305738,
+    "hdr_mse": 0.19696280630404647,
+    "tm_ssim": 0.6769628751013724,
+    "grad_l1": 0.028577931189489408,
+    "e_ratio": 0.9355260077640728,
+    "solver_ms": 1.1080739048738328,
+    "gpu_only_ms": 29.01913452380952,
+    "total_ms": 30.361631349206352,
+    "solver_ms_med": 1.1152133246262868,
+    "gpu_only_ms_med": 28.349433333333327
+  },
+  "configs": [
+    {
+      "name": "cfg0_f8_sh16_t4_lr1e2_e05",
+      "params": {
+        "name": "cfg0_f8_sh16_t4_lr1e2_e05",
+        "node_mode": 1,
+        "cap_mode": 0,
+        "n_tiles": 4,
+        "lr": 0.01,
+        "eps": 0.05
+      },
+      "tm_mse": 0.003199827710040943,
+      "hdr_mse": 0.17336508771840184,
+      "tm_ssim": 0.6661835201326765,
+      "grad_l1": 0.02997297145420653,
+      "e_ratio": 0.9254829763846486,
+      "solver_ms": 7.750740083437118,
+      "gpu_only_ms": 35.20213968253968,
+      "total_ms": 36.55116547619048,
+      "solver_ms_med": 7.7203759749730425,
+      "gpu_only_ms_med": 34.421108333333336,
+      "delta_solver_ms": 6.605162650346756,
+      "clears_speed_gate": false
+    },
+    {
+      "name": "cfg1_sn_sh16_t4_lr1e2_e05",
+      "params": {
+        "name": "cfg1_sn_sh16_t4_lr1e2_e05",
+        "node_mode": 1,
+        "cap_mode": 1,
+        "n_tiles": 4,
+        "lr": 0.01,
+        "eps": 0.05
+      },
+      "tm_mse": 0.0031694725698025814,
+      "hdr_mse": 0.17437180741689357,
+      "tm_ssim": 0.666285790972123,
+      "grad_l1": 0.029795872008535746,
+      "e_ratio": 0.9270034846753626,
+      "solver_ms": 12.796747154659695,
+      "gpu_only_ms": 40.40685198412699,
+      "total_ms": 41.77025079365079,
+      "solver_ms_med": 12.723728020985922,
+      "gpu_only_ms_med": 39.72675833333333,
+      "delta_solver_ms": 11.608514696359634,
+      "clears_speed_gate": false
+    },
+    {
+      "name": "cfg2_f8_pi16_t4_lr1e2_e05",
+      "params": {
+        "name": "cfg2_f8_pi16_t4_lr1e2_e05",
+        "node_mode": 0,
+        "cap_mode": 0,
+        "n_tiles": 4,
+        "lr": 0.01,
+        "eps": 0.05
+      },
+      "tm_mse": 0.0031987329246291507,
+      "hdr_mse": 0.17335628539024395,
+      "tm_ssim": 0.6662295987511477,
+      "grad_l1": 0.029969558395268006,
+      "e_ratio": 0.9255442930189343,
+      "solver_ms": 12.440002554938907,
+      "gpu_only_ms": 40.00511825396826,
+      "total_ms": 41.35511825396825,
+      "solver_ms_med": 12.686506589253744,
+      "gpu_only_ms_med": 39.4214,
+      "delta_solver_ms": 11.571293264627457,
+      "clears_speed_gate": false
+    },
+    {
+      "name": "cfg3_sn_pi16_t4_lr1e2_e05",
+      "params": {
+        "name": "cfg3_sn_pi16_t4_lr1e2_e05",
+        "node_mode": 0,
+        "cap_mode": 1,
+        "n_tiles": 4,
+        "lr": 0.01,
+        "eps": 0.05
+      },
+      "tm_mse": 0.0031692441627297102,
+      "hdr_mse": 0.17436023383699897,
+      "tm_ssim": 0.6662681781329484,
+      "grad_l1": 0.029796065629396823,
+      "e_ratio": 0.9269954747881466,
+      "solver_ms": 17.34270996896047,
+      "gpu_only_ms": 44.771746825396825,
+      "total_ms": 46.12572976190476,
+      "solver_ms_med": 17.213778336842854,
+      "gpu_only_ms_med": 44.19345833333333,
+      "delta_solver_ms": 16.098565012216568,
+      "clears_speed_gate": false
+    },
+    {
+      "name": "cfg4_sn_sh8_t4_lr1e2_e05",
+      "params": {
+        "name": "cfg4_sn_sh8_t4_lr1e2_e05",
+        "node_mode": 2,
+        "cap_mode": 1,
+        "n_tiles": 4,
+        "lr": 0.01,
+        "eps": 0.05
+      },
+      "tm_mse": 0.0031693664000798268,
+      "hdr_mse": 0.17435437524416622,
+      "tm_ssim": 0.6662984038829136,
+      "grad_l1": 0.02979527810807714,
+      "e_ratio": 0.926977962899385,
+      "solver_ms": 8.54563494144924,
+      "gpu_only_ms": 36.03775753968254,
+      "total_ms": 37.44366071428573,
+      "solver_ms_med": 8.414293328921,
+      "gpu_only_ms_med": 35.552350000000004,
+      "delta_solver_ms": 7.299080004294713,
+      "clears_speed_gate": false
+    },
+    {
+      "name": "cfg5_f8_sh8_t4_lr3e2_e05",
+      "params": {
+        "name": "cfg5_f8_sh8_t4_lr3e2_e05",
+        "node_mode": 2,
+        "cap_mode": 0,
+        "n_tiles": 4,
+        "lr": 0.03,
+        "eps": 0.05
+      },
+      "tm_mse": 0.0031819136354784166,
+      "hdr_mse": 0.1733611166894608,
+      "tm_ssim": 0.6666305069274907,
+      "grad_l1": 0.029910907183435545,
+      "e_ratio": 0.9263386614990968,
+      "solver_ms": 5.578420828259182,
+      "gpu_only_ms": 33.07074682539682,
+      "total_ms": 34.423519841269844,
+      "solver_ms_med": 5.61134135723114,
+      "gpu_only_ms_med": 32.6741,
+      "delta_solver_ms": 4.496128032604854,
+      "clears_speed_gate": false
+    },
+    {
+      "name": "cfg6_sn_sh16_t8_lr3e3_e10",
+      "params": {
+        "name": "cfg6_sn_sh16_t8_lr3e3_e10",
+        "node_mode": 1,
+        "cap_mode": 1,
+        "n_tiles": 8,
+        "lr": 0.003,
+        "eps": 0.1
+      },
+      "tm_mse": 0.0031691036760896503,
+      "hdr_mse": 0.17432418084269566,
+      "tm_ssim": 0.6663961007145252,
+      "grad_l1": 0.029794477428635675,
+      "e_ratio": 0.9270321294858961,
+      "solver_ms": 14.652406726564678,
+      "gpu_only_ms": 42.12187301587302,
+      "total_ms": 43.47992976190477,
+      "solver_ms_med": 14.63372794787089,
+      "gpu_only_ms_med": 41.79443333333333,
+      "delta_solver_ms": 13.518514623244602,
+      "clears_speed_gate": false
+    },
+    {
+      "name": "cfg7_sn_sh16_t8_lr3e2_e05",
+      "params": {
+        "name": "cfg7_sn_sh16_t8_lr3e2_e05",
+        "node_mode": 1,
+        "cap_mode": 1,
+        "n_tiles": 8,
+        "lr": 0.03,
+        "eps": 0.05
+      },
+      "tm_mse": 0.0031679347171922564,
+      "hdr_mse": 0.17396357833674497,
+      "tm_ssim": 0.6661190607743877,
+      "grad_l1": 0.029807584748690635,
+      "e_ratio": 0.9274487126635674,
+      "solver_ms": 14.783339436092076,
+      "gpu_only_ms": 42.57500952380952,
+      "total_ms": 44.0133238095238,
+      "solver_ms_med": 14.745514710744223,
+      "gpu_only_ms_med": 42.06693333333333,
+      "delta_solver_ms": 13.630301386117935,
+      "clears_speed_gate": false
+    }
+  ],
+  "selected": "cfg5_f8_sh8_t4_lr3e2_e05",
+  "selected_params": {
+    "name": "cfg5_f8_sh8_t4_lr3e2_e05",
+    "node_mode": 2,
+    "cap_mode": 0,
+    "n_tiles": 4,
+    "lr": 0.03,
+    "eps": 0.05
+  },
+  "gpu_env_end": {
+    "gpu": "NVIDIA GeForce RTX 3060",
+    "util_pct": 96.0,
+    "vram_mb": 5780.0,
+    "power_w": 135.83,
+    "temp_c": 75.0,
+    "sm_mhz": 1897.0
+  },
+  "_meta": {
+    "exp_id": "exp_037_nedo_flux_solver_tune",
+    "git_commit": "fc51c57f3a93fcb29aac17731e4e02261bcad227",
+    "git_dirty": true,
+    "seeds": [
+      32000,
+      32001,
+      32002,
+      32003,
+      32004,
+      32005,
+      32006,
+      32007,
+      32008,
+      32009,
+      32010,
+      32011,
+      32012,
+      32013,
+      32014,
+      32015,
+      32016,
+      32017,
+      32018,
+      32019,
+      32020
+    ],
+    "config": {
+      "configs_tried": 8,
+      "n_val": 21,
+      "ref_spp": 256,
+      "res": [
+        1280,
+        720
+      ]
+    },
+    "command": "python -u scripts/tune_exp037.py",
+    "timestamp_utc": "2026-12-23T18:01:16+00:00",
+    "python": "3.12.10"
+  }
+}

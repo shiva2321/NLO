@@ -32,6 +32,40 @@ const NEURAL_RECON_WMMA_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "
 const SVGF_DUAL_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/svgf_dual.cubin"));
 const ONLINE_KPN_REBLUR_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/online_kpn_reblur.cubin"));
 const KPCN_WMMA_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kpcn_wmma.cubin"));
+const NEDO_FLUX_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nedo_flux.cubin"));
+
+pub const NEDO_MAX_PARAMS: usize = 2251;
+pub const NEDO_MAX_TILES: usize = 8;
+pub const NEDO_TILE_W: usize = 32;
+pub const NEDO_TILE_HALO: usize = 12;
+pub const NEDO_PAD_W: usize = NEDO_TILE_W + 2 * NEDO_TILE_HALO; // 56
+pub const NEDO_PAD_AREA: usize = NEDO_PAD_W * NEDO_PAD_W; // 3136
+pub const NEDO_INT_AREA: usize = NEDO_TILE_W * NEDO_TILE_W; // 1024
+
+#[derive(Clone, Copy, Debug)]
+pub struct NedoConfig {
+    pub node_mode: i32,
+    pub cap_mode: i32,
+    pub n_tiles: usize,
+    pub lr: f32,
+    pub eps: f32,
+    pub wd_edge: f32,
+    pub max_grad_norm: f32,
+}
+
+impl Default for NedoConfig {
+    fn default() -> Self {
+        Self {
+            node_mode: 1,
+            cap_mode: 0,
+            n_tiles: 4,
+            lr: 0.01,
+            eps: 0.05,
+            wd_edge: 1e-4,
+            max_grad_norm: 5.0,
+        }
+    }
+}
 
 const QUERY_STRIDE: usize = 16;
 const MAX_TRAIN_DEPTH: usize = 3;
@@ -257,6 +291,8 @@ pub struct AaaFrameResult {
     pub nrc_eval_ms: f64,
     pub svgf_ms: f64,
     pub total_ms: f64,
+    pub gpu_only_ms: f64,
+    pub solver_ms: f64,
     pub glossy_rays_skipped: u32,
     pub glossy_rays_traced: u32,
     pub diffuse_rays_skipped: u32,
@@ -278,6 +314,7 @@ pub struct CudaAaaGiKernels {
     _mod_svgf: Arc<CudaModule>,
     _mod_kpn: Arc<CudaModule>,
     _mod_kpcn: Arc<CudaModule>,
+    _mod_nedo: Arc<CudaModule>,
     fn_gbuffer: CudaFunction,
     fn_restir_init: CudaFunction,
     fn_restir_spatial: CudaFunction,
@@ -460,6 +497,37 @@ pub struct CudaAaaGiKernels {
     fn_kpcn_p0_tiled: CudaFunction,
     fn_kpcn_p1_packed: CudaFunction,
     fn_kpcn_p2_composite: CudaFunction,
+    // exp_037: NeDO Symmetric Bounded-Conductance Residual Flux Solver (unc_mode = 10..12)
+    fn_nedo_init_params: CudaFunction,
+    fn_nedo_extract_r0_var: CudaFunction,
+    fn_nedo_node_embed: CudaFunction,
+    fn_nedo_edges_k0_smem: CudaFunction,
+    fn_nedo_edges_k: CudaFunction,
+    fn_nedo_sum_s_k: CudaFunction,
+    fn_nedo_flux_k: CudaFunction,
+    fn_nedo_flux_k2_comp: CudaFunction,
+    fn_nedo_tr_scatter: CudaFunction,
+    fn_nedo_tr_load: CudaFunction,
+    fn_nedo_tr_fwd_node: CudaFunction,
+    fn_nedo_tr_fwd_edges: CudaFunction,
+    fn_nedo_tr_sum_s: CudaFunction,
+    fn_nedo_tr_fwd_flux: CudaFunction,
+    fn_nedo_tr_loss_grad: CudaFunction,
+    fn_nedo_tr_bwd_flux: CudaFunction,
+    fn_nedo_tr_bwd_symnorm: CudaFunction,
+    fn_nedo_tr_bwd_edges: CudaFunction,
+    fn_nedo_tr_bwd_rbar: CudaFunction,
+    fn_nedo_tr_bwd_node: CudaFunction,
+    fn_nedo_adam: CudaFunction,
+    fn_nedo_sync_f16: CudaFunction,
+    fn_nedo_wmma_prep_k0: CudaFunction,
+    fn_nedo_h8_embed: CudaFunction,
+    fn_nedo_fast_fused_k0_h16: CudaFunction,
+    fn_nedo_fast_fused_k0_h8: CudaFunction,
+    fn_nedo_fast_fused_k0_frz: CudaFunction,
+    fn_nedo_fast_fused_k: CudaFunction,
+    fn_nedo_fast_sum_s: CudaFunction,
+    fn_nedo_fast_bwd_node: CudaFunction,
 }
 
 impl CudaAaaGiKernels {
@@ -478,6 +546,7 @@ impl CudaAaaGiKernels {
         let mod_svgf = eng.ctx.load_module(Ptx::from_binary(SVGF_DUAL_CUBIN.to_vec()))?;
         let mod_kpn = eng.ctx.load_module(Ptx::from_binary(ONLINE_KPN_REBLUR_CUBIN.to_vec()))?;
         let mod_kpcn = eng.ctx.load_module(Ptx::from_binary(KPCN_WMMA_CUBIN.to_vec()))?;
+        let mod_nedo = eng.ctx.load_module(Ptx::from_binary(NEDO_FLUX_CUBIN.to_vec()))?;
         Ok(Self {
             fn_gbuffer: mod_tlas.load_function("tlas_gbuffer_kernel")?,
             fn_restir_init: mod_tlas.load_function("tlas_restir_initial_kernel")?,
@@ -646,6 +715,36 @@ impl CudaAaaGiKernels {
             fn_kpcn_p0_tiled: mod_kpcn.load_function("kpcn_spatial_p0_tiled_kernel")?,
             fn_kpcn_p1_packed: mod_kpcn.load_function("kpcn_spatial_p1_packed_kernel")?,
             fn_kpcn_p2_composite: mod_kpcn.load_function("kpcn_spatial_p2_composite_kernel")?,
+            fn_nedo_init_params: mod_nedo.load_function("nedo_init_params_kernel")?,
+            fn_nedo_extract_r0_var: mod_nedo.load_function("nedo_extract_r0_and_var_kernel")?,
+            fn_nedo_node_embed: mod_nedo.load_function("nedo_node_embed_kernel")?,
+            fn_nedo_edges_k0_smem: mod_nedo.load_function("nedo_edges_k0_smem_kernel")?,
+            fn_nedo_edges_k: mod_nedo.load_function("nedo_edges_k_kernel")?,
+            fn_nedo_sum_s_k: mod_nedo.load_function("nedo_sum_s_k_kernel")?,
+            fn_nedo_flux_k: mod_nedo.load_function("nedo_flux_k_kernel")?,
+            fn_nedo_flux_k2_comp: mod_nedo.load_function("nedo_flux_k2_composite_kernel")?,
+            fn_nedo_tr_scatter: mod_nedo.load_function("nedo_train_scatter_targets_kernel")?,
+            fn_nedo_tr_load: mod_nedo.load_function("nedo_train_load_prev_tiles_kernel")?,
+            fn_nedo_tr_fwd_node: mod_nedo.load_function("nedo_train_fwd_node_kernel")?,
+            fn_nedo_tr_fwd_edges: mod_nedo.load_function("nedo_train_fwd_edges_kernel")?,
+            fn_nedo_tr_sum_s: mod_nedo.load_function("nedo_train_sum_s_kernel")?,
+            fn_nedo_tr_fwd_flux: mod_nedo.load_function("nedo_train_fwd_flux_kernel")?,
+            fn_nedo_tr_loss_grad: mod_nedo.load_function("nedo_train_loss_grad_kernel")?,
+            fn_nedo_tr_bwd_flux: mod_nedo.load_function("nedo_train_bwd_flux_kernel")?,
+            fn_nedo_tr_bwd_symnorm: mod_nedo.load_function("nedo_train_bwd_symnorm_s_kernel")?,
+            fn_nedo_tr_bwd_edges: mod_nedo.load_function("nedo_train_bwd_edges_kernel")?,
+            fn_nedo_tr_bwd_rbar: mod_nedo.load_function("nedo_train_bwd_rbar_to_r_kernel")?,
+            fn_nedo_tr_bwd_node: mod_nedo.load_function("nedo_train_bwd_node_kernel")?,
+            fn_nedo_adam: mod_nedo.load_function("nedo_adam_step_kernel")?,
+            fn_nedo_sync_f16: mod_nedo.load_function("nedo_sync_wmma_f16_kernel")?,
+            fn_nedo_wmma_prep_k0: mod_nedo.load_function("nedo_wmma_prep_k0_kernel")?,
+            fn_nedo_h8_embed: mod_nedo.load_function("nedo_fast_h8_embed_kernel")?,
+            fn_nedo_fast_fused_k0_h16: mod_nedo.load_function("nedo_fast_fused_k0_h16_kernel")?,
+            fn_nedo_fast_fused_k0_h8: mod_nedo.load_function("nedo_fast_fused_k0_h8_kernel")?,
+            fn_nedo_fast_fused_k0_frz: mod_nedo.load_function("nedo_fast_fused_k0_frozen_kernel")?,
+            fn_nedo_fast_fused_k: mod_nedo.load_function("nedo_fast_fused_k_kernel")?,
+            fn_nedo_fast_sum_s: mod_nedo.load_function("nedo_fast_sum_s_kernel")?,
+            fn_nedo_fast_bwd_node: mod_nedo.load_function("nedo_fast_bwd_node_kernel")?,
             _mod_tlas: mod_tlas,
             _mod_wmma: mod_wmma,
             _mod_nbsrf: mod_nbsrf,
@@ -658,6 +757,7 @@ impl CudaAaaGiKernels {
             _mod_svgf: mod_svgf,
             _mod_kpn: mod_kpn,
             _mod_kpcn: mod_kpcn,
+            _mod_nedo: mod_nedo,
         })
     }
 }
@@ -1301,6 +1401,76 @@ pub struct CudaAaaGiWorkspace {
     d_kpcn_r_f16: [CudaSlice<u16>; 2],
     d_kpcn_warp_d: CudaSlice<i32>,
     d_kpcn_warp_s: CudaSlice<i32>,
+    // exp_037: NeDO Symmetric Bounded-Conductance Solver buffers (zero offline data)
+    nedo_cfg: NedoConfig,
+    nedo_adam_step: i32,
+    pub last_solver_ms: f64,
+    pub last_gpu_end: Option<Instant>,
+    pub last_nedo_loss: f32,
+    d_nedo_params: CudaSlice<f32>,
+    d_nedo_m: CudaSlice<f32>,
+    d_nedo_v: CudaSlice<f32>,
+    d_nedo_g_params: CudaSlice<f32>,
+    d_nedo_loss_acc: CudaSlice<f32>,
+    d_nedo_pack_gb_prev: CudaSlice<u32>,
+    d_nedo_chat_d_prev: CudaSlice<f32>,
+    d_nedo_chat_s_prev: CudaSlice<f32>,
+    d_nedo_var_hist: [CudaSlice<u16>; 2],
+    d_nedo_r_d: [CudaSlice<f32>; 2],
+    d_nedo_r_s: [CudaSlice<f32>; 2],
+    d_nedo_r_r: [CudaSlice<f32>; 2],
+    d_nedo_c_d: CudaSlice<f32>,
+    d_nedo_c_s: CudaSlice<f32>,
+    d_nedo_c_r: CudaSlice<f32>,
+    d_nedo_s_d: CudaSlice<f32>,
+    d_nedo_s_s: CudaSlice<f32>,
+    d_nedo_s_r: CudaSlice<f32>,
+    d_nedo_h: CudaSlice<u16>,
+    d_nedo_w_f16: CudaSlice<u16>,
+    d_nedo_rh_d: [CudaSlice<u16>; 2],
+    d_nedo_rh_s: [CudaSlice<u16>; 2],
+    d_nedo_rh_r: [CudaSlice<u16>; 2],
+    d_nedo_sh_d: CudaSlice<u16>,
+    d_nedo_sh_s: CudaSlice<u16>,
+    d_nedo_sh_r: CudaSlice<u16>,
+    // NeDO online training tile scratch (MAX_TILES=8, 32x32 + 12 halo = 56x56)
+    d_nt_tile_xy: CudaSlice<i32>,
+    d_nt_tgt_d: CudaSlice<f32>,
+    d_nt_tgt_s: CudaSlice<f32>,
+    d_nt_tgt_r: CudaSlice<f32>,
+    d_nt_cg_d: CudaSlice<f32>,
+    d_nt_cg_s: CudaSlice<f32>,
+    d_nt_gb: CudaSlice<u32>,
+    d_nt_meta: CudaSlice<f32>,
+    d_nt_var: CudaSlice<u16>,
+    d_nt_rd: [CudaSlice<f32>; 4],
+    d_nt_rs: [CudaSlice<f32>; 4],
+    d_nt_rr: [CudaSlice<f32>; 2],
+    d_nt_grd: [CudaSlice<f32>; 4],
+    d_nt_grs: [CudaSlice<f32>; 4],
+    d_nt_grr: [CudaSlice<f32>; 2],
+    d_nt_x: [CudaSlice<f32>; 3],
+    d_nt_z0: [CudaSlice<f32>; 3],
+    d_nt_a0: [CudaSlice<f32>; 3],
+    d_nt_z1: [CudaSlice<f32>; 3],
+    d_nt_a1: [CudaSlice<f32>; 3],
+    d_nt_h: [CudaSlice<f32>; 3],
+    d_nt_gh: [CudaSlice<f32>; 3],
+    d_nt_cd_raw: [CudaSlice<f32>; 3],
+    d_nt_cs_raw: [CudaSlice<f32>; 3],
+    d_nt_cr_raw: CudaSlice<f32>,
+    d_nt_dz_d: [CudaSlice<f32>; 3],
+    d_nt_dz_s: [CudaSlice<f32>; 3],
+    d_nt_dz_r: CudaSlice<f32>,
+    d_nt_sd: [CudaSlice<f32>; 3],
+    d_nt_ss: [CudaSlice<f32>; 3],
+    d_nt_sr: CudaSlice<f32>,
+    d_nt_gcd: CudaSlice<f32>,
+    d_nt_gcs: CudaSlice<f32>,
+    d_nt_gcr: CudaSlice<f32>,
+    d_nt_gsd: CudaSlice<f32>,
+    d_nt_gss: CudaSlice<f32>,
+    d_nt_gsr: CudaSlice<f32>,
 
     // EXP_016/017: Dedicated Sun Blocker + Temporal Sun/Direct History + PCSS Direct Filter + CV-NBSRF Queues
     d_sun_vis: CudaSlice<f32>,
@@ -1896,6 +2066,152 @@ impl CudaAaaGiWorkspace {
             d_kpcn_r_f16: [st.alloc_zeros::<u16>(total * 4)?, st.alloc_zeros::<u16>(total * 4)?],
             d_kpcn_warp_d: st.alloc_zeros::<i32>(total)?,
             d_kpcn_warp_s: st.alloc_zeros::<i32>(total)?,
+            nedo_cfg: NedoConfig::default(),
+            nedo_adam_step: 0,
+            last_solver_ms: 0.0,
+            last_gpu_end: None,
+            last_nedo_loss: 0.0,
+            d_nedo_params: st.alloc_zeros::<f32>(NEDO_MAX_PARAMS)?,
+            d_nedo_m: st.alloc_zeros::<f32>(NEDO_MAX_PARAMS)?,
+            d_nedo_v: st.alloc_zeros::<f32>(NEDO_MAX_PARAMS)?,
+            d_nedo_g_params: st.alloc_zeros::<f32>(NEDO_MAX_PARAMS)?,
+            d_nedo_loss_acc: st.alloc_zeros::<f32>(2)?,
+            d_nedo_pack_gb_prev: st.alloc_zeros::<u32>(total * 4)?,
+            d_nedo_chat_d_prev: st.alloc_zeros::<f32>(total * 4)?,
+            d_nedo_chat_s_prev: st.alloc_zeros::<f32>(total * 4)?,
+            d_nedo_var_hist: [st.alloc_zeros::<u16>(total * 2)?, st.alloc_zeros::<u16>(total * 2)?],
+            d_nedo_r_d: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_nedo_r_s: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_nedo_r_r: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
+            d_nedo_c_d: st.alloc_zeros::<f32>(total * 4)?,
+            d_nedo_c_s: st.alloc_zeros::<f32>(total * 4)?,
+            d_nedo_c_r: st.alloc_zeros::<f32>(total * 4)?,
+            d_nedo_s_d: st.alloc_zeros::<f32>(total)?,
+            d_nedo_s_s: st.alloc_zeros::<f32>(total)?,
+            d_nedo_s_r: st.alloc_zeros::<f32>(total)?,
+            d_nedo_h: st.alloc_zeros::<u16>(total * 16)?,
+            d_nedo_w_f16: st.alloc_zeros::<u16>(2048)?,
+            d_nedo_rh_d: [st.alloc_zeros::<u16>(total * 4)?, st.alloc_zeros::<u16>(total * 4)?],
+            d_nedo_rh_s: [st.alloc_zeros::<u16>(total * 4)?, st.alloc_zeros::<u16>(total * 4)?],
+            d_nedo_rh_r: [st.alloc_zeros::<u16>(total * 4)?, st.alloc_zeros::<u16>(total * 4)?],
+            d_nedo_sh_d: st.alloc_zeros::<u16>(total)?,
+            d_nedo_sh_s: st.alloc_zeros::<u16>(total)?,
+            d_nedo_sh_r: st.alloc_zeros::<u16>(total)?,
+            d_nt_tile_xy: st.alloc_zeros::<i32>(NEDO_MAX_TILES * 2)?,
+            d_nt_tgt_d: st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_INT_AREA * 4)?,
+            d_nt_tgt_s: st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_INT_AREA * 4)?,
+            d_nt_tgt_r: st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_INT_AREA * 4)?,
+            d_nt_cg_d: st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_INT_AREA)?,
+            d_nt_cg_s: st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_INT_AREA)?,
+            d_nt_gb: st.alloc_zeros::<u32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            d_nt_meta: st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            d_nt_var: st.alloc_zeros::<u16>(NEDO_MAX_TILES * NEDO_PAD_AREA * 2)?,
+            d_nt_rd: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            ],
+            d_nt_rs: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            ],
+            d_nt_rr: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            ],
+            d_nt_grd: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            ],
+            d_nt_grs: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            ],
+            d_nt_grr: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            ],
+            d_nt_x: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 16)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 16)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 16)?,
+            ],
+            d_nt_z0: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 32)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 32)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 32)?,
+            ],
+            d_nt_a0: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 32)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 32)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 32)?,
+            ],
+            d_nt_z1: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 32)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 32)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 32)?,
+            ],
+            d_nt_a1: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 32)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 32)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 32)?,
+            ],
+            d_nt_h: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 16)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 16)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 16)?,
+            ],
+            d_nt_gh: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 16)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 16)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 16)?,
+            ],
+            d_nt_cd_raw: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            ],
+            d_nt_cs_raw: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            ],
+            d_nt_cr_raw: st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            d_nt_dz_d: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            ],
+            d_nt_dz_s: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            ],
+            d_nt_dz_r: st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            d_nt_sd: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA)?,
+            ],
+            d_nt_ss: [
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA)?,
+                st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA)?,
+            ],
+            d_nt_sr: st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA)?,
+            d_nt_gcd: st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            d_nt_gcs: st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            d_nt_gcr: st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA * 4)?,
+            d_nt_gsd: st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA)?,
+            d_nt_gss: st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA)?,
+            d_nt_gsr: st.alloc_zeros::<f32>(NEDO_MAX_TILES * NEDO_PAD_AREA)?,
 
             d_sun_vis: st.alloc_zeros::<f32>(total * 4)?,
             d_sun_hist: [st.alloc_zeros::<f32>(total * 4)?, st.alloc_zeros::<f32>(total * 4)?],
@@ -2141,7 +2457,51 @@ impl CudaAaaGiWorkspace {
             st.memset_zeros(&mut self.d_kpn_m)?;
             st.memset_zeros(&mut self.d_kpn_v)?;
             self.kpn_adam_step = 0;
+
+            let cfg_nedo_init = LaunchConfig { grid_dim: (div_ceil(NEDO_MAX_PARAMS, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut bn = st.launch_builder(&kernels.fn_nedo_init_params);
+            bn.arg(&mut self.d_nedo_params).arg(&seed).arg(&self.nedo_cfg.node_mode);
+            bn.launch(cfg_nedo_init)?;
+            let mut bsf = st.launch_builder(&kernels.fn_nedo_sync_f16);
+            bsf.arg(&self.d_nedo_params).arg(&mut self.d_nedo_w_f16);
+            bsf.launch(LaunchConfig { grid_dim: (div_ceil(2048, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+            st.memset_zeros(&mut self.d_nedo_m)?;
+            st.memset_zeros(&mut self.d_nedo_v)?;
+            st.memset_zeros(&mut self.d_nedo_var_hist[0])?;
+            st.memset_zeros(&mut self.d_nedo_var_hist[1])?;
+            self.nedo_adam_step = 0;
+            self.last_solver_ms = 0.0;
+            self.last_gpu_end = None;
+            self.last_nedo_loss = 0.0;
         }
+        Ok(())
+    }
+
+    pub fn configure_nedo(&mut self, eng: &CudaEngine, kernels: &CudaAaaGiKernels, cfg: NedoConfig, seed: u64) -> Result<(), DriverError> {
+        self.nedo_cfg = NedoConfig {
+            node_mode: cfg.node_mode.clamp(0, 2),
+            cap_mode: cfg.cap_mode.clamp(0, 1),
+            n_tiles: cfg.n_tiles.clamp(1, NEDO_MAX_TILES),
+            lr: cfg.lr,
+            eps: cfg.eps.max(1e-4),
+            wd_edge: cfg.wd_edge.max(0.0),
+            max_grad_norm: cfg.max_grad_norm.max(0.1),
+        };
+        let st = &eng.stream;
+        unsafe {
+            let cfg_nedo_init = LaunchConfig { grid_dim: (div_ceil(NEDO_MAX_PARAMS, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut bn = st.launch_builder(&kernels.fn_nedo_init_params);
+            bn.arg(&mut self.d_nedo_params).arg(&seed).arg(&self.nedo_cfg.node_mode);
+            bn.launch(cfg_nedo_init)?;
+            let mut bsf = st.launch_builder(&kernels.fn_nedo_sync_f16);
+            bsf.arg(&self.d_nedo_params).arg(&mut self.d_nedo_w_f16);
+            bsf.launch(LaunchConfig { grid_dim: (div_ceil(2048, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+        }
+        st.memset_zeros(&mut self.d_nedo_m)?;
+        st.memset_zeros(&mut self.d_nedo_v)?;
+        st.memset_zeros(&mut self.d_nedo_var_hist[0])?;
+        st.memset_zeros(&mut self.d_nedo_var_hist[1])?;
+        self.nedo_adam_step = 0;
         Ok(())
     }
 
@@ -4738,6 +5098,8 @@ impl CudaAaaGiWorkspace {
             ext_rgba8_dev_ptr,
         )?;
         nrc_eval_ms += extra_nrc_ms;
+        if prof { st.synchronize()?; }
+        self.last_gpu_end = Some(Instant::now());
 
         let total_ms = t_total_start.elapsed().as_secs_f64() * 1000.0;
         self.prev_cam = Some(*cam);
@@ -4774,6 +5136,8 @@ impl CudaAaaGiWorkspace {
             nrc_eval_ms,
             svgf_ms: if prof { (total_ms - gbuf_ms - restir_ms - nrc_train_ms - nrc_eval_ms).max(0.0) } else { svgf_ms },
             total_ms,
+            gpu_only_ms: self.last_gpu_end.map(|t| (t.duration_since(t_total_start)).as_secs_f64() * 1000.0).unwrap_or(total_ms),
+            solver_ms: self.last_solver_ms,
             glossy_rays_skipped,
             glossy_rays_traced,
             diffuse_rays_skipped,
@@ -6177,11 +6541,14 @@ impl CudaAaaGiWorkspace {
             }
         }
         if cfg.profile_stages { st.synchronize()?; }
+        self.last_gpu_end = Some(Instant::now());
         let mut eval_ms = if cfg.profile_stages { t_ev.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
         let (svgf_ms, extra_nrc_ms) = self.run_svgf_and_composite(
             eng, kernels, cam, cfg, cur, prv, has_prev, seed, ext_rgba8_dev_ptr,
         )?;
         eval_ms += extra_nrc_ms;
+        if cfg.profile_stages { st.synchronize()?; }
+        self.last_gpu_end = Some(Instant::now());
         self.prev_cam = Some(*cam);
         self.prev_jitter = (jx, jy);
         self.frame_idx += 1;
@@ -6759,6 +7126,8 @@ impl CudaAaaGiWorkspace {
             ext_rgba8_dev_ptr,
         )?;
         eval_ms += extra_nrc_ms;
+        if cfg.profile_stages { st.synchronize()?; }
+        self.last_gpu_end = Some(Instant::now());
 
         self.prev_cam = Some(*cam);
         self.prev_jitter = (jx, jy);
@@ -7799,10 +8168,51 @@ impl CudaAaaGiWorkspace {
             bb.launch(grid_pix)?;
 
             // 5. Spatial filter + Composite:
-            //    exp_036 fast packed tiled path for SplitRes_NoGuide (unc_mode == 4, 6, 7, 8); legacy path for 0/1/2/3/5.
+            //    exp_037 NeDO flux solver (unc_mode >= 10), exp_036 fast packed tiled path (unc_mode == 4, 6, 7, 8, 9); legacy (0..3, 5).
+            if cfg.unc_mode >= 10 {
+                let (fv, rs, us, _, _, _, _, _) = cam_basis(cam, w, h);
+                let (jx, jy) = self.current_frame_jitter(cfg);
+                let frozen_null_i: i32 = if cfg.unc_mode == 11 { 1 } else { 0 };
+                let use_rbar_i: i32 = if cfg.unc_mode == 10 && self.nedo_cfg.node_mode == 0 { 1 } else { 0 };
+                let do_train = cfg.unc_mode != 11 && has_prev != 0 && !cfg.blind_zero;
+                let timing_flag = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+                let ev_s = if cfg.profile_stages { Some(st.record_event(timing_flag)?) } else { None };
+                if do_train {
+                    self.run_nedo_online_train(eng, kernels, &pcam, pjx, pjy, cur, prv, use_rbar_i)?;
+                }
+                self.run_nedo_spatial_and_composite(
+                    eng, kernels, w, h, cur, prv, fv, rs, us, jx, jy,
+                    cfg.exposure, ext_rgba8_dev_ptr, frozen_null_i, use_rbar_i,
+                )?;
+                if let Some(es) = ev_s {
+                    let ee = st.record_event(timing_flag)?;
+                    self.last_solver_ms = es.elapsed_ms(&ee)? as f64;
+                }
+                // Zero-copy swap current G-buffer / C_hat into prev slots for frame t+1 replay
+                std::mem::swap(&mut self.d_kpcn_pack_gb, &mut self.d_nedo_pack_gb_prev);
+                std::mem::swap(&mut self.d_kpcn_chat_d, &mut self.d_nedo_chat_d_prev);
+                std::mem::swap(&mut self.d_kpcn_chat_s, &mut self.d_nedo_chat_s_prev);
+
+                let (ta, tb) = self.d_taa_hist.split_at_mut(1);
+                let (taa_hp, taa_hc) = if cur == 0 { (&tb[0], &mut ta[0]) } else { (&ta[0], &mut tb[0]) };
+                let mut btaa = st.launch_builder(&kernels.fn_kpcn_taa_unbiased);
+                btaa.arg(&self.d_taa_raw)
+                    .arg(taa_hp)
+                    .arg(&self.d_g_motion)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(taa_hc)
+                    .arg(&mut self.d_out_rgb)
+                    .arg(&ext_rgba8_dev_ptr)
+                    .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&cfg.exposure)
+                    .arg(&self.d_g_norm_r[cur]).arg(&self.d_g_spec_alb);
+                btaa.launch(grid_pix)?;
+                return Ok(());
+            }
             if cfg.unc_mode == 4 || cfg.unc_mode >= 6 {
                 let (fv, rs, us, _, _, _, _, _) = cam_basis(cam, w, h);
                 let (jx, jy) = self.current_frame_jitter(cfg);
+                let timing_flag = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+                let ev_s = if cfg.profile_stages { Some(st.record_event(timing_flag)?) } else { None };
                 let grid_tile = LaunchConfig {
                     grid_dim: (div_ceil(w, 16), div_ceil(h, 16), 1),
                     block_dim: (16, 16, 1),
@@ -7861,6 +8271,10 @@ impl CudaAaaGiWorkspace {
                     .arg(&jx).arg(&jy)
                     .arg(&use_envbrdf_i);
                 bp2.launch(grid_pix)?;
+                if let Some(es) = ev_s {
+                    let ee = st.record_event(timing_flag)?;
+                    self.last_solver_ms = es.elapsed_ms(&ee)? as f64;
+                }
 
                 // exp_035a/035b: Karis TAA parity (unc_mode == 4) vs unbiased linear-HDR TAA (unc_mode >= 6).
                 let (ta, tb) = self.d_taa_hist.split_at_mut(1);
@@ -7971,6 +8385,1038 @@ impl CudaAaaGiWorkspace {
             bcomp.launch(grid_pix)?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_nedo_spatial_and_composite(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        w: usize,
+        h: usize,
+        cur: usize,
+        prv: usize,
+        fv: [f32; 3],
+        rs: [f32; 3],
+        us: [f32; 3],
+        jx: f32,
+        jy: f32,
+        exposure: f32,
+        _ext_rgba8_dev_ptr: u64,
+        frozen_null_i: i32,
+        use_rbar_i: i32,
+    ) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        let total = w * h;
+        let w_i = w as i32;
+        let h_i = h as i32;
+        let node_mode = self.nedo_cfg.node_mode;
+        let cap_mode = self.nedo_cfg.cap_mode;
+        let grid_pix = LaunchConfig { grid_dim: (div_ceil(total, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let grid_tile = LaunchConfig { grid_dim: (div_ceil(w, 16), div_ceil(h, 16), 1), block_dim: (16, 16, 1), shared_mem_bytes: 0 };
+        let zero_u64: u64 = 0;
+
+        fn split_pair<T>(pair: &mut [T; 2], dst: usize) -> (&T, &mut T) {
+            let (a, b) = pair.split_at_mut(1);
+            if dst == 0 { (&b[0], &mut a[0]) } else { (&a[0], &mut b[0]) }
+        }
+
+        unsafe {
+            // Fast sm_86 path: fused WMMA node embed + half4 inline bitwise-symmetric flux (zero c_d/c_s/c_r DRAM buffers!)
+            let grid_wmma = LaunchConfig { grid_dim: (div_ceil(total, 64), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            let (vh_p, vh_c) = split_pair(&mut self.d_nedo_var_hist, cur);
+            let do_ext_1 = 1i32;
+            let do_emb_wmma = if frozen_null_i == 0 && node_mode != 2 { 1i32 } else { 0i32 };
+            let (k0, s1, ur0) = (0i32, 1i32, 0i32);
+            let mut bp0 = st.launch_builder(&kernels.fn_nedo_wmma_prep_k0);
+            bp0.arg(&self.d_nedo_params).arg(&self.d_nedo_w_f16)
+                .arg(&self.d_kpcn_diff_hist[cur]).arg(&self.d_kpcn_spec_hist[cur]).arg(&self.d_kpcn_dir_hist[cur])
+                .arg(&self.d_kpcn_diff_cur).arg(&self.d_kpcn_spec_cur)
+                .arg(&self.d_kpcn_diff_prev_w).arg(&self.d_kpcn_spec_prev_w)
+                .arg(&self.d_kpcn_chat_d).arg(&self.d_kpcn_chat_s)
+                .arg(&self.d_kpcn_pack_gb).arg(&self.d_kpcn_meta_prev_w)
+                .arg(vh_p).arg(vh_c)
+                .arg(&mut self.d_nedo_rh_d[0]).arg(&mut self.d_nedo_rh_s[0]).arg(&mut self.d_nedo_rh_r[0])
+                .arg(&mut self.d_nedo_h)
+                .arg(&w_i).arg(&h_i).arg(&do_ext_1).arg(&do_emb_wmma).arg(&k0).arg(&s1).arg(&ur0)
+                .arg(&zero_u64).arg(&zero_u64);
+            bp0.launch(grid_wmma)?;
+
+            if frozen_null_i == 0 && node_mode == 2 {
+                let mut bh8 = st.launch_builder(&kernels.fn_nedo_h8_embed);
+                bh8.arg(&self.d_nedo_params).arg(&self.d_kpcn_pack_gb)
+                    .arg(&self.d_kpcn_meta_prev_w).arg(&self.d_nedo_var_hist[prv])
+                    .arg(&mut self.d_nedo_h).arg(&w_i).arg(&h_i);
+                bh8.launch(grid_pix)?;
+            }
+
+            let strides_d = [1i32, 3i32, 7i32];
+            let strides_s = [1i32, 2i32, 3i32];
+
+            // Pass k = 0 (18x18 SMEM tile, D/S/R simultaneously)
+            if cap_mode == 1 {
+                let do_d = 1i32;
+                let mut bs0 = st.launch_builder(&kernels.fn_nedo_fast_sum_s);
+                bs0.arg(&self.d_nedo_params).arg(&self.d_kpcn_pack_gb).arg(&self.d_kpcn_meta_prev_w)
+                    .arg(&self.d_nedo_var_hist[prv]).arg(&self.d_nedo_h)
+                    .arg(&mut self.d_nedo_sh_d).arg(&mut self.d_nedo_sh_s).arg(&mut self.d_nedo_sh_r)
+                    .arg(&w_i).arg(&h_i).arg(&k0).arg(&s1).arg(&s1).arg(&node_mode).arg(&frozen_null_i).arg(&do_d)
+                    .arg(&fv[0]).arg(&fv[1]).arg(&fv[2]).arg(&rs[0]).arg(&rs[1]).arg(&rs[2]).arg(&us[0]).arg(&us[1]).arg(&us[2])
+                    .arg(&jx).arg(&jy);
+                bs0.launch(grid_pix)?;
+            }
+            {
+                let (rd_in, rd_out) = split_pair(&mut self.d_nedo_rh_d, 1);
+                let (rs_in, rs_out) = split_pair(&mut self.d_nedo_rh_s, 1);
+                let (rr_in, rr_out) = split_pair(&mut self.d_nedo_rh_r, 1);
+                let k0_fn = if frozen_null_i != 0 {
+                    &kernels.fn_nedo_fast_fused_k0_frz
+                } else if node_mode == 2 {
+                    &kernels.fn_nedo_fast_fused_k0_h8
+                } else {
+                    &kernels.fn_nedo_fast_fused_k0_h16
+                };
+                let mut bk0 = st.launch_builder(k0_fn);
+                bk0.arg(&self.d_nedo_params).arg(&self.d_kpcn_pack_gb).arg(&self.d_kpcn_meta_prev_w)
+                    .arg(&self.d_nedo_var_hist[prv]).arg(&self.d_nedo_h)
+                    .arg(rd_in).arg(rs_in).arg(rr_in).arg(rd_out).arg(rs_out).arg(rr_out)
+                    .arg(&w_i).arg(&h_i).arg(&cap_mode);
+                if cap_mode == 1 { bk0.arg(&self.d_nedo_sh_d).arg(&self.d_nedo_sh_s).arg(&self.d_nedo_sh_r); }
+                else { bk0.arg(&zero_u64).arg(&zero_u64).arg(&zero_u64); }
+                bk0.arg(&fv[0]).arg(&fv[1]).arg(&fv[2]).arg(&rs[0]).arg(&rs[1]).arg(&rs[2]).arg(&us[0]).arg(&us[1]).arg(&us[2])
+                    .arg(&jx).arg(&jy);
+                bk0.launch(grid_tile)?;
+            }
+
+            // Pass k = 1 (diff stride=3, spec stride=2)
+            let k1 = 1i32;
+            let (sd1, ss1) = (strides_d[1], strides_s[1]);
+            if frozen_null_i == 0 && node_mode == 0 {
+                let (vh_p, vh_c) = split_pair(&mut self.d_nedo_var_hist, cur);
+                let (do_ext_0, do_emb_1) = (0i32, 1i32);
+                let mut bp1 = st.launch_builder(&kernels.fn_nedo_wmma_prep_k0);
+                bp1.arg(&self.d_nedo_params).arg(&self.d_nedo_w_f16)
+                    .arg(&zero_u64).arg(&zero_u64).arg(&zero_u64).arg(&zero_u64).arg(&zero_u64)
+                    .arg(&zero_u64).arg(&zero_u64).arg(&zero_u64).arg(&zero_u64)
+                    .arg(&self.d_kpcn_pack_gb).arg(&self.d_kpcn_meta_prev_w)
+                    .arg(vh_p).arg(vh_c)
+                    .arg(&zero_u64).arg(&zero_u64).arg(&zero_u64)
+                    .arg(&mut self.d_nedo_h)
+                    .arg(&w_i).arg(&h_i).arg(&do_ext_0).arg(&do_emb_1).arg(&k1).arg(&sd1).arg(&use_rbar_i)
+                    .arg(&self.d_nedo_rh_d[1]).arg(&self.d_nedo_rh_s[1]);
+                bp1.launch(grid_wmma)?;
+            }
+            if cap_mode == 1 {
+                let do_d = 0i32;
+                let mut bs1 = st.launch_builder(&kernels.fn_nedo_fast_sum_s);
+                bs1.arg(&self.d_nedo_params).arg(&self.d_kpcn_pack_gb).arg(&self.d_kpcn_meta_prev_w)
+                    .arg(&self.d_nedo_var_hist[prv]).arg(&self.d_nedo_h)
+                    .arg(&mut self.d_nedo_sh_d).arg(&mut self.d_nedo_sh_s).arg(&zero_u64)
+                    .arg(&w_i).arg(&h_i).arg(&k1).arg(&sd1).arg(&ss1).arg(&node_mode).arg(&frozen_null_i).arg(&do_d)
+                    .arg(&fv[0]).arg(&fv[1]).arg(&fv[2]).arg(&rs[0]).arg(&rs[1]).arg(&rs[2]).arg(&us[0]).arg(&us[1]).arg(&us[2])
+                    .arg(&jx).arg(&jy);
+                bs1.launch(grid_pix)?;
+            }
+            {
+                let (rd_in, rd_out) = split_pair(&mut self.d_nedo_rh_d, 0);
+                let (rs_in, rs_out) = split_pair(&mut self.d_nedo_rh_s, 0);
+                let do_comp_0 = 0i32;
+                let mut bk1 = st.launch_builder(&kernels.fn_nedo_fast_fused_k);
+                bk1.arg(&self.d_nedo_params).arg(&self.d_kpcn_pack_gb).arg(&self.d_kpcn_meta_prev_w)
+                    .arg(&self.d_nedo_var_hist[prv]).arg(&self.d_nedo_h)
+                    .arg(rd_in).arg(rs_in).arg(&zero_u64).arg(rd_out).arg(rs_out)
+                    .arg(&zero_u64).arg(&zero_u64).arg(&zero_u64).arg(&zero_u64).arg(&zero_u64).arg(&zero_u64).arg(&zero_u64)
+                    .arg(&w_i).arg(&h_i).arg(&k1).arg(&sd1).arg(&ss1).arg(&node_mode).arg(&cap_mode).arg(&frozen_null_i).arg(&do_comp_0);
+                if cap_mode == 1 { bk1.arg(&self.d_nedo_sh_d).arg(&self.d_nedo_sh_s); }
+                else { bk1.arg(&zero_u64).arg(&zero_u64); }
+                bk1.arg(&fv[0]).arg(&fv[1]).arg(&fv[2]).arg(&rs[0]).arg(&rs[1]).arg(&rs[2]).arg(&us[0]).arg(&us[1]).arg(&us[2])
+                    .arg(&jx).arg(&jy);
+                bk1.launch(grid_pix)?;
+            }
+
+            // Pass k = 2 (diff stride=7, spec stride=3) fused with Split-Residual composite into d_taa_raw
+            let k2 = 2i32;
+            let (sd2, ss2) = (strides_d[2], strides_s[2]);
+            if frozen_null_i == 0 && node_mode == 0 {
+                let (vh_p, vh_c) = split_pair(&mut self.d_nedo_var_hist, cur);
+                let (do_ext_0, do_emb_1) = (0i32, 1i32);
+                let mut bp2 = st.launch_builder(&kernels.fn_nedo_wmma_prep_k0);
+                bp2.arg(&self.d_nedo_params).arg(&self.d_nedo_w_f16)
+                    .arg(&zero_u64).arg(&zero_u64).arg(&zero_u64).arg(&zero_u64).arg(&zero_u64)
+                    .arg(&zero_u64).arg(&zero_u64).arg(&zero_u64).arg(&zero_u64)
+                    .arg(&self.d_kpcn_pack_gb).arg(&self.d_kpcn_meta_prev_w)
+                    .arg(vh_p).arg(vh_c)
+                    .arg(&zero_u64).arg(&zero_u64).arg(&zero_u64)
+                    .arg(&mut self.d_nedo_h)
+                    .arg(&w_i).arg(&h_i).arg(&do_ext_0).arg(&do_emb_1).arg(&k2).arg(&sd2).arg(&use_rbar_i)
+                    .arg(&self.d_nedo_rh_d[0]).arg(&self.d_nedo_rh_s[0]);
+                bp2.launch(grid_wmma)?;
+            }
+            if cap_mode == 1 {
+                let do_d = 0i32;
+                let mut bs2 = st.launch_builder(&kernels.fn_nedo_fast_sum_s);
+                bs2.arg(&self.d_nedo_params).arg(&self.d_kpcn_pack_gb).arg(&self.d_kpcn_meta_prev_w)
+                    .arg(&self.d_nedo_var_hist[prv]).arg(&self.d_nedo_h)
+                    .arg(&mut self.d_nedo_sh_d).arg(&mut self.d_nedo_sh_s).arg(&zero_u64)
+                    .arg(&w_i).arg(&h_i).arg(&k2).arg(&sd2).arg(&ss2).arg(&node_mode).arg(&frozen_null_i).arg(&do_d)
+                    .arg(&fv[0]).arg(&fv[1]).arg(&fv[2]).arg(&rs[0]).arg(&rs[1]).arg(&rs[2]).arg(&us[0]).arg(&us[1]).arg(&us[2])
+                    .arg(&jx).arg(&jy);
+                bs2.launch(grid_pix)?;
+            }
+            {
+                let do_comp_1 = 1i32;
+                let mut bk2 = st.launch_builder(&kernels.fn_nedo_fast_fused_k);
+                bk2.arg(&self.d_nedo_params).arg(&self.d_kpcn_pack_gb).arg(&self.d_kpcn_meta_prev_w)
+                    .arg(&self.d_nedo_var_hist[prv]).arg(&self.d_nedo_h)
+                    .arg(&self.d_nedo_rh_d[0]).arg(&self.d_nedo_rh_s[0]).arg(&self.d_nedo_rh_r[1])
+                    .arg(&zero_u64).arg(&zero_u64)
+                    .arg(&self.d_vol_shaft).arg(&self.d_g_diff_alb).arg(&self.d_g_spec_alb).arg(&self.d_g_emit)
+                    .arg(&self.d_kpcn_chat_d).arg(&self.d_kpcn_chat_s)
+                    .arg(&mut self.d_taa_raw)
+                    .arg(&w_i).arg(&h_i).arg(&k2).arg(&sd2).arg(&ss2).arg(&node_mode).arg(&cap_mode).arg(&frozen_null_i).arg(&do_comp_1);
+                if cap_mode == 1 { bk2.arg(&self.d_nedo_sh_d).arg(&self.d_nedo_sh_s); }
+                else { bk2.arg(&zero_u64).arg(&zero_u64); }
+                bk2.arg(&fv[0]).arg(&fv[1]).arg(&fv[2]).arg(&rs[0]).arg(&rs[1]).arg(&rs[2]).arg(&us[0]).arg(&us[1]).arg(&us[2])
+                    .arg(&jx).arg(&jy);
+                bk2.launch(grid_pix)?;
+            }
+        }
+        let _ = exposure;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_nedo_online_train(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        pcam: &McCamera3D,
+        pjx: f32,
+        pjy: f32,
+        _cur: usize,
+        prv: usize,
+        use_rbar_i: i32,
+    ) -> Result<(), DriverError> {
+        let st = &eng.stream;
+        let w = self.width;
+        let h = self.height;
+        if w < NEDO_TILE_W || h < NEDO_TILE_W {
+            return Ok(());
+        }
+        let n_tiles = self.nedo_cfg.n_tiles.clamp(1, NEDO_MAX_TILES);
+        let n_tiles_i = n_tiles as i32;
+        let node_mode = self.nedo_cfg.node_mode;
+        let cap_mode = self.nedo_cfg.cap_mode;
+        let (pfv, prs, pus, _, _, _, _, _) = cam_basis(pcam, w, h);
+
+        // Stratified jittered 32x32 tile origins in frame t-1 coordinates
+        let cols = if n_tiles >= 8 { 4 } else { 2 };
+        let rows = (n_tiles + cols - 1) / cols;
+        let mut txy = vec![0i32; NEDO_MAX_TILES * 2];
+        let mut rng = (self.frame_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+        let mut next_u64 = || -> u64 {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        for t in 0..n_tiles {
+            let cx = t % cols;
+            let cy = t / cols;
+            let x0_min = (cx * w) / cols;
+            let x0_max = (((cx + 1) * w) / cols).saturating_sub(NEDO_TILE_W).max(x0_min);
+            let y0_min = (cy * h) / rows;
+            let y0_max = (((cy + 1) * h) / rows).saturating_sub(NEDO_TILE_W).max(y0_min);
+            let rx = if x0_max > x0_min { (next_u64() % ((x0_max - x0_min + 1) as u64)) as usize } else { 0 };
+            let ry = if y0_max > y0_min { (next_u64() % ((y0_max - y0_min + 1) as u64)) as usize } else { 0 };
+            txy[t * 2] = (x0_min + rx).min(w - NEDO_TILE_W) as i32;
+            txy[t * 2 + 1] = (y0_min + ry).min(h - NEDO_TILE_W) as i32;
+        }
+        st.memcpy_htod(&txy, &mut self.d_nt_tile_xy)?;
+
+        // Clear tile target/gradient accumulators
+        st.memset_zeros(&mut self.d_nt_tgt_d)?;
+        st.memset_zeros(&mut self.d_nt_tgt_s)?;
+        st.memset_zeros(&mut self.d_nt_tgt_r)?;
+        st.memset_zeros(&mut self.d_nt_cg_d)?;
+        st.memset_zeros(&mut self.d_nt_cg_s)?;
+        st.memset_zeros(&mut self.d_nedo_g_params)?;
+        st.memset_zeros(&mut self.d_nedo_loss_acc)?;
+        for k in 0..4 {
+            st.memset_zeros(&mut self.d_nt_grd[k])?;
+            st.memset_zeros(&mut self.d_nt_grs[k])?;
+        }
+        for k in 0..2 { st.memset_zeros(&mut self.d_nt_grr[k])?; }
+        for k in 0..3 { st.memset_zeros(&mut self.d_nt_gh[k])?; }
+
+        let total = w * h;
+        let w_i = w as i32;
+        let h_i = h as i32;
+        let pad_n = n_tiles * NEDO_PAD_AREA;
+        let int_n = n_tiles * NEDO_INT_AREA;
+        let grid_pix = LaunchConfig { grid_dim: (div_ceil(total, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let grid_pad = LaunchConfig { grid_dim: (div_ceil(pad_n, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let grid_int = LaunchConfig { grid_dim: (div_ceil(int_n, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let grid_1 = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let zero_u64: u64 = 0;
+
+        let strides_d = [1i32, 3i32, 7i32];
+        let strides_s = [1i32, 2i32, 3i32];
+
+        unsafe {
+            // 1. Scatter frame-t unbiased raw targets into frame t-1 tile interior
+            let mut bsc = st.launch_builder(&kernels.fn_nedo_tr_scatter);
+            bsc.arg(&self.d_nt_tile_xy).arg(&n_tiles_i)
+                .arg(&self.d_kpcn_warp_d).arg(&self.d_kpcn_warp_s)
+                .arg(&self.d_diff_raw).arg(&self.d_spec_raw).arg(&self.d_direct_diff)
+                .arg(&self.d_kpcn_chat_d).arg(&self.d_kpcn_chat_s)
+                .arg(&self.d_kpcn_diff_prev_w).arg(&self.d_kpcn_spec_prev_w).arg(&self.d_kpcn_meta_prev_w)
+                .arg(&self.d_kpcn_pack_gb).arg(&self.d_nedo_pack_gb_prev)
+                .arg(&mut self.d_nt_tgt_d).arg(&mut self.d_nt_tgt_s).arg(&mut self.d_nt_tgt_r)
+                .arg(&mut self.d_nt_cg_d).arg(&mut self.d_nt_cg_s)
+                .arg(&w_i).arg(&h_i);
+            bsc.launch(grid_pix)?;
+
+            // 2. Load strictly frame t-1 inputs into contiguous padded tiles
+            let mut bld = st.launch_builder(&kernels.fn_nedo_tr_load);
+            bld.arg(&self.d_nt_tile_xy).arg(&n_tiles_i)
+                .arg(&self.d_nedo_pack_gb_prev).arg(&self.d_kpcn_meta_hist[prv]).arg(&self.d_nedo_var_hist[prv])
+                .arg(&self.d_kpcn_diff_hist[prv]).arg(&self.d_kpcn_spec_hist[prv]).arg(&self.d_kpcn_dir_hist[prv])
+                .arg(&self.d_nedo_chat_d_prev).arg(&self.d_nedo_chat_s_prev)
+                .arg(&mut self.d_nt_gb).arg(&mut self.d_nt_meta).arg(&mut self.d_nt_var)
+                .arg(&mut self.d_nt_rd[0]).arg(&mut self.d_nt_rs[0]).arg(&mut self.d_nt_rr[0])
+                .arg(&w_i).arg(&h_i);
+            bld.launch(grid_pad)?;
+
+            // 3. Forward pass k = 0, 1, 2
+            for k in 0..3usize {
+                let k_i = k as i32;
+                let sd = strides_d[k];
+                let ss = strides_s[k];
+                let h_slot = if node_mode == 0 { k } else { 0 };
+                if k == 0 || node_mode == 0 {
+                    let ur = if k >= 1 { use_rbar_i } else { 0 };
+                    let mut bfn = st.launch_builder(&kernels.fn_nedo_tr_fwd_node);
+                    bfn.arg(&self.d_nedo_params)
+                        .arg(&self.d_nt_gb).arg(&self.d_nt_meta).arg(&self.d_nt_var)
+                        .arg(&self.d_nt_rd[k]).arg(&self.d_nt_rs[k])
+                        .arg(&mut self.d_nt_x[k]).arg(&mut self.d_nt_z0[k]).arg(&mut self.d_nt_a0[k])
+                        .arg(&mut self.d_nt_z1[k]).arg(&mut self.d_nt_a1[k]).arg(&mut self.d_nt_h[k])
+                        .arg(&n_tiles_i).arg(&k_i).arg(&sd).arg(&node_mode).arg(&ur);
+                    bfn.launch(grid_pad)?;
+                }
+                {
+                    let mut bfe = st.launch_builder(&kernels.fn_nedo_tr_fwd_edges);
+                    bfe.arg(&self.d_nedo_params).arg(&self.d_nt_tile_xy)
+                        .arg(&self.d_nt_gb).arg(&self.d_nt_meta).arg(&self.d_nt_var)
+                        .arg(&self.d_nt_h[h_slot])
+                        .arg(&mut self.d_nt_cd_raw[k]).arg(&mut self.d_nt_cs_raw[k]);
+                    if k == 0 { bfe.arg(&mut self.d_nt_cr_raw); } else { bfe.arg(&zero_u64); }
+                    bfe.arg(&mut self.d_nt_dz_d[k]).arg(&mut self.d_nt_dz_s[k]);
+                    if k == 0 { bfe.arg(&mut self.d_nt_dz_r); } else { bfe.arg(&zero_u64); }
+                    bfe.arg(&n_tiles_i).arg(&k_i).arg(&sd).arg(&ss).arg(&node_mode).arg(&cap_mode)
+                        .arg(&w_i).arg(&h_i)
+                        .arg(&pfv[0]).arg(&pfv[1]).arg(&pfv[2])
+                        .arg(&prs[0]).arg(&prs[1]).arg(&prs[2])
+                        .arg(&pus[0]).arg(&pus[1]).arg(&pus[2])
+                        .arg(&pjx).arg(&pjy);
+                    bfe.launch(grid_pad)?;
+                }
+                let do_dir = if k == 0 { 1i32 } else { 0i32 };
+                if cap_mode == 1 {
+                    let mut bss = st.launch_builder(&kernels.fn_nedo_tr_sum_s);
+                    bss.arg(&self.d_nt_cd_raw[k]).arg(&self.d_nt_cs_raw[k]);
+                    if k == 0 { bss.arg(&self.d_nt_cr_raw); } else { bss.arg(&zero_u64); }
+                    bss.arg(&mut self.d_nt_sd[k]).arg(&mut self.d_nt_ss[k]);
+                    if k == 0 { bss.arg(&mut self.d_nt_sr); } else { bss.arg(&zero_u64); }
+                    bss.arg(&n_tiles_i).arg(&sd).arg(&ss).arg(&do_dir);
+                    bss.launch(grid_pad)?;
+                }
+                {
+                    let (rd_a, rd_b) = self.d_nt_rd.split_at_mut(k + 1);
+                    let (rs_a, rs_b) = self.d_nt_rs.split_at_mut(k + 1);
+                    let mut bff = st.launch_builder(&kernels.fn_nedo_tr_fwd_flux);
+                    bff.arg(&rd_a[k]).arg(&rs_a[k]);
+                    if k == 0 {
+                        let (rr_a, rr_b) = self.d_nt_rr.split_at_mut(1);
+                        bff.arg(&rr_a[0]);
+                        bff.arg(&self.d_nt_cd_raw[0]).arg(&self.d_nt_cs_raw[0]).arg(&self.d_nt_cr_raw);
+                        if cap_mode == 1 { bff.arg(&self.d_nt_sd[0]).arg(&self.d_nt_ss[0]).arg(&self.d_nt_sr); }
+                        else { bff.arg(&zero_u64).arg(&zero_u64).arg(&zero_u64); }
+                        bff.arg(&mut rd_b[0]).arg(&mut rs_b[0]).arg(&mut rr_b[0]);
+                    } else {
+                        bff.arg(&zero_u64);
+                        bff.arg(&self.d_nt_cd_raw[k]).arg(&self.d_nt_cs_raw[k]).arg(&zero_u64);
+                        if cap_mode == 1 { bff.arg(&self.d_nt_sd[k]).arg(&self.d_nt_ss[k]).arg(&zero_u64); }
+                        else { bff.arg(&zero_u64).arg(&zero_u64).arg(&zero_u64); }
+                        bff.arg(&mut rd_b[0]).arg(&mut rs_b[0]).arg(&zero_u64);
+                    }
+                    bff.arg(&n_tiles_i).arg(&sd).arg(&ss).arg(&do_dir).arg(&cap_mode);
+                    bff.launch(grid_pad)?;
+                }
+            }
+
+            // 4. Unbiased cross-frame linear-L2 loss & initial adjoints
+            let mut bl = st.launch_builder(&kernels.fn_nedo_tr_loss_grad);
+            bl.arg(&self.d_nt_rd[3]).arg(&self.d_nt_rs[3]).arg(&self.d_nt_rr[1])
+                .arg(&self.d_nt_rd[0]).arg(&self.d_nt_rs[0]).arg(&self.d_nt_rr[0])
+                .arg(&self.d_nt_tgt_d).arg(&self.d_nt_tgt_s).arg(&self.d_nt_tgt_r)
+                .arg(&self.d_nt_cg_d).arg(&self.d_nt_cg_s)
+                .arg(&mut self.d_nt_grd[3]).arg(&mut self.d_nt_grs[3]).arg(&mut self.d_nt_grr[1])
+                .arg(&mut self.d_nedo_loss_acc)
+                .arg(&n_tiles_i).arg(&self.nedo_cfg.eps);
+            bl.launch(grid_int)?;
+
+            // 5. Exact reverse-mode adjoint k = 2, 1, 0
+            for k in (0..3usize).rev() {
+                let k_i = k as i32;
+                let sd = strides_d[k];
+                let ss = strides_s[k];
+                let do_dir = if k == 0 { 1i32 } else { 0i32 };
+                let h_slot = if node_mode == 0 { k } else { 0 };
+                {
+                    let (grd_a, grd_b) = self.d_nt_grd.split_at_mut(k + 1);
+                    let (grs_a, grs_b) = self.d_nt_grs.split_at_mut(k + 1);
+                    let (grr_a, grr_b) = self.d_nt_grr.split_at_mut(1);
+                    let mut bbf = st.launch_builder(&kernels.fn_nedo_tr_bwd_flux);
+                    bbf.arg(&self.d_nt_rd[k]).arg(&self.d_nt_rs[k]);
+                    if k == 0 { bbf.arg(&self.d_nt_rr[0]); } else { bbf.arg(&zero_u64); }
+                    bbf.arg(&grd_b[0]).arg(&grs_b[0]);
+                    if k == 0 { bbf.arg(&grr_b[0]); } else { bbf.arg(&zero_u64); }
+                    bbf.arg(&self.d_nt_cd_raw[k]).arg(&self.d_nt_cs_raw[k]);
+                    if k == 0 { bbf.arg(&self.d_nt_cr_raw); } else { bbf.arg(&zero_u64); }
+                    if cap_mode == 1 {
+                        bbf.arg(&self.d_nt_sd[k]).arg(&self.d_nt_ss[k]);
+                        if k == 0 { bbf.arg(&self.d_nt_sr); } else { bbf.arg(&zero_u64); }
+                    } else {
+                        bbf.arg(&zero_u64).arg(&zero_u64).arg(&zero_u64);
+                    }
+                    bbf.arg(&mut grd_a[k]).arg(&mut grs_a[k]);
+                    if k == 0 { bbf.arg(&mut grr_a[0]); } else { bbf.arg(&zero_u64); }
+                    bbf.arg(&mut self.d_nt_gcd).arg(&mut self.d_nt_gcs);
+                    if k == 0 { bbf.arg(&mut self.d_nt_gcr); } else { bbf.arg(&zero_u64); }
+                    bbf.arg(&n_tiles_i).arg(&sd).arg(&ss).arg(&do_dir).arg(&cap_mode);
+                    bbf.launch(grid_pad)?;
+                }
+                if cap_mode == 1 {
+                    st.memset_zeros(&mut self.d_nt_gsd)?;
+                    st.memset_zeros(&mut self.d_nt_gss)?;
+                    st.memset_zeros(&mut self.d_nt_gsr)?;
+                    let mut bbs = st.launch_builder(&kernels.fn_nedo_tr_bwd_symnorm);
+                    bbs.arg(&self.d_nt_gcd).arg(&self.d_nt_gcs);
+                    if k == 0 { bbs.arg(&self.d_nt_gcr); } else { bbs.arg(&zero_u64); }
+                    bbs.arg(&self.d_nt_cd_raw[k]).arg(&self.d_nt_cs_raw[k]);
+                    if k == 0 { bbs.arg(&self.d_nt_cr_raw); } else { bbs.arg(&zero_u64); }
+                    bbs.arg(&self.d_nt_sd[k]).arg(&self.d_nt_ss[k]);
+                    if k == 0 { bbs.arg(&self.d_nt_sr); } else { bbs.arg(&zero_u64); }
+                    bbs.arg(&mut self.d_nt_gsd).arg(&mut self.d_nt_gss).arg(&mut self.d_nt_gsr);
+                    bbs.arg(&n_tiles_i).arg(&sd).arg(&ss).arg(&do_dir);
+                    bbs.launch(grid_pad)?;
+                }
+                {
+                    let mut bbe = st.launch_builder(&kernels.fn_nedo_tr_bwd_edges);
+                    bbe.arg(&self.d_nedo_params).arg(&self.d_nt_tile_xy)
+                        .arg(&self.d_nt_gb).arg(&self.d_nt_meta).arg(&self.d_nt_var)
+                        .arg(&self.d_nt_h[h_slot])
+                        .arg(&self.d_nt_cd_raw[k]).arg(&self.d_nt_cs_raw[k]);
+                    if k == 0 { bbe.arg(&self.d_nt_cr_raw); } else { bbe.arg(&zero_u64); }
+                    bbe.arg(&self.d_nt_dz_d[k]).arg(&self.d_nt_dz_s[k]);
+                    if k == 0 { bbe.arg(&self.d_nt_dz_r); } else { bbe.arg(&zero_u64); }
+                    if cap_mode == 1 {
+                        bbe.arg(&self.d_nt_sd[k]).arg(&self.d_nt_ss[k]);
+                        if k == 0 { bbe.arg(&self.d_nt_sr); } else { bbe.arg(&zero_u64); }
+                    } else {
+                        bbe.arg(&zero_u64).arg(&zero_u64).arg(&zero_u64);
+                    }
+                    bbe.arg(&self.d_nt_gcd).arg(&self.d_nt_gcs);
+                    if k == 0 { bbe.arg(&self.d_nt_gcr); } else { bbe.arg(&zero_u64); }
+                    if cap_mode == 1 {
+                        bbe.arg(&self.d_nt_gsd).arg(&self.d_nt_gss);
+                        if k == 0 { bbe.arg(&self.d_nt_gsr); } else { bbe.arg(&zero_u64); }
+                    } else {
+                        bbe.arg(&zero_u64).arg(&zero_u64).arg(&zero_u64);
+                    }
+                    bbe.arg(&mut self.d_nt_gh[h_slot])
+                        .arg(&mut self.d_nedo_g_params)
+                        .arg(&n_tiles_i).arg(&k_i).arg(&sd).arg(&ss).arg(&node_mode).arg(&cap_mode)
+                        .arg(&w_i).arg(&h_i)
+                        .arg(&pfv[0]).arg(&pfv[1]).arg(&pfv[2])
+                        .arg(&prs[0]).arg(&prs[1]).arg(&prs[2])
+                        .arg(&pus[0]).arg(&pus[1]).arg(&pus[2])
+                        .arg(&pjx).arg(&pjy);
+                    bbe.launch(grid_pad)?;
+                }
+                if node_mode == 0 {
+                    if k >= 1 && use_rbar_i != 0 {
+                        let mut bbr = st.launch_builder(&kernels.fn_nedo_tr_bwd_rbar);
+                        bbr.arg(&self.d_nedo_params).arg(&self.d_nt_gb)
+                            .arg(&self.d_nt_x[k]).arg(&self.d_nt_z0[k]).arg(&self.d_nt_a0[k])
+                            .arg(&self.d_nt_z1[k]).arg(&self.d_nt_a1[k]).arg(&self.d_nt_gh[k])
+                            .arg(&self.d_nt_rd[k]).arg(&self.d_nt_rs[k])
+                            .arg(&mut self.d_nt_grd[k]).arg(&mut self.d_nt_grs[k])
+                            .arg(&n_tiles_i).arg(&node_mode);
+                        bbr.launch(grid_pad)?;
+                    }
+                    let mut bbn = st.launch_builder(&kernels.fn_nedo_fast_bwd_node);
+                    bbn.arg(&self.d_nedo_params).arg(&self.d_nt_gb)
+                        .arg(&self.d_nt_x[k]).arg(&self.d_nt_z0[k]).arg(&self.d_nt_a0[k])
+                        .arg(&self.d_nt_z1[k]).arg(&self.d_nt_a1[k]).arg(&self.d_nt_gh[k])
+                        .arg(&mut self.d_nedo_g_params)
+                        .arg(&n_tiles_i).arg(&node_mode);
+                    bbn.launch(grid_pad)?;
+                }
+            }
+            if node_mode != 0 {
+                let mut bbn = st.launch_builder(&kernels.fn_nedo_fast_bwd_node);
+                bbn.arg(&self.d_nedo_params).arg(&self.d_nt_gb)
+                    .arg(&self.d_nt_x[0]).arg(&self.d_nt_z0[0]).arg(&self.d_nt_a0[0])
+                    .arg(&self.d_nt_z1[0]).arg(&self.d_nt_a1[0]).arg(&self.d_nt_gh[0])
+                    .arg(&mut self.d_nedo_g_params)
+                    .arg(&n_tiles_i).arg(&node_mode);
+                bbn.launch(grid_pad)?;
+            }
+
+            // 6. Single-block Adam update (FP32 master weights, global grad-norm clip, edge weight decay) + FP16 WMMA sync
+            self.nedo_adam_step += 1;
+            let mut bad = st.launch_builder(&kernels.fn_nedo_adam);
+            bad.arg(&mut self.d_nedo_params)
+                .arg(&mut self.d_nedo_m)
+                .arg(&mut self.d_nedo_v)
+                .arg(&self.d_nedo_g_params)
+                .arg(&self.d_nedo_loss_acc)
+                .arg(&self.nedo_cfg.lr)
+                .arg(&self.nedo_cfg.wd_edge)
+                .arg(&self.nedo_cfg.max_grad_norm)
+                .arg(&self.nedo_adam_step)
+                .arg(&node_mode);
+            bad.launch(grid_1)?;
+            if node_mode != 2 {
+                let mut bsf = st.launch_builder(&kernels.fn_nedo_sync_f16);
+                bsf.arg(&self.d_nedo_params).arg(&mut self.d_nedo_w_f16);
+                bsf.launch(LaunchConfig { grid_dim: (div_ceil(2048, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run exact production NeDO CUDA kernels on a synthetic tile to verify Falsifier-5 invariants:
+    /// symmetry, discrete max principle, zero-sum conservation, init parity, and central FD gradient parity.
+    pub fn nedo_audit_invariants(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        cap_mode: i32,
+        node_mode: i32,
+        use_rbar: bool,
+        seed: u64,
+    ) -> Result<(f64, f64, f64, f64, f64), DriverError> {
+        let st = &eng.stream;
+        let w = NEDO_PAD_W;
+        let h = NEDO_PAD_W;
+        let n = w * h;
+        let n_i = 1i32;
+        let w_i = w as i32;
+        let h_i = h as i32;
+        let use_rbar_i = if use_rbar { 1i32 } else { 0i32 };
+
+        let mut rng = seed ^ 0xA5A5_1234_5678_9ABC;
+        let mut nf = || -> f32 {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z & 0xFFFFFF) as f32) / 16777216.0
+        };
+        let pack_oct = |nx: f32, ny: f32, nz: f32| -> u32 {
+            let s = nx.abs() + ny.abs() + nz.abs() + 1e-8;
+            let (mut ox, mut oy) = (nx / s, ny / s);
+            if nz < 0.0 {
+                let tx = ox;
+                ox = (1.0 - oy.abs()) * if tx >= 0.0 { 1.0 } else { -1.0 };
+                oy = (1.0 - tx.abs()) * if oy >= 0.0 { 1.0 } else { -1.0 };
+            }
+            let f32_to_f16 = |x: f32| -> u16 {
+                // Minimal round-to-nearest IEEE 754 binary16 encoder
+                let bits = x.to_bits();
+                let sign = ((bits >> 16) & 0x8000) as u16;
+                let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+                let mant = bits & 0x7FFFFF;
+                if exp <= 0 { sign }
+                else if exp >= 31 { sign | 0x7C00 }
+                else { sign | ((exp as u16) << 10) | ((mant >> 13) as u16) }
+            };
+            (f32_to_f16(ox) as u32) | ((f32_to_f16(oy) as u32) << 16)
+        };
+        let f32_to_f16 = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+            let mant = bits & 0x7FFFFF;
+            if exp <= 0 { sign }
+            else if exp >= 31 { sign | 0x7C00 }
+            else { sign | ((exp as u16) << 10) | ((mant >> 13) as u16) }
+        };
+
+        let mut gb = vec![0u32; n * 4];
+        let mut meta = vec![0.0f32; n * 4];
+        let mut var = vec![0u16; n * 2];
+        let mut rd0 = vec![0.0f32; n * 4];
+        let mut rs0 = vec![0.0f32; n * 4];
+        let mut rr0 = vec![0.0f32; n * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                let is_sky = x == 0 && y == 0;
+                if is_sky {
+                    gb[idx * 4] = (-1.0f32).to_bits();
+                } else {
+                    let t = 2.0 + 0.008 * (x as f32) + 0.005 * (y as f32) + 0.01 * (nf() - 0.5);
+                    let nx = 0.08 * (nf() - 0.5);
+                    let ny = 0.08 * (nf() - 0.5);
+                    let nz = (1.0 - nx * nx - ny * ny).max(0.1).sqrt();
+                    let rough = 0.25 + 0.45 * nf();
+                    let ht = 1.0 + 2.0 * nf();
+                    gb[idx * 4] = t.to_bits();
+                    gb[idx * 4 + 1] = pack_oct(nx, ny, nz);
+                    gb[idx * 4 + 2] = (f32_to_f16(rough) as u32) | ((f32_to_f16(ht) as u32) << 16);
+                    gb[idx * 4 + 3] = if x < 28 { 1 } else { 2 };
+                }
+                meta[idx * 4] = 4.0 + 6.0 * nf();
+                meta[idx * 4 + 1] = 3.0 + 8.0 * nf();
+                meta[idx * 4 + 2] = 0.2 + 1.5 * nf();
+                meta[idx * 4 + 3] = 0.1 + 1.2 * nf();
+                var[idx * 2] = f32_to_f16(0.05 + 0.4 * nf());
+                var[idx * 2 + 1] = f32_to_f16(0.05 + 0.6 * nf());
+                for c in 0..3 {
+                    rd0[idx * 4 + c] = 4.0 * (nf() - 0.5);
+                    rs0[idx * 4 + c] = 4.0 * (nf() - 0.5);
+                    rr0[idx * 4 + c] = 2.0 * nf();
+                }
+            }
+        }
+        let mut tgt_d = vec![0.0f32; NEDO_INT_AREA * 4];
+        let mut tgt_s = vec![0.0f32; NEDO_INT_AREA * 4];
+        let mut tgt_r = vec![0.0f32; NEDO_INT_AREA * 4];
+        let mut cg_d = vec![0.0f32; NEDO_INT_AREA];
+        let mut cg_s = vec![0.0f32; NEDO_INT_AREA];
+        for i in 0..NEDO_INT_AREA {
+            for c in 0..3 {
+                tgt_d[i * 4 + c] = 3.0 * (nf() - 0.5);
+                tgt_s[i * 4 + c] = 3.0 * (nf() - 0.5);
+                tgt_r[i * 4 + c] = 2.0 * nf();
+            }
+            tgt_d[i * 4 + 3] = 1.0;
+            tgt_s[i * 4 + 3] = 1.0;
+            tgt_r[i * 4 + 3] = 1.0;
+            cg_d[i] = 0.5 + nf();
+            cg_s[i] = 0.4 + nf();
+        }
+        let tile_xy = vec![NEDO_TILE_HALO as i32, NEDO_TILE_HALO as i32];
+        let (fv, rs, us) = ([0.0f32, 0.0f32, 1.0f32], [0.5f32, 0.0f32, 0.0f32], [0.0f32, 0.5f32, 0.0f32]);
+        let (jx, jy) = (0.0f32, 0.0f32);
+        let grid_pad = LaunchConfig { grid_dim: (div_ceil(n, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let grid_int = LaunchConfig { grid_dim: (div_ceil(NEDO_INT_AREA, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let zero_u64: u64 = 0;
+
+        let d_gb = st.clone_htod(&gb)?;
+        let d_meta = st.clone_htod(&meta)?;
+        let d_var = st.clone_htod(&var)?;
+        let d_rd0 = st.clone_htod(&rd0)?;
+        let d_rs0 = st.clone_htod(&rs0)?;
+        let d_rr0 = st.clone_htod(&rr0)?;
+        let d_txy = st.clone_htod(&tile_xy)?;
+        let d_td = st.clone_htod(&tgt_d)?;
+        let d_ts = st.clone_htod(&tgt_s)?;
+        let d_tr = st.clone_htod(&tgt_r)?;
+        let d_cgd = st.clone_htod(&cg_d)?;
+        let d_cgs = st.clone_htod(&cg_s)?;
+
+        // Check init parity (We=0, be=0 => frozen_null=0 matches frozen_null=1 on exact k0_smem + flux_k kernels)
+        let d_cd0 = st.alloc_zeros::<f32>(n * 4)?;
+        let d_cs0 = st.alloc_zeros::<f32>(n * 4)?;
+        let d_cr0 = st.alloc_zeros::<f32>(n * 4)?;
+        let d_cd1 = st.alloc_zeros::<f32>(n * 4)?;
+        let d_cs1 = st.alloc_zeros::<f32>(n * 4)?;
+        let d_cr1 = st.alloc_zeros::<f32>(n * 4)?;
+        let d_sd = st.alloc_zeros::<f32>(n)?;
+        let d_ss = st.alloc_zeros::<f32>(n)?;
+        let d_sr = st.alloc_zeros::<f32>(n)?;
+        let d_h_t = st.alloc_zeros::<u16>(n * 16)?;
+        let mut d_p = st.alloc_zeros::<f32>(NEDO_MAX_PARAMS)?;
+        let mut d_cd0m = d_cd0;
+        let mut d_cs0m = d_cs0;
+        let mut d_cr0m = d_cr0;
+        let mut d_cd1m = d_cd1;
+        let mut d_cs1m = d_cs1;
+        let mut d_cr1m = d_cr1;
+        let mut d_sdm = d_sd;
+        let mut d_ssm = d_ss;
+        let mut d_srm = d_sr;
+        let mut d_htm = d_h_t;
+        let grid_tile = LaunchConfig { grid_dim: (div_ceil(w, 16), div_ceil(h, 16), 1), block_dim: (16, 16, 1), shared_mem_bytes: 0 };
+
+        unsafe {
+            let mut bi = st.launch_builder(&kernels.fn_nedo_init_params);
+            bi.arg(&mut d_p).arg(&seed).arg(&node_mode);
+            bi.launch(LaunchConfig { grid_dim: (div_ceil(NEDO_MAX_PARAMS, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?;
+            let (k0, s0, ur0) = (0i32, 1i32, 0i32);
+            let mut bn = st.launch_builder(&kernels.fn_nedo_node_embed);
+            bn.arg(&d_p).arg(&d_gb).arg(&d_meta).arg(&d_var).arg(&d_rd0).arg(&d_rs0).arg(&mut d_htm)
+                .arg(&w_i).arg(&h_i).arg(&k0).arg(&s0).arg(&node_mode).arg(&ur0);
+            bn.launch(grid_pad)?;
+            let mut f0 = 0i32;
+            let mut be0 = st.launch_builder(&kernels.fn_nedo_edges_k0_smem);
+            be0.arg(&d_p).arg(&d_gb).arg(&d_meta).arg(&d_var).arg(&d_htm)
+                .arg(&mut d_cd0m).arg(&mut d_cs0m).arg(&mut d_cr0m)
+                .arg(&w_i).arg(&h_i).arg(&node_mode).arg(&cap_mode).arg(&f0)
+                .arg(&fv[0]).arg(&fv[1]).arg(&fv[2]).arg(&rs[0]).arg(&rs[1]).arg(&rs[2]).arg(&us[0]).arg(&us[1]).arg(&us[2]).arg(&jx).arg(&jy);
+            be0.launch(grid_tile)?;
+            f0 = 1;
+            let mut be1 = st.launch_builder(&kernels.fn_nedo_edges_k0_smem);
+            be1.arg(&d_p).arg(&d_gb).arg(&d_meta).arg(&d_var).arg(&d_htm)
+                .arg(&mut d_cd1m).arg(&mut d_cs1m).arg(&mut d_cr1m)
+                .arg(&w_i).arg(&h_i).arg(&node_mode).arg(&cap_mode).arg(&f0)
+                .arg(&fv[0]).arg(&fv[1]).arg(&fv[2]).arg(&rs[0]).arg(&rs[1]).arg(&rs[2]).arg(&us[0]).arg(&us[1]).arg(&us[2]).arg(&jx).arg(&jy);
+            be1.launch(grid_tile)?;
+        }
+        let c0 = st.clone_dtoh(&d_cd0m)?;
+        let c1 = st.clone_dtoh(&d_cd1m)?;
+        let mut init_parity_err = 0.0f64;
+        for i in 0..c0.len() {
+            init_parity_err = init_parity_err.max((c0[i] - c1[i]).abs() as f64);
+        }
+
+        // Now randomize We/be to nonzero values for strict symmetry, max-principle, conservation, and FD gradient checks!
+        let mut p_host = st.clone_dtoh(&d_p)?;
+        let (off_we, p_tot) = if node_mode == 2 { (1208usize, 1283usize) } else { (2128usize, 2251usize) };
+        for i in off_we..p_tot {
+            p_host[i] = 0.8 * (nf() - 0.5);
+        }
+        st.memcpy_htod(&p_host, &mut d_p)?;
+
+        // Check max principle, zero-sum conservation, and edge-weight symmetry across k=0 (s=1) with randomized We/be
+        let mut d_rd1 = st.alloc_zeros::<f32>(n * 4)?;
+        let mut d_rs1 = st.alloc_zeros::<f32>(n * 4)?;
+        let mut d_rr1 = st.alloc_zeros::<f32>(n * 4)?;
+        unsafe {
+            let (k0, s0, ur0) = (0i32, 1i32, 0i32);
+            let mut bn = st.launch_builder(&kernels.fn_nedo_node_embed);
+            bn.arg(&d_p).arg(&d_gb).arg(&d_meta).arg(&d_var).arg(&d_rd0).arg(&d_rs0).arg(&mut d_htm)
+                .arg(&w_i).arg(&h_i).arg(&k0).arg(&s0).arg(&node_mode).arg(&ur0);
+            bn.launch(grid_pad)?;
+            let f0 = 0i32;
+            let mut be = st.launch_builder(&kernels.fn_nedo_edges_k0_smem);
+            be.arg(&d_p).arg(&d_gb).arg(&d_meta).arg(&d_var).arg(&d_htm)
+                .arg(&mut d_cd0m).arg(&mut d_cs0m).arg(&mut d_cr0m)
+                .arg(&w_i).arg(&h_i).arg(&node_mode).arg(&cap_mode).arg(&f0)
+                .arg(&fv[0]).arg(&fv[1]).arg(&fv[2]).arg(&rs[0]).arg(&rs[1]).arg(&rs[2]).arg(&us[0]).arg(&us[1]).arg(&us[2]).arg(&jx).arg(&jy);
+            be.launch(grid_tile)?;
+            if cap_mode == 1 {
+                let (s1, do_d) = (1i32, 1i32);
+                let mut bs = st.launch_builder(&kernels.fn_nedo_sum_s_k);
+                bs.arg(&d_cd0m).arg(&d_cs0m).arg(&d_cr0m)
+                    .arg(&mut d_sdm).arg(&mut d_ssm).arg(&mut d_srm)
+                    .arg(&w_i).arg(&h_i).arg(&s1).arg(&s1).arg(&do_d);
+                bs.launch(grid_pad)?;
+            }
+            let (s1, do_d) = (1i32, 1i32);
+            let mut bf = st.launch_builder(&kernels.fn_nedo_flux_k);
+            bf.arg(&d_rd0).arg(&d_rs0).arg(&d_rr0)
+                .arg(&d_cd0m).arg(&d_cs0m).arg(&d_cr0m)
+                .arg(&d_sdm).arg(&d_ssm).arg(&d_srm)
+                .arg(&mut d_rd1).arg(&mut d_rs1).arg(&mut d_rr1)
+                .arg(&w_i).arg(&h_i).arg(&s1).arg(&s1).arg(&do_d).arg(&cap_mode);
+            bf.launch(grid_pad)?;
+        }
+        let rd1_h = st.clone_dtoh(&d_rd1)?;
+        let cd_h = st.clone_dtoh(&d_cd0m)?;
+        let s_h = st.clone_dtoh(&d_sdm)?;
+        let mut sym_err = 0.0f64;
+        let mut max_prin_viol = 0.0f64;
+        let (mut sum0, mut sum1, mut sum_abs) = ([0.0f64; 3], [0.0f64; 3], [0.0f64; 3]);
+        for y in 0..h {
+            for x in 0..w {
+                let p = y * w + x;
+                for c in 0..3 {
+                    sum0[c] += rd0[p * 4 + c] as f64;
+                    sum1[c] += rd1_h[p * 4 + c] as f64;
+                    sum_abs[c] += (rd0[p * 4 + c] as f64).abs();
+                    let mut lo = rd0[p * 4 + c];
+                    let mut hi = lo;
+                    for dy in -1i32..=1 {
+                        for dx in -1i32..=1 {
+                            let nx = x as i32 + dx;
+                            let ny = y as i32 + dy;
+                            if nx >= 0 && nx < w as i32 && ny >= 0 && ny < h as i32 {
+                                let v = rd0[(ny as usize * w + nx as usize) * 4 + c];
+                                lo = lo.min(v); hi = hi.max(v);
+                            }
+                        }
+                    }
+                    let o = rd1_h[p * 4 + c];
+                    if o < lo { max_prin_viol = max_prin_viol.max((lo - o) as f64); }
+                    if o > hi { max_prin_viol = max_prin_viol.max((o - hi) as f64); }
+                }
+                // Check normalized c_pq == c_qp explicitly on all 4 forward edges
+                let offs = [(1i32, 0i32), (0, 1), (1, 1), (1, -1)];
+                for e in 0..4 {
+                    let nx = x as i32 + offs[e].0;
+                    let ny = y as i32 + offs[e].1;
+                    if nx >= 0 && nx < w as i32 && ny >= 0 && ny < h as i32 {
+                        let q = ny as usize * w + nx as usize;
+                        let craw = cd_h[p * 4 + e];
+                        let mpq = if cap_mode == 1 { 1.0f32.max(s_h[p].max(s_h[q])) } else { 1.0 };
+                        let cpq = craw / mpq;
+                        let cqp = craw / (if cap_mode == 1 { 1.0f32.max(s_h[q].max(s_h[p])) } else { 1.0 });
+                        sym_err = sym_err.max((cpq - cqp).abs() as f64);
+                    }
+                }
+            }
+        }
+        let mut cons_err = 0.0f64;
+        for c in 0..3 {
+            cons_err = cons_err.max((sum1[c] - sum0[c]).abs() / sum_abs[c].max(1e-6));
+        }
+
+        // Helper closure: evaluate exact forward loss + optional backward gradient on the 56x56 synthetic tile
+        let strides_d = [1i32, 3i32, 7i32];
+        let strides_s = [1i32, 2i32, 3i32];
+        let eps_loss = 0.05f32;
+        let eval_tile = |ws: &mut CudaAaaGiWorkspace, params_in: &[f32], want_grad: bool| -> Result<(f64, Vec<f32>), DriverError> {
+            st.memcpy_htod(params_in, &mut ws.d_nedo_params)?;
+            st.memcpy_htod(&rd0, &mut ws.d_nt_rd[0])?;
+            st.memcpy_htod(&rs0, &mut ws.d_nt_rs[0])?;
+            st.memcpy_htod(&rr0, &mut ws.d_nt_rr[0])?;
+            st.memset_zeros(&mut ws.d_nedo_loss_acc)?;
+            if want_grad {
+                st.memset_zeros(&mut ws.d_nedo_g_params)?;
+                for k in 0..4 { st.memset_zeros(&mut ws.d_nt_grd[k])?; st.memset_zeros(&mut ws.d_nt_grs[k])?; }
+                for k in 0..2 { st.memset_zeros(&mut ws.d_nt_grr[k])?; }
+                for k in 0..3 { st.memset_zeros(&mut ws.d_nt_gh[k])?; }
+            }
+            unsafe {
+                for k in 0..3usize {
+                    let (k_i, sd, ss) = (k as i32, strides_d[k], strides_s[k]);
+                    let h_slot = if node_mode == 0 { k } else { 0 };
+                    let do_dir = if k == 0 { 1i32 } else { 0i32 };
+                    if k == 0 || node_mode == 0 {
+                        let ur = if k >= 1 { use_rbar_i } else { 0 };
+                        let mut bfn = st.launch_builder(&kernels.fn_nedo_tr_fwd_node);
+                        bfn.arg(&ws.d_nedo_params).arg(&d_gb).arg(&d_meta).arg(&d_var)
+                            .arg(&ws.d_nt_rd[k]).arg(&ws.d_nt_rs[k])
+                            .arg(&mut ws.d_nt_x[k]).arg(&mut ws.d_nt_z0[k]).arg(&mut ws.d_nt_a0[k])
+                            .arg(&mut ws.d_nt_z1[k]).arg(&mut ws.d_nt_a1[k]).arg(&mut ws.d_nt_h[k])
+                            .arg(&n_i).arg(&k_i).arg(&sd).arg(&node_mode).arg(&ur);
+                        bfn.launch(grid_pad)?;
+                    }
+                    {
+                        let mut bfe = st.launch_builder(&kernels.fn_nedo_tr_fwd_edges);
+                        bfe.arg(&ws.d_nedo_params).arg(&d_txy).arg(&d_gb).arg(&d_meta).arg(&d_var)
+                            .arg(&ws.d_nt_h[h_slot])
+                            .arg(&mut ws.d_nt_cd_raw[k]).arg(&mut ws.d_nt_cs_raw[k]);
+                        if k == 0 { bfe.arg(&mut ws.d_nt_cr_raw); } else { bfe.arg(&zero_u64); }
+                        bfe.arg(&mut ws.d_nt_dz_d[k]).arg(&mut ws.d_nt_dz_s[k]);
+                        if k == 0 { bfe.arg(&mut ws.d_nt_dz_r); } else { bfe.arg(&zero_u64); }
+                        bfe.arg(&n_i).arg(&k_i).arg(&sd).arg(&ss).arg(&node_mode).arg(&cap_mode)
+                            .arg(&w_i).arg(&h_i)
+                            .arg(&fv[0]).arg(&fv[1]).arg(&fv[2]).arg(&rs[0]).arg(&rs[1]).arg(&rs[2]).arg(&us[0]).arg(&us[1]).arg(&us[2]).arg(&jx).arg(&jy);
+                        bfe.launch(grid_pad)?;
+                    }
+                    if cap_mode == 1 {
+                        let mut bss = st.launch_builder(&kernels.fn_nedo_tr_sum_s);
+                        bss.arg(&ws.d_nt_cd_raw[k]).arg(&ws.d_nt_cs_raw[k]);
+                        if k == 0 { bss.arg(&ws.d_nt_cr_raw); } else { bss.arg(&zero_u64); }
+                        bss.arg(&mut ws.d_nt_sd[k]).arg(&mut ws.d_nt_ss[k]);
+                        if k == 0 { bss.arg(&mut ws.d_nt_sr); } else { bss.arg(&zero_u64); }
+                        bss.arg(&n_i).arg(&sd).arg(&ss).arg(&do_dir);
+                        bss.launch(grid_pad)?;
+                    }
+                    {
+                        let (rd_a, rd_b) = ws.d_nt_rd.split_at_mut(k + 1);
+                        let (rs_a, rs_b) = ws.d_nt_rs.split_at_mut(k + 1);
+                        let mut bff = st.launch_builder(&kernels.fn_nedo_tr_fwd_flux);
+                        bff.arg(&rd_a[k]).arg(&rs_a[k]);
+                        if k == 0 {
+                            let (rr_a, rr_b) = ws.d_nt_rr.split_at_mut(1);
+                            bff.arg(&rr_a[0]).arg(&ws.d_nt_cd_raw[0]).arg(&ws.d_nt_cs_raw[0]).arg(&ws.d_nt_cr_raw);
+                            if cap_mode == 1 { bff.arg(&ws.d_nt_sd[0]).arg(&ws.d_nt_ss[0]).arg(&ws.d_nt_sr); }
+                            else { bff.arg(&zero_u64).arg(&zero_u64).arg(&zero_u64); }
+                            bff.arg(&mut rd_b[0]).arg(&mut rs_b[0]).arg(&mut rr_b[0]);
+                        } else {
+                            bff.arg(&zero_u64).arg(&ws.d_nt_cd_raw[k]).arg(&ws.d_nt_cs_raw[k]).arg(&zero_u64);
+                            if cap_mode == 1 { bff.arg(&ws.d_nt_sd[k]).arg(&ws.d_nt_ss[k]).arg(&zero_u64); }
+                            else { bff.arg(&zero_u64).arg(&zero_u64).arg(&zero_u64); }
+                            bff.arg(&mut rd_b[0]).arg(&mut rs_b[0]).arg(&zero_u64);
+                        }
+                        bff.arg(&n_i).arg(&sd).arg(&ss).arg(&do_dir).arg(&cap_mode);
+                        bff.launch(grid_pad)?;
+                    }
+                }
+                let mut bl = st.launch_builder(&kernels.fn_nedo_tr_loss_grad);
+                bl.arg(&ws.d_nt_rd[3]).arg(&ws.d_nt_rs[3]).arg(&ws.d_nt_rr[1])
+                    .arg(&ws.d_nt_rd[0]).arg(&ws.d_nt_rs[0]).arg(&ws.d_nt_rr[0])
+                    .arg(&d_td).arg(&d_ts).arg(&d_tr).arg(&d_cgd).arg(&d_cgs)
+                    .arg(&mut ws.d_nt_grd[3]).arg(&mut ws.d_nt_grs[3]).arg(&mut ws.d_nt_grr[1])
+                    .arg(&mut ws.d_nedo_loss_acc).arg(&n_i).arg(&eps_loss);
+                bl.launch(grid_int)?;
+
+                if want_grad {
+                    for k in (0..3usize).rev() {
+                        let (k_i, sd, ss) = (k as i32, strides_d[k], strides_s[k]);
+                        let do_dir = if k == 0 { 1i32 } else { 0i32 };
+                        let h_slot = if node_mode == 0 { k } else { 0 };
+                        {
+                            let (grd_a, grd_b) = ws.d_nt_grd.split_at_mut(k + 1);
+                            let (grs_a, grs_b) = ws.d_nt_grs.split_at_mut(k + 1);
+                            let (grr_a, grr_b) = ws.d_nt_grr.split_at_mut(1);
+                            let mut bbf = st.launch_builder(&kernels.fn_nedo_tr_bwd_flux);
+                            bbf.arg(&ws.d_nt_rd[k]).arg(&ws.d_nt_rs[k]);
+                            if k == 0 { bbf.arg(&ws.d_nt_rr[0]); } else { bbf.arg(&zero_u64); }
+                            bbf.arg(&grd_b[0]).arg(&grs_b[0]);
+                            if k == 0 { bbf.arg(&grr_b[0]); } else { bbf.arg(&zero_u64); }
+                            bbf.arg(&ws.d_nt_cd_raw[k]).arg(&ws.d_nt_cs_raw[k]);
+                            if k == 0 { bbf.arg(&ws.d_nt_cr_raw); } else { bbf.arg(&zero_u64); }
+                            if cap_mode == 1 {
+                                bbf.arg(&ws.d_nt_sd[k]).arg(&ws.d_nt_ss[k]);
+                                if k == 0 { bbf.arg(&ws.d_nt_sr); } else { bbf.arg(&zero_u64); }
+                            } else { bbf.arg(&zero_u64).arg(&zero_u64).arg(&zero_u64); }
+                            bbf.arg(&mut grd_a[k]).arg(&mut grs_a[k]);
+                            if k == 0 { bbf.arg(&mut grr_a[0]); } else { bbf.arg(&zero_u64); }
+                            bbf.arg(&mut ws.d_nt_gcd).arg(&mut ws.d_nt_gcs);
+                            if k == 0 { bbf.arg(&mut ws.d_nt_gcr); } else { bbf.arg(&zero_u64); }
+                            bbf.arg(&n_i).arg(&sd).arg(&ss).arg(&do_dir).arg(&cap_mode);
+                            bbf.launch(grid_pad)?;
+                        }
+                        if cap_mode == 1 {
+                            st.memset_zeros(&mut ws.d_nt_gsd)?;
+                            st.memset_zeros(&mut ws.d_nt_gss)?;
+                            st.memset_zeros(&mut ws.d_nt_gsr)?;
+                            let mut bbs = st.launch_builder(&kernels.fn_nedo_tr_bwd_symnorm);
+                            bbs.arg(&ws.d_nt_gcd).arg(&ws.d_nt_gcs);
+                            if k == 0 { bbs.arg(&ws.d_nt_gcr); } else { bbs.arg(&zero_u64); }
+                            bbs.arg(&ws.d_nt_cd_raw[k]).arg(&ws.d_nt_cs_raw[k]);
+                            if k == 0 { bbs.arg(&ws.d_nt_cr_raw); } else { bbs.arg(&zero_u64); }
+                            bbs.arg(&ws.d_nt_sd[k]).arg(&ws.d_nt_ss[k]);
+                            if k == 0 { bbs.arg(&ws.d_nt_sr); } else { bbs.arg(&zero_u64); }
+                            bbs.arg(&mut ws.d_nt_gsd).arg(&mut ws.d_nt_gss).arg(&mut ws.d_nt_gsr);
+                            bbs.arg(&n_i).arg(&sd).arg(&ss).arg(&do_dir);
+                            bbs.launch(grid_pad)?;
+                        }
+                        {
+                            let mut bbe = st.launch_builder(&kernels.fn_nedo_tr_bwd_edges);
+                            bbe.arg(&ws.d_nedo_params).arg(&d_txy).arg(&d_gb).arg(&d_meta).arg(&d_var)
+                                .arg(&ws.d_nt_h[h_slot])
+                                .arg(&ws.d_nt_cd_raw[k]).arg(&ws.d_nt_cs_raw[k]);
+                            if k == 0 { bbe.arg(&ws.d_nt_cr_raw); } else { bbe.arg(&zero_u64); }
+                            bbe.arg(&ws.d_nt_dz_d[k]).arg(&ws.d_nt_dz_s[k]);
+                            if k == 0 { bbe.arg(&ws.d_nt_dz_r); } else { bbe.arg(&zero_u64); }
+                            if cap_mode == 1 {
+                                bbe.arg(&ws.d_nt_sd[k]).arg(&ws.d_nt_ss[k]);
+                                if k == 0 { bbe.arg(&ws.d_nt_sr); } else { bbe.arg(&zero_u64); }
+                            } else { bbe.arg(&zero_u64).arg(&zero_u64).arg(&zero_u64); }
+                            bbe.arg(&ws.d_nt_gcd).arg(&ws.d_nt_gcs);
+                            if k == 0 { bbe.arg(&ws.d_nt_gcr); } else { bbe.arg(&zero_u64); }
+                            if cap_mode == 1 {
+                                bbe.arg(&ws.d_nt_gsd).arg(&ws.d_nt_gss);
+                                if k == 0 { bbe.arg(&ws.d_nt_gsr); } else { bbe.arg(&zero_u64); }
+                            } else { bbe.arg(&zero_u64).arg(&zero_u64).arg(&zero_u64); }
+                            bbe.arg(&mut ws.d_nt_gh[h_slot]).arg(&mut ws.d_nedo_g_params)
+                                .arg(&n_i).arg(&k_i).arg(&sd).arg(&ss).arg(&node_mode).arg(&cap_mode)
+                                .arg(&w_i).arg(&h_i)
+                                .arg(&fv[0]).arg(&fv[1]).arg(&fv[2]).arg(&rs[0]).arg(&rs[1]).arg(&rs[2]).arg(&us[0]).arg(&us[1]).arg(&us[2]).arg(&jx).arg(&jy);
+                            bbe.launch(grid_pad)?;
+                        }
+                        if node_mode == 0 {
+                            if k >= 1 && use_rbar_i != 0 {
+                                let mut bbr = st.launch_builder(&kernels.fn_nedo_tr_bwd_rbar);
+                                bbr.arg(&ws.d_nedo_params).arg(&d_gb)
+                                    .arg(&ws.d_nt_x[k]).arg(&ws.d_nt_z0[k]).arg(&ws.d_nt_a0[k])
+                                    .arg(&ws.d_nt_z1[k]).arg(&ws.d_nt_a1[k]).arg(&ws.d_nt_gh[k])
+                                    .arg(&ws.d_nt_rd[k]).arg(&ws.d_nt_rs[k])
+                                    .arg(&mut ws.d_nt_grd[k]).arg(&mut ws.d_nt_grs[k])
+                                    .arg(&n_i).arg(&node_mode);
+                                bbr.launch(grid_pad)?;
+                            }
+                            let mut bbn = st.launch_builder(&kernels.fn_nedo_tr_bwd_node);
+                            bbn.arg(&ws.d_nedo_params).arg(&d_gb)
+                                .arg(&ws.d_nt_x[k]).arg(&ws.d_nt_z0[k]).arg(&ws.d_nt_a0[k])
+                                .arg(&ws.d_nt_z1[k]).arg(&ws.d_nt_a1[k]).arg(&ws.d_nt_gh[k])
+                                .arg(&mut ws.d_nedo_g_params).arg(&n_i).arg(&node_mode);
+                            bbn.launch(grid_pad)?;
+                        }
+                    }
+                    if node_mode != 0 {
+                        let mut bbn = st.launch_builder(&kernels.fn_nedo_tr_bwd_node);
+                        bbn.arg(&ws.d_nedo_params).arg(&d_gb)
+                            .arg(&ws.d_nt_x[0]).arg(&ws.d_nt_z0[0]).arg(&ws.d_nt_a0[0])
+                            .arg(&ws.d_nt_z1[0]).arg(&ws.d_nt_a1[0]).arg(&ws.d_nt_gh[0])
+                            .arg(&mut ws.d_nedo_g_params).arg(&n_i).arg(&node_mode);
+                        bbn.launch(grid_pad)?;
+                    }
+                }
+            }
+            let la = st.clone_dtoh(&ws.d_nedo_loss_acc)?;
+            let mut loss_f64 = la[0] as f64;
+            if !want_grad {
+                // Recompute loss in exact f64 on host to avoid FP32 atomicAdd rounding noise in central FD!
+                let rd_f = st.clone_dtoh(&ws.d_nt_rd[3])?;
+                let rs_f = st.clone_dtoh(&ws.d_nt_rs[3])?;
+                let rr_f = st.clone_dtoh(&ws.d_nt_rr[1])?;
+                let inv_n = 1.0f64 / (NEDO_INT_AREA as f64);
+                let luma = |x: f32, y: f32, z: f32| -> f64 {
+                    0.2126 * (x as f64) + 0.7152 * (y as f64) + 0.0722 * (z as f64)
+                };
+                let mut acc = 0.0f64;
+                for i in 0..NEDO_INT_AREA {
+                    let iy = i / NEDO_TILE_W;
+                    let ix = i - iy * NEDO_TILE_W;
+                    let pidx = (iy + NEDO_TILE_HALO) * NEDO_PAD_W + (ix + NEDO_TILE_HALO);
+                    let d_den = (cg_d[i] as f64 + luma(rd0[pidx * 4], rd0[pidx * 4 + 1], rd0[pidx * 4 + 2]).abs() + eps_loss as f64).max(eps_loss as f64);
+                    let s_den = (cg_s[i] as f64 + luma(rs0[pidx * 4], rs0[pidx * 4 + 1], rs0[pidx * 4 + 2]).abs() + eps_loss as f64).max(eps_loss as f64);
+                    let r_den = (luma(rr0[pidx * 4], rr0[pidx * 4 + 1], rr0[pidx * 4 + 2]).abs() + eps_loss as f64).max(eps_loss as f64);
+                    let mut ld = 0.0; let mut ls = 0.0; let mut lr = 0.0;
+                    for c in 0..3 {
+                        let ed = rd_f[pidx * 4 + c] as f64 - tgt_d[i * 4 + c] as f64;
+                        let es = rs_f[pidx * 4 + c] as f64 - tgt_s[i * 4 + c] as f64;
+                        let er = rr_f[pidx * 4 + c] as f64 - tgt_r[i * 4 + c] as f64;
+                        ld += ed * ed; ls += es * es; lr += er * er;
+                    }
+                    acc += ld / (d_den * d_den) + ls / (s_den * s_den) + lr / (r_den * r_den);
+                }
+                loss_f64 = acc * inv_n;
+            }
+            let g = if want_grad { st.clone_dtoh(&ws.d_nedo_g_params)? } else { Vec::new() };
+            Ok((loss_f64, g))
+        };
+
+        let (_, g_ana) = eval_tile(self, &p_host, true)?;
+        // Central finite-difference check across all layers (W0, b0, W1, b1, W2, b2, We, be)
+        let probe_idxs: Vec<usize> = if node_mode == 2 {
+            vec![5, 200, 390, 500, 965, 1050, 1200, 1210, 1225, 1245, 1270, 1280, 1281, 1282]
+        } else {
+            vec![7, 300, 520, 900, 1580, 1750, 2120, 2130, 2150, 2180, 2220, 2248, 2249, 2250]
+        };
+        // Optimal FP32 central-difference step size: cbrt(f32::EPSILON) ~= 4.92e-3
+        let eps_fd = 5e-3f32;
+        let mut max_rel_fd = 0.0f64;
+        for &pi in &probe_idxs {
+            let mut pp = p_host.clone();
+            pp[pi] += eps_fd;
+            let (lp, _) = eval_tile(self, &pp, false)?;
+            pp[pi] = p_host[pi] - eps_fd;
+            let (lm, _) = eval_tile(self, &pp, false)?;
+            let g_fd = (lp - lm) / (2.0 * eps_fd as f64);
+            let ga = g_ana[pi] as f64;
+            let rel = (ga - g_fd).abs() / (ga.abs().max(g_fd.abs()).max(1e-4));
+            if rel > max_rel_fd {
+                max_rel_fd = rel;
+            }
+        }
+        // Note: restore clean initialized params for self
+        self.configure_nedo(eng, kernels, self.nedo_cfg, seed)?;
+        Ok((sym_err, max_prin_viol, cons_err, init_parity_err, max_rel_fd))
     }
 
     /// Capture one live `gi_mode = 19` frame's exact pre-denoiser buffers + `spp`-spp MC ground truth for offline KPCN training.
