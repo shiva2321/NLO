@@ -1294,3 +1294,187 @@ extern "C" __global__ void hash_nbsrf_v5_adamw_ema_step_kernel(
     float pe = params_ema[i];
     params_ema[i] = ema_decay * pe + (1.0f - ema_decay) * p;
 }
+
+// exp_040 OPT-4d: 256-thread exact-math CV bounce eval reusing single-layer s_wt[2304]
+// Total static SMEM = 30,352 B (< 32 KB) so 64 KB SMEM / 64 KB L1 fits 2 blocks/SM (2.28x L1 vs 100 KB SMEM)!
+__inline__ __device__ void run_v5_head_wmma_256_lean(
+    half* s_wt, half* s_a, float* s_b0, float* s_b1,
+    float* s_w2, float* s_b2, const float* gp, const half* ft,
+    int tid, int wid, int lane, float* z_out
+) {
+    half* w_a = s_a + wid * (32 * 48);
+    if (tid < 48) {
+        s_b0[tid] = __ldg(&gp[V5_OFF_B0 + tid]);
+        s_b1[tid] = __ldg(&gp[V5_OFF_B1 + tid]);
+    }
+    if (tid < 192) s_w2[tid] = __ldg(&gp[V5_OFF_W2 + tid]);
+    if (tid < 4)   s_b2[tid] = __ldg(&gp[V5_OFF_B2 + tid]);
+
+    for (int layer = 0; layer < 2; ++layer) {
+        const half* ft_l = ft + layer * V5_F16_PER_MAT;
+        for (int i = tid; i < V5_F16_PER_MAT; i += 256) s_wt[i] = __ldg(&ft_l[i]);
+        __syncthreads();
+        const float* bv = (layer == 0) ? s_b0 : s_b1;
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            int off = sub * (16 * 48);
+            wmma::fragment<wmma::accumulator, 16, 16, 16, half> fc[3];
+            #pragma unroll
+            for (int bo = 0; bo < 3; ++bo) wmma::fill_fragment(fc[bo], __float2half(0.0f));
+            #pragma unroll
+            for (int bk = 0; bk < 3; ++bk) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
+                wmma::load_matrix_sync(fa, w_a + off + bk * 16, 48);
+                #pragma unroll
+                for (int bo = 0; bo < 3; ++bo) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
+                    wmma::load_matrix_sync(fb, s_wt + bk * 16 * 48 + bo * 16, 48);
+                    wmma::mma_sync(fc[bo], fa, fb, fc[bo]);
+                }
+            }
+            #pragma unroll
+            for (int bo = 0; bo < 3; ++bo) {
+                wmma::store_matrix_sync(w_a + off + bo * 16, fc[bo], 48, wmma::mem_row_major);
+            }
+            __syncwarp();
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                float v0 = __half2float(w_a[off + r * 48 + lane]) + bv[lane];
+                w_a[off + r * 48 + lane] = __float2half((v0 > 0.0f) ? v0 : (0.01f * v0));
+                if (lane < 16) {
+                    float v1 = __half2float(w_a[off + r * 48 + lane + 32]) + bv[lane + 32];
+                    w_a[off + r * 48 + lane + 32] = __float2half((v1 > 0.0f) ? v1 : (0.01f * v1));
+                }
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+    }
+
+    const half* row_a = w_a + lane * 48;
+    for (int c = 0; c < V5_OUT_DIM; ++c) {
+        float acc = s_b2[c];
+        const float* row_w = s_w2 + c * 48;
+        #pragma unroll
+        for (int k = 0; k < 48; ++k) acc = fmaf(__half2float(row_a[k]), row_w[k], acc);
+        z_out[c] = acc;
+    }
+    __syncthreads();
+}
+
+extern "C" __global__ void hash_nbsrf_v5_eval_cv_bounce_fast_kernel(
+    const float* __restrict__ q_geom_soa,
+    const float* __restrict__ q_thru_soa,
+    const int*   __restrict__ cv_pix_kind,
+    const int*   __restrict__ cv_count,
+    const float* __restrict__ params_ema,
+    const half*  __restrict__ mlp_ema_f16_t,
+    const float* __restrict__ world_box,
+    float4* __restrict__ diff_irrad_buf,
+    float4* __restrict__ spec_irrad_buf,
+    int max_q, int blind_zero, int max_levels
+) {
+    __shared__ alignas(16) half s_wt[2304];
+    __shared__ alignas(16) half s_a[256 * 48];
+    __shared__ float s_b0[48], s_b1[48], s_w2[192], s_b2[4];
+
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int idx = blockIdx.x * 256 + tid;
+    int n_act = min(*cv_count, max_q);
+
+    bool valid = (idx < n_act);
+    unsigned int pk = valid ? (unsigned int)__ldg(&cv_pix_kind[idx]) : 0U;
+    if (valid && (__ldg(&q_geom_soa[15 * max_q + idx]) < 0.5f || (pk & 0x80000000U) == 0U)) valid = false;
+
+    if (!__syncthreads_or(valid ? 1 : 0)) return;
+
+    float geom[15];
+    float g20[20];
+    float nxb = 0.0f, nyb = 0.0f, nzb = 0.0f;
+    float sf = 0.0f, wd = 0.0f;
+    float3 da = make_float3(1.0f, 1.0f, 1.0f), sa = make_float3(1.0f, 1.0f, 1.0f);
+    if (valid) {
+        #pragma unroll
+        for (int k = 0; k < 15; ++k) geom[k] = __ldg(&q_geom_soa[k * max_q + idx]);
+        sf = fminf(fmaxf(geom[13], 0.0f), 0.96f);
+        wd = 1.0f - sf;
+        nxb = fminf(fmaxf((geom[0] - world_box[0]) * world_box[3], 0.0f), 0.99999f);
+        nyb = fminf(fmaxf((geom[1] - world_box[1]) * world_box[4], 0.0f), 0.99999f);
+        nzb = fminf(fmaxf((geom[2] - world_box[2]) * world_box[5], 0.0f), 0.99999f);
+        if (!blind_zero) {
+            lookup_spatial_f4_v5(params_ema, max_levels, nxb, nyb, nzb, geom[6], geom[7], geom[8], g20);
+        }
+        unsigned int da_pk = __float_as_uint(__ldg(&q_thru_soa[3 * max_q + idx]));
+        unsigned int sa_pk = __float_as_uint(__ldg(&q_thru_soa[4 * max_q + idx]));
+        da = (da_pk != 0U) ? unpack_rgb8_v5(da_pk) : make_float3(geom[9], geom[10], geom[11]);
+        sa = (sa_pk != 0U) ? unpack_rgb8_v5(sa_pk) : make_float3(geom[9], geom[10], geom[11]);
+    }
+
+    half* my_a = s_a + wid * (32 * 48) + lane * 48;
+    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f;
+
+    bool need_diff = (valid && wd > 0.02f);
+    if (__syncthreads_or(need_diff ? 1 : 0)) {
+        if (need_diff) {
+            float gd[15];
+            #pragma unroll
+            for (int k = 0; k < 15; ++k) gd[k] = geom[k];
+            gd[9] = da.x * wd; gd[10] = da.y * wd; gd[11] = da.z * wd;
+            float xd[48];
+            pack_diff_48_v5(g20, gd, nxb, nyb, nzb, xd, blind_zero);
+            #pragma unroll
+            for (int k = 0; k < 48; ++k) my_a[k] = __float2half(xd[k]);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 48; ++k) my_a[k] = __float2half(0.0f);
+        }
+        float zd[4];
+        run_v5_head_wmma_256_lean(s_wt, s_a, s_b0, s_b1, s_w2, s_b2, params_ema + V5_HEAD_DIFF_BASE, mlp_ema_f16_t + 0 * V5_F16_PER_HEAD, tid, wid, lane, zd);
+        if (need_diff) {
+            float a0 = blind_zero ? wd : (da.x * wd), a1 = blind_zero ? wd : (da.y * wd), a2 = blind_zero ? wd : (da.z * wd);
+            r0 += softplus_v5(zd[0]) * a0;
+            r1 += softplus_v5(zd[1]) * a1;
+            r2 += softplus_v5(zd[2]) * a2;
+        }
+    }
+
+    bool need_spec = (valid && sf > 0.06f);
+    if (__syncthreads_or(need_spec ? 1 : 0)) {
+        if (need_spec) {
+            float gs[15];
+            #pragma unroll
+            for (int k = 0; k < 15; ++k) gs[k] = geom[k];
+            gs[9] = sa.x * sf; gs[10] = sa.y * sf; gs[11] = sa.z * sf;
+            float xs[48];
+            pack_spec_48_v5(g20, gs, nxb, nyb, nzb, xs, blind_zero);
+            #pragma unroll
+            for (int k = 0; k < 48; ++k) my_a[k] = __float2half(xs[k]);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 48; ++k) my_a[k] = __float2half(0.0f);
+        }
+        float zs[4];
+        run_v5_head_wmma_256_lean(s_wt, s_a, s_b0, s_b1, s_w2, s_b2, params_ema + V5_HEAD_SPEC_BASE, mlp_ema_f16_t + 1 * V5_F16_PER_HEAD, tid, wid, lane, zs);
+        if (need_spec) {
+            float s0 = blind_zero ? sf : (sa.x * sf), s1 = blind_zero ? sf : (sa.y * sf), s2 = blind_zero ? sf : (sa.z * sf);
+            r0 += softplus_v5(zs[0]) * s0;
+            r1 += softplus_v5(zs[1]) * s1;
+            r2 += softplus_v5(zs[2]) * s2;
+        }
+    }
+
+    if (valid) {
+        int dst = (int)(pk & 0x07FFFFFFU);
+        bool is_spec = ((pk & 0x40000000U) != 0U);
+        float4* dst_buf = is_spec ? spec_irrad_buf : diff_irrad_buf;
+        float4 cur = dst_buf[dst];
+        dst_buf[dst] = make_float4(
+            cur.x + __ldg(&q_thru_soa[0 * max_q + idx]) * r0,
+            cur.y + __ldg(&q_thru_soa[1 * max_q + idx]) * r1,
+            cur.z + __ldg(&q_thru_soa[2 * max_q + idx]) * r2,
+            cur.w
+        );
+    }
+}

@@ -1214,9 +1214,11 @@ impl VkCudaHybridGiEngine {
         let mut v3_eval_ms = 0.0f64;
         if cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 18 || cfg.gi_mode == 19 {
             let t_tr3 = Instant::now();
-            self.cu_ws
-                .run_online_training(&self.cu_eng, &self.cu_kernels, cam, cfg, seed)
-                .map_err(|e| format!("run_online_training(v3/v4/v5): {e:?}"))?;
+            if self.cu_ws.should_train_frame(cfg.train_every) {
+                self.cu_ws
+                    .run_online_training(&self.cu_eng, &self.cu_kernels, cam, cfg, seed)
+                    .map_err(|e| format!("run_online_training(v3/v4/v5): {e:?}"))?;
+            }
             if prof {
                 self.cu_eng.stream.synchronize().map_err(|e| format!("sync: {e:?}"))?;
                 v3_train_ms = t_tr3.elapsed().as_secs_f64() * 1000.0;
@@ -1246,36 +1248,54 @@ impl VkCudaHybridGiEngine {
         }
 
         // 2. Dedicated Soft-Sun Blocker Shadow (gi_mode == 6|7|8|9|10|11) + ReSTIR DI + Volumetric God-Rays on Hardware RT Cores!
+        let prof_sub = std::env::var_os("NLO_PROF_SUB").is_some();
         let t1 = Instant::now();
-        if cfg.gi_mode >= 6 {
+        if cfg.gi_mode >= 6 && ((cfg.fast_opts & 1) == 0 || self.cu_ws.has_sun) {
             self.cu_ws
                 .hwrt_sun_shadow_emit(&self.cu_eng, &self.cu_kernels, cfg, seed, ray_ptr)
                 .map_err(|e| format!("hwrt_sun_shadow_emit: {e:?}"))?;
+            let t_s1 = Instant::now();
             unsafe {
                 self.dispatch_hwrt(cam_push_wf(cam, w, h, 0.0, 0.0, 1, total))?;
             }
+            let d_sun_vk = t_s1.elapsed().as_secs_f64() * 1000.0;
             self.cu_ws
-                .hwrt_sun_shadow_finish(&self.cu_eng, &self.cu_kernels, ray_ptr, hit_ptr)
+                .hwrt_sun_shadow_finish(&self.cu_eng, &self.cu_kernels, ray_ptr, hit_ptr, cfg.fast_opts)
                 .map_err(|e| format!("hwrt_sun_shadow_finish: {e:?}"))?;
+            if prof_sub {
+                eprintln!("SUB_SUN_TOTAL={:.3} sun_vk={:.3} has_sun={}", t1.elapsed().as_secs_f64() * 1000.0, d_sun_vk, self.cu_ws.has_sun);
+            }
         }
+        let t_ri = Instant::now();
         self.cu_ws
             .hwrt_restir_init_emit(&self.cu_eng, &self.cu_kernels, cam, cfg, seed, ray_ptr)
             .map_err(|e| format!("hwrt_restir_init_emit: {e:?}"))?;
+        let d_ri_emit = t_ri.elapsed().as_secs_f64() * 1000.0;
+        let t_ri_vk = Instant::now();
         unsafe {
             self.dispatch_hwrt(cam_push_wf(cam, w, h, 0.0, 0.0, 2, total))?;
         }
+        let d_ri_vk = t_ri_vk.elapsed().as_secs_f64() * 1000.0;
+        let t_rs = Instant::now();
         self.cu_ws
-            .hwrt_restir_spatial_emit(&self.cu_eng, &self.cu_kernels, cam, cfg, seed, hit_ptr, ray_ptr)
+            .hwrt_restir_spatial_emit(&self.cu_eng, &self.cu_kernels, cam, cfg, seed, hit_ptr, ray_ptr, self.has_godrays)
             .map_err(|e| format!("hwrt_restir_spatial_emit: {e:?}"))?;
+        let d_rs_emit = t_rs.elapsed().as_secs_f64() * 1000.0;
+        let t_rs_vk = Instant::now();
         if cfg.use_restir || self.has_godrays {
             let sp_rays = if self.has_godrays { total * 3 } else { total };
             unsafe {
                 self.dispatch_hwrt(cam_push_wf(cam, w, h, 0.0, 0.0, 2, sp_rays))?;
             }
         }
+        let d_rs_vk = t_rs_vk.elapsed().as_secs_f64() * 1000.0;
         let restir_ms = if prof { t1.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
+        if prof_sub {
+            eprintln!("SUB_RESTIR ri_em={:.3} ri_vk={:.3} rs_em={:.3} rs_vk={:.3} godrays={}", d_ri_emit, d_ri_vk, d_rs_emit, d_rs_vk, self.has_godrays);
+        }
 
         // 3 + 4A. Finish ReSTIR + Online WMMA Training + N-BSRF Pre-Pass + Emit Adaptive GI Bounce Rays
+        let t_4a = Instant::now();
         let (nrc_train_stage_ms, dispatch_rays) = self
             .cu_ws
             .hwrt_spatial_finish_train_and_emit_spec(
@@ -1288,6 +1308,7 @@ impl VkCudaHybridGiEngine {
                 ray_ptr,
             )
             .map_err(|e| format!("hwrt_spatial_finish_train_and_emit_spec: {e:?}"))?;
+        let d_4a = t_4a.elapsed().as_secs_f64() * 1000.0;
         let nrc_train_ms = v3_train_ms + nrc_train_stage_ms;
 
         // 4B. Hardware RT Adaptive Diffuse/Specular Bounce Rays
@@ -1306,7 +1327,13 @@ impl VkCudaHybridGiEngine {
                 .cu_ws
                 .hwrt_mb3_shade_b1(&self.cu_eng, &self.cu_kernels, cfg, seed, ray_ptr, hit_ptr)
                 .map_err(|e| format!("hwrt_mb3_shade_b1: {e:?}"))?;
+            let d_mb_b1 = t_mb3.elapsed().as_secs_f64() * 1000.0;
+            let mut d_mb_b2 = 0.0;
+            let mut d_mb_b3 = 0.0;
+            let mut d_mb_sh = 0.0;
+            let mut b3_n_log = 0u32;
             if b2_n > 0 {
+                let t2 = Instant::now();
                 self.cu_ws
                     .hwrt_mb3_copy_b_rays(&self.cu_eng, &self.cu_kernels, ray_ptr, b2_n)
                     .map_err(|e| format!("hwrt_mb3_copy_b2: {e:?}"))?;
@@ -1315,8 +1342,11 @@ impl VkCudaHybridGiEngine {
                     .cu_ws
                     .hwrt_mb3_shade_bnext(&self.cu_eng, &self.cu_kernels, cfg, seed, 2, b2_n, ray_ptr, hit_ptr)
                     .map_err(|e| format!("hwrt_mb3_shade_b2: {e:?}"))?;
+                d_mb_b2 = t2.elapsed().as_secs_f64() * 1000.0;
                 sh_n = sh_n2;
+                b3_n_log = b3_n;
                 if b3_n > 0 {
+                    let t3 = Instant::now();
                     self.cu_ws
                         .hwrt_mb3_copy_b_rays(&self.cu_eng, &self.cu_kernels, ray_ptr, b3_n)
                         .map_err(|e| format!("hwrt_mb3_copy_b3: {e:?}"))?;
@@ -1325,14 +1355,17 @@ impl VkCudaHybridGiEngine {
                         .cu_ws
                         .hwrt_mb3_shade_bnext(&self.cu_eng, &self.cu_kernels, cfg, seed, 3, b3_n, ray_ptr, hit_ptr)
                         .map_err(|e| format!("hwrt_mb3_shade_b3: {e:?}"))?;
+                    d_mb_b3 = t3.elapsed().as_secs_f64() * 1000.0;
                     sh_n = sh_n3;
                 }
             }
             if sh_n > 0 {
+                let ts = Instant::now();
                 self.cu_ws
                     .hwrt_mb3_copy_sh_rays(&self.cu_eng, &self.cu_kernels, ray_ptr, sh_n)
                     .map_err(|e| format!("hwrt_mb3_copy_sh: {e:?}"))?;
                 unsafe { self.dispatch_hwrt(cam_push_wf(cam, w, h, 0.0, 0.0, 2, sh_n))?; }
+                d_mb_sh = ts.elapsed().as_secs_f64() * 1000.0;
             }
             let mb3_ms = if prof { t_mb3.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
             let (hdr, ev_fin_ms, svgf_ms, sk, tr, dsk, dtr, ssk, str_) = self
@@ -1341,6 +1374,12 @@ impl VkCudaHybridGiEngine {
                     &self.cu_eng, &self.cu_kernels, cam, cfg, seed, cv_n, sh_n, hit_ptr, rgba_ptr, readback_hdr,
                 )
                 .map_err(|e| format!("hwrt_mb3_finalize_and_composite: {e:?}"))?;
+            if prof_sub {
+                eprintln!(
+                    "SUB_FRAME gbuf={:.3} v5_tr={:.3} v5_ev={:.3} 4a={:.3} b1_vk={:.3} mb_b1={:.3}(cv={}) mb_b2={:.3}(n={}) mb_b3={:.3}(n={}) mb_sh={:.3}(n={}) ev_fin={:.3} svgf_raw={:.3} sol={:.3} taa={:.3}",
+                    gbuf_ms, v3_train_ms, v3_eval_ms, d_4a, hwrt_bounce_ms, d_mb_b1, cv_n, d_mb_b2, b2_n, d_mb_b3, b3_n_log, d_mb_sh, sh_n, ev_fin_ms, svgf_ms, self.cu_ws.last_solver_ms, self.cu_ws.last_taa_ms
+                );
+            }
             (hdr, mb3_ms + ev_fin_ms, svgf_ms, sk, tr, dsk, dtr, ssk, str_)
         } else {
             self.cu_ws
@@ -1368,7 +1407,7 @@ impl VkCudaHybridGiEngine {
             restir_ms,
             nrc_train_ms,
             nrc_eval_ms,
-            svgf_ms: if prof {
+            svgf_ms: if prof && (cfg.fast_opts & 8) == 0 {
                 (total_ms - gbuf_ms - restir_ms - nrc_train_ms - nrc_eval_ms).max(0.0)
             } else {
                 svgf_ms

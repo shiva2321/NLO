@@ -86,6 +86,8 @@ class AaaRenderConfig:
     unc_mode: int = 0
     use_hwrt: bool = False
     use_shadow_head: bool = False
+    fast_opts: int = 0
+    train_every: int = 1
 
     def as_kwargs(self) -> Dict[str, object]:
         return {
@@ -110,6 +112,8 @@ class AaaRenderConfig:
             "unc_mode": int(self.unc_mode),
             "use_hwrt": bool(self.use_hwrt),
             "use_shadow_head": bool(self.use_shadow_head),
+            "fast_opts": int(self.fast_opts),
+            "train_every": int(self.train_every),
         }
 
 

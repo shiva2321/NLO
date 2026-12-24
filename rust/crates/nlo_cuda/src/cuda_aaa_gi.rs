@@ -259,6 +259,10 @@ pub struct AaaGiConfig {
     pub unc_mode: usize,
     /// Enable Head 3 (`MLP_shad`) neural sun visibility + 0.90m Contact AO in `gi_mode == 7` (ablation toggle).
     pub use_shadow_head: bool,
+    /// `exp_040` exact speed opts bitmask: `1`=skip Stage 2S when `!has_sun`, `2`=fused SMEM `reproject_blend_nosplit`, `4`=lean `restir_spatial_emit` + drop redundant syncs, `8`=block-skip `eval_cv_bounce_fast` + honest event `svgf_ms`.
+    pub fast_opts: u32,
+    /// Online training amortization cadence (`1` = every frame, `2` = every 2nd frame after warmup `frame_idx < 2`).
+    pub train_every: usize,
 }
 
 impl Default for AaaGiConfig {
@@ -284,6 +288,8 @@ impl Default for AaaGiConfig {
             tau_unc: 0.35,
             unc_mode: 0,
             use_shadow_head: false,
+            fast_opts: 0,
+            train_every: 1,
         }
     }
 }
@@ -339,6 +345,7 @@ pub struct CudaAaaGiKernels {
     fn_hwrt_restir_init_emit: CudaFunction,
     fn_hwrt_restir_init_finish: CudaFunction,
     fn_hwrt_restir_spatial_emit: CudaFunction,
+    fn_hwrt_restir_spatial_emit_fast: CudaFunction,
     fn_hwrt_restir_spatial_finish: CudaFunction,
     fn_hwrt_gi_emit_spec: CudaFunction,
     fn_hwrt_gi_finish_spec: CudaFunction,
@@ -390,6 +397,7 @@ pub struct CudaAaaGiKernels {
     fn_v5_eval_tail: CudaFunction,
     fn_v5_backup_targets: CudaFunction,
     fn_v5_eval_cv_bounce: CudaFunction,
+    fn_v5_eval_cv_bounce_fast: CudaFunction,
     fn_v5_train_head_wmma: CudaFunction,
     fn_v5_adamw_ema: CudaFunction,
     // EXP_028: N-BSRF 6.0 (SH2-CV + Live HWRT Harvest Replay + Energy-Conserving ReBLUR, gi_mode = 18)
@@ -500,6 +508,7 @@ pub struct CudaAaaGiKernels {
     // Pre-trained Convex Spatiotemporal KPCN-WMMA (exp_031: gi_mode = 19)
     fn_kpcn_init_rand: CudaFunction,
     fn_kpcn_reproject: CudaFunction,
+    fn_kpcn_reproject_blend_nosplit: CudaFunction,
     fn_kpcn_pack_nhwc: CudaFunction,
     fn_kpcn_blend: CudaFunction,
     fn_kpcn_spatial: CudaFunction,
@@ -595,6 +604,7 @@ impl CudaAaaGiKernels {
             fn_hwrt_restir_init_emit: mod_tlas.load_function("tlas_restir_initial_emit_rays_kernel")?,
             fn_hwrt_restir_init_finish: mod_tlas.load_function("tlas_restir_initial_finish_kernel")?,
             fn_hwrt_restir_spatial_emit: mod_tlas.load_function("tlas_restir_spatial_emit_rays_kernel")?,
+            fn_hwrt_restir_spatial_emit_fast: mod_tlas.load_function("tlas_restir_spatial_emit_rays_fast_kernel")?,
             fn_hwrt_restir_spatial_finish: mod_tlas.load_function("tlas_restir_spatial_finish_kernel")?,
             fn_hwrt_gi_emit_spec: mod_tlas.load_function("tlas_gi_emit_spec_rays_kernel")?,
             fn_hwrt_gi_finish_spec: mod_tlas.load_function("tlas_gi_finish_spec_rays_kernel")?,
@@ -642,6 +652,14 @@ impl CudaAaaGiKernels {
             fn_v5_eval_tail: mod_v5.load_function("hash_nbsrf_v5_eval_tail_kernel")?,
             fn_v5_backup_targets: mod_v5.load_function("hash_nbsrf_v5_backup_targets_kernel")?,
             fn_v5_eval_cv_bounce: mod_v5.load_function("hash_nbsrf_v5_eval_cv_bounce_kernel")?,
+            fn_v5_eval_cv_bounce_fast: {
+                let f = mod_v5.load_function("hash_nbsrf_v5_eval_cv_bounce_fast_kernel")?;
+                let _ = f.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    50,
+                );
+                f
+            },
             fn_v5_train_head_wmma: mod_v5.load_function("hash_nbsrf_v5_train_head_wmma_kernel")?,
             fn_v5_adamw_ema: mod_v5.load_function("hash_nbsrf_v5_adamw_ema_step_kernel")?,
             fn_v6_gi_emit_rays: mod_tlas.load_function("tlas_v6_gi_emit_rays_kernel")?,
@@ -742,6 +760,7 @@ impl CudaAaaGiKernels {
             fn_kpn_adamw_ema: mod_kpn.load_function("kpn_adamw_ema_kernel")?,
             fn_kpcn_init_rand: mod_kpcn.load_function("kpcn_init_random_weights_kernel")?,
             fn_kpcn_reproject: mod_kpcn.load_function("kpcn_temporal_reproject_kernel")?,
+            fn_kpcn_reproject_blend_nosplit: mod_kpcn.load_function("kpcn_reproject_blend_nosplit_kernel")?,
             fn_kpcn_pack_nhwc: mod_kpcn.load_function("kpcn_pack_unshuffle_nhwc_kernel")?,
             fn_kpcn_blend: mod_kpcn.load_function("kpcn_update_state_and_blend_kernel")?,
             fn_kpcn_spatial: mod_kpcn.load_function("kpcn_convex_spatial_kernel")?,
@@ -5842,7 +5861,10 @@ impl CudaAaaGiWorkspace {
                 .arg(&w_i).arg(&h_i).arg(&use_restir_i).arg(&separate_sun_i).arg(&s1);
             b.launch(grid_pix)?;
         }
-        st.synchronize()
+        if (cfg.fast_opts & 4) == 0 {
+            st.synchronize()?;
+        }
+        Ok(())
     }
 
     /// Stage 2S-A (HW RT): Emit dedicated jittered sun soft-shadow rays (`mode = 1` ClosestHit gives blocker distance!).
@@ -5905,7 +5927,10 @@ impl CudaAaaGiWorkspace {
                 b.launch(grid_pix)?;
             }
         }
-        st.synchronize()
+        if (cfg.fast_opts & 4) == 0 {
+            st.synchronize()?;
+        }
+        Ok(())
     }
 
     /// Stage 2S-B (HW RT): Consume sun blocker hits from `shared_hit_out_ptr` -> `d_sun_vis`.
@@ -5915,6 +5940,7 @@ impl CudaAaaGiWorkspace {
         kernels: &CudaAaaGiKernels,
         shared_ray_in_ptr: u64,
         shared_hit_out_ptr: u64,
+        fast_opts: u32,
     ) -> Result<(), DriverError> {
         let st = &eng.stream;
         let total = self.width * self.height;
@@ -5953,7 +5979,10 @@ impl CudaAaaGiWorkspace {
                 .arg(&w_i).arg(&h_i).arg(&has_prev);
             bst.launch(grid_pix)?;
         }
-        st.synchronize()
+        if (fast_opts & 4) == 0 {
+            st.synchronize()?;
+        }
+        Ok(())
     }
 
     /// Stage 2B (HW RT): Consume HW RT shadow hits + temporal reuse + emit spatial + god-ray shadow rays (`3*W*H`)!
@@ -5966,6 +5995,7 @@ impl CudaAaaGiWorkspace {
         seed: u64,
         shared_hit_out_ptr: u64,
         shared_ray_in_ptr: u64,
+        has_godrays: bool,
     ) -> Result<(), DriverError> {
         let st = &eng.stream;
         let total = self.width * self.height;
@@ -6006,7 +6036,13 @@ impl CudaAaaGiWorkspace {
             bf.launch(grid_pix)?;
 
             let gi_mode_i = cfg.gi_mode as i32;
-            let mut be = st.launch_builder(&kernels.fn_hwrt_restir_spatial_emit);
+            let has_godrays_i = if has_godrays { 1i32 } else { 0i32 };
+            let use_fast_sp = (cfg.fast_opts & 4) != 0;
+            let mut be = st.launch_builder(if use_fast_sp {
+                &kernels.fn_hwrt_restir_spatial_emit_fast
+            } else {
+                &kernels.fn_hwrt_restir_spatial_emit
+            });
             be.arg(&self.d_emissives).arg(&nem_i)
                 .arg(&self.d_env)
                 .arg(&self.d_g_pos_t[cur])
@@ -6021,9 +6057,15 @@ impl CudaAaaGiWorkspace {
                 .arg(&shared_ray_in_ptr)
                 .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
                 .arg(&w_i).arg(&h_i).arg(&use_restir_i).arg(&s2).arg(&gi_mode_i);
+            if use_fast_sp {
+                be.arg(&has_godrays_i);
+            }
             be.launch(grid_pix)?;
         }
-        st.synchronize()
+        if (cfg.fast_opts & 4) == 0 {
+            st.synchronize()?;
+        }
+        Ok(())
     }
 
     /// Stage 2C + 3 + 4A (HW RT): Finish Spatial ReSTIR + God-Rays -> Online Neural Training -> Pre-Pass -> Emit GI Bounce Rays!
@@ -6060,6 +6102,9 @@ impl CudaAaaGiWorkspace {
             shared_mem_bytes: 0,
         };
 
+        let prof_sub = std::env::var_os("NLO_PROF_SUB").is_some();
+        let timing_flag = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+        let ev_sp_s = if prof_sub { Some(st.record_event(timing_flag)?) } else { None };
         unsafe {
             let mut bf = st.launch_builder(&kernels.fn_hwrt_restir_spatial_finish);
             bf.arg(&shared_hit_out_ptr)
@@ -6083,6 +6128,10 @@ impl CudaAaaGiWorkspace {
             bf.arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
                 .arg(&w_i).arg(&h_i).arg(&dual_i).arg(&gi_mode_i);
             bf.launch(grid_pix)?;
+        }
+        if let Some(es) = ev_sp_s {
+            let ee = st.record_event(timing_flag)?;
+            eprintln!("SUB_FIN_RESTIR={:.3}", es.elapsed_ms(&ee)?);
         }
 
         let train_ms = if cfg.gi_mode == 7 || cfg.gi_mode == 8 || cfg.gi_mode == 9 || cfg.gi_mode == 10 || cfg.gi_mode == 17 || cfg.gi_mode == 18 || cfg.gi_mode == 19 {
@@ -6242,8 +6291,13 @@ impl CudaAaaGiWorkspace {
                     .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
                     .arg(&w_i).arg(&h_i).arg(&max_cv_i).arg(&frame_idx_i).arg(&s_gi).arg(&gi_mode_i)
                     .arg(&use_envbrdf_i);
+                let ev_em_s = if prof_sub { Some(st.record_event(timing_flag)?) } else { None };
                 bem.launch(grid_pix)?;
+                let ev_em_e = if prof_sub { Some(st.record_event(timing_flag)?) } else { None };
                 dispatch_rays = st.clone_dtoh(&self.d_cv_count)?[0].clamp(0, max_cv_i) as u32;
+                if let (Some(es), Some(ee)) = (ev_em_s, ev_em_e) {
+                    eprintln!("SUB_EMIT_B1={:.3} dispatch_b1={}", es.elapsed_ms(&ee)?, dispatch_rays);
+                }
             } else if cfg.gi_mode == 8 {
                 st.memset_zeros(&mut self.d_cv_count)?;
                 let max_cv_i = self.max_cv_rays as i32;
@@ -6566,7 +6620,13 @@ impl CudaAaaGiWorkspace {
         let max_cv_i = self.max_cv_rays as i32;
         let blind_i = if cfg.blind_zero { 1i32 } else { 0i32 };
         let max_lvls_v3_i = cfg.max_hash_levels.clamp(1, HASH_LEVELS) as i32;
+        let prof_sub = std::env::var_os("NLO_PROF_SUB").is_some();
+        let timing_flag = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
         let t_ev = Instant::now();
+        let ev_as_s = if prof_sub { Some(st.record_event(timing_flag)?) } else { None };
+        let mut ev_as_e = None;
+        let mut ev_fc_e = None;
+        let mut ev_ec_e = None;
         unsafe {
             if n_sh > 0 {
                 let n_sh_i = n_sh as i32;
@@ -6575,6 +6635,7 @@ impl CudaAaaGiWorkspace {
                 ba.arg(&shared_hit_out_ptr).arg(&self.d_mb3_sh_rgb_cv).arg(&mut self.d_mb3_l_known).arg(&n_sh_i);
                 ba.launch(grid_sh)?;
             }
+            if prof_sub { ev_as_e = Some(st.record_event(timing_flag)?); }
             if cv_n > 0 {
                 let cv_n_i = cv_n as i32;
                 let grid_cv = LaunchConfig { grid_dim: (div_ceil(cv_n as usize, 256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
@@ -6593,8 +6654,14 @@ impl CudaAaaGiWorkspace {
                     .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
                     .arg(&use_envbrdf_i);
                 bf.launch(grid_cv)?;
+                if prof_sub { ev_fc_e = Some(st.record_event(timing_flag)?); }
                 if cfg.use_nrc {
-                    let mut bev = st.launch_builder(&kernels.fn_v5_eval_cv_bounce);
+                    let fn_ev = if (cfg.fast_opts & 8) != 0 {
+                        &kernels.fn_v5_eval_cv_bounce_fast
+                    } else {
+                        &kernels.fn_v5_eval_cv_bounce
+                    };
+                    let mut bev = st.launch_builder(fn_ev);
                     bev.arg(&self.d_q_cv_geom)
                         .arg(&self.d_q_cv_thru)
                         .arg(&self.d_cv_pix_kind)
@@ -6607,23 +6674,37 @@ impl CudaAaaGiWorkspace {
                         .arg(&max_cv_i).arg(&blind_i).arg(&max_lvls_v3_i);
                     bev.launch(grid_cv)?;
                 }
+                if prof_sub { ev_ec_e = Some(st.record_event(timing_flag)?); }
             }
+        }
+        if let (Some(es), Some(ea), Some(ef), Some(ee)) = (ev_as_s, ev_as_e, ev_fc_e, ev_ec_e) {
+            eprintln!("SUB_EVFIN accum_sh={:.3} fin_cv={:.3} eval_cv={:.3}", es.elapsed_ms(&ea)?, ea.elapsed_ms(&ef)?, ef.elapsed_ms(&ee)?);
         }
         if cfg.profile_stages { st.synchronize()?; }
         self.last_gpu_end = Some(Instant::now());
         let mut eval_ms = if cfg.profile_stages { t_ev.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
-        let (svgf_ms, extra_nrc_ms) = self.run_svgf_and_composite(
+        let ev_sg_s = if cfg.profile_stages && (cfg.fast_opts & 8) != 0 { Some(st.record_event(timing_flag)?) } else { None };
+        let (mut svgf_ms, extra_nrc_ms) = self.run_svgf_and_composite(
             eng, kernels, cam, cfg, cur, prv, has_prev, seed, ext_rgba8_dev_ptr,
         )?;
+        if let Some(es) = ev_sg_s {
+            let ee = st.record_event(timing_flag)?;
+            svgf_ms = es.elapsed_ms(&ee)? as f64;
+        }
         eval_ms += extra_nrc_ms;
         if cfg.profile_stages { st.synchronize()?; }
         self.last_gpu_end = Some(Instant::now());
         self.prev_cam = Some(*cam);
         self.prev_jitter = (jx, jy);
         self.frame_idx += 1;
+        let prof_sub = std::env::var_os("NLO_PROF_SUB").is_some();
+        let t_fin_rb = Instant::now();
         let v = st.clone_dtoh(&self.d_adaptive_stats)?;
         let ss = st.clone_dtoh(&self.d_shad_stats)?;
         let hdr = if readback_hdr { st.clone_dtoh(&self.d_out_rgb)? } else { Vec::new() };
+        if prof_sub {
+            eprintln!("SUB_READBACK={:.3}", t_fin_rb.elapsed().as_secs_f64() * 1000.0);
+        }
         Ok((hdr, eval_ms, svgf_ms, v[0], v[1], v[2], v[3], ss[0], ss[1]))
     }
 
@@ -8079,6 +8160,11 @@ impl CudaAaaGiWorkspace {
         Ok((ctrl28, h_curr))
     }
 
+    pub fn should_train_frame(&self, train_every: usize) -> bool {
+        let te = train_every.max(1);
+        te <= 1 || self.frame_idx < 2 || (self.frame_idx % te) == 0
+    }
+
     /// Pre-trained Convex Spatiotemporal KPCN-WMMA Reconstruction (`gi_mode == 19`).
     /// `unc_mode`: 0 = Full KPCN-WMMA, 1 = Null_UniformKernel_KPCN.
     fn run_kpcn_wmma_and_composite(
@@ -8129,8 +8215,52 @@ impl CudaAaaGiWorkspace {
             if cur == 0 { (&b[0], &mut a[0]) } else { (&a[0], &mut b[0]) }
         }
 
+        let prof_sub = std::env::var_os("NLO_PROF_SUB").is_some();
+        let timing_flag = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+        let fused_nosplit = (cfg.fast_opts & 2) != 0 && uniform_null_i == 1 && split_mode_i == 0;
         unsafe {
+            if fused_nosplit {
+                let ev_rb_s = if prof_sub { Some(st.record_event(timing_flag)?) } else { None };
+                let (dh_p, dh_c) = split_pair(&mut self.d_kpcn_diff_hist, cur);
+                let (sh_p, sh_c) = split_pair(&mut self.d_kpcn_spec_hist, cur);
+                let (rh_p, rh_c) = split_pair(&mut self.d_kpcn_dir_hist, cur);
+                let grid_tile = LaunchConfig {
+                    grid_dim: (div_ceil(w, 16), div_ceil(h, 16), 1),
+                    block_dim: (16, 16, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut brb = st.launch_builder(&kernels.fn_kpcn_reproject_blend_nosplit);
+                brb.arg(&self.d_diff_raw)
+                    .arg(&self.d_spec_raw)
+                    .arg(&self.d_direct_diff)
+                    .arg(&self.d_g_pos_t[cur])
+                    .arg(&self.d_g_norm_r[cur])
+                    .arg(&self.d_g_mat_id[cur])
+                    .arg(&self.d_g_motion)
+                    .arg(&self.d_spec_hit_t)
+                    .arg(dh_p).arg(sh_p).arg(rh_p)
+                    .arg(&self.d_g_pos_t[prv])
+                    .arg(&self.d_g_norm_r[prv])
+                    .arg(&self.d_g_mat_id[prv])
+                    .arg(dh_c).arg(sh_c).arg(rh_c)
+                    .arg(&mut self.d_kpcn_pack_gb)
+                    .arg(&cam.pos[0]).arg(&cam.pos[1]).arg(&cam.pos[2])
+                    .arg(&pcam.pos[0]).arg(&pcam.pos[1]).arg(&pcam.pos[2])
+                    .arg(&pfu[0]).arg(&pfu[1]).arg(&pfu[2])
+                    .arg(&pru[0]).arg(&pru[1]).arg(&pru[2])
+                    .arg(&puu[0]).arg(&puu[1]).arg(&puu[2])
+                    .arg(&pinv_w).arg(&pinv_h)
+                    .arg(&pjx).arg(&pjy)
+                    .arg(&w_i).arg(&h_i).arg(&has_prev);
+                brb.launch(grid_tile)?;
+                if let Some(es) = ev_rb_s {
+                    let ee = st.record_event(timing_flag)?;
+                    eprintln!("SUB_KPCN_REPROJ_BLEND_FUSED={:.3}", es.elapsed_ms(&ee)?);
+                }
+            } // end if fused_nosplit
+            if !fused_nosplit {
             // 1. Temporal reprojection (motion-vector diffuse/direct + virtual-hit specular parallax)
+            let ev_rp_s = if prof_sub { Some(st.record_event(timing_flag)?) } else { None };
             let mut br = st.launch_builder(&kernels.fn_kpcn_reproject);
             br.arg(&self.d_diff_raw)
                 .arg(&self.d_spec_raw)
@@ -8174,6 +8304,10 @@ impl CudaAaaGiWorkspace {
                 .arg(&split_mode_i)
                 .arg(&use_envbrdf_i);
             br.launch(grid_pix)?;
+            if let Some(es) = ev_rp_s {
+                let ee = st.record_event(timing_flag)?;
+                eprintln!("SUB_KPCN_REPROJ={:.3}", es.elapsed_ms(&ee)?);
+            }
 
             // 2. Pack pix24 + warped 16-ch hidden state into NHWC half [H2*W2, 112]
             if uniform_null_i == 0 {
@@ -8198,14 +8332,16 @@ impl CudaAaaGiWorkspace {
                     .arg(&w_i).arg(&h_i).arg(&has_prev).arg(&blind_i);
                 bp.launch(grid_h2)?;
             }
+            } // end if !fused_nosplit
         }
 
         // 3. Tensor-Core FP16 WMMA CudaGraph inference
-        if uniform_null_i == 0 {
+        if !fused_nosplit && uniform_null_i == 0 {
             self.run_kpcn_unet_forward_device(eng, kernels)?;
         }
 
         unsafe {
+            if !fused_nosplit {
             // 4. Update hidden state + learned temporal blend
             let (dh_p, dh_c) = split_pair(&mut self.d_kpcn_diff_hist, cur);
             let (sh_p, sh_c) = split_pair(&mut self.d_kpcn_spec_hist, cur);
@@ -8213,6 +8349,7 @@ impl CudaAaaGiWorkspace {
             let (_, hc_c) = split_pair(&mut self.d_kpcn_h_nhwc, cur);
             let (_, mh_c) = split_pair(&mut self.d_kpcn_meta_hist, cur);
             let _ = (dh_p, sh_p, rh_p);
+            let ev_bl_s = if prof_sub { Some(st.record_event(timing_flag)?) } else { None };
             let mut bb = st.launch_builder(&kernels.fn_kpcn_blend);
             bb.arg(&self.d_kpcn_head)
                 .arg(hc_c)
@@ -8238,6 +8375,11 @@ impl CudaAaaGiWorkspace {
                 .arg(&split_mode_i)
                 .arg(&resp_mode_i);
             bb.launch(grid_pix)?;
+            if let Some(es) = ev_bl_s {
+                let ee = st.record_event(timing_flag)?;
+                eprintln!("SUB_KPCN_BLEND={:.3}", es.elapsed_ms(&ee)?);
+            }
+            } // end !fused_nosplit
 
             // 5. Spatial filter + Composite:
             //    exp_039a Lean pure-SMEM symmetric specular (unc_mode 16..19),
@@ -8250,7 +8392,7 @@ impl CudaAaaGiWorkspace {
                 let is_lazy = cfg.unc_mode == 17;
                 let is_h9_ctrl = cfg.unc_mode == 18;
                 let timing_flag = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
-                let ev_s = if cfg.profile_stages { Some(st.record_event(timing_flag)?) } else { None };
+                let ev_s = if cfg.profile_stages || prof_sub { Some(st.record_event(timing_flag)?) } else { None };
                 let grid_tile = LaunchConfig {
                     grid_dim: (div_ceil(w, 16), div_ceil(h, 16), 1),
                     block_dim: (16, 16, 1),
@@ -8281,6 +8423,7 @@ impl CudaAaaGiWorkspace {
                     .arg(&us[0]).arg(&us[1]).arg(&us[2])
                     .arg(&jx).arg(&jy);
                 bp0.launch(grid_tile)?;
+                let ev_p0 = if prof_sub { Some(st.record_event(timing_flag)?) } else { None };
 
                 let (d_in1, d_out1) = split_pair(&mut self.d_kpcn_d_f16, 1);
                 let (s_in1, s_out1) = split_pair(&mut self.d_kpcn_s_f16, 1);
@@ -8301,6 +8444,7 @@ impl CudaAaaGiWorkspace {
                     .arg(&us[0]).arg(&us[1]).arg(&us[2])
                     .arg(&jx).arg(&jy);
                 bp1.launch(if is_lazy { grid_tile } else { grid_pix })?;
+                let ev_p1 = if prof_sub { Some(st.record_event(timing_flag)?) } else { None };
 
                 let zero_rgba: u64 = 0;
                 let fn_p2 = if is_h9_ctrl {
@@ -8332,6 +8476,9 @@ impl CudaAaaGiWorkspace {
                 bp2.launch(if is_lazy { grid_tile } else { grid_pix })?;
                 if let Some(es) = ev_s {
                     let ee = st.record_event(timing_flag)?;
+                    if let (Some(e0), Some(e1)) = (ev_p0, ev_p1) {
+                        eprintln!("SUB_SOLV p0={:.3} p1={:.3} p2={:.3}", es.elapsed_ms(&e0)?, e0.elapsed_ms(&e1)?, e1.elapsed_ms(&ee)?);
+                    }
                     self.last_solver_ms = es.elapsed_ms(&ee)? as f64;
                 }
 
@@ -10170,7 +10317,7 @@ impl CudaAaaGiWorkspace {
 
         let mut rs_f4 = vec![0.0f32; n * 4];
         let mut rs_h4 = vec![0u16; n * 4];
-        let mut zero_f4 = vec![0.0f32; n * 4];
+        let zero_f4 = vec![0.0f32; n * 4];
         let mut zero_h4 = vec![0u16; n * 4];
         for p in 0..n {
             for c in 0..3 {

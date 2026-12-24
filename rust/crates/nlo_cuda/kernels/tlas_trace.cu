@@ -7802,4 +7802,137 @@ extern "C" __global__ void tlas_v5_mb3_finalize_cv_kernel(
     }
 }
 
+// exp_040 OPT-3: Lean ReSTIR spatial emit — exact math match, skips 29.5 MB dead godray writes when !has_godrays, uses __ldg!
+extern "C" __global__ void tlas_restir_spatial_emit_rays_fast_kernel(
+    const float* __restrict__ emissives, int num_emit,
+    const float* __restrict__ env,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    const unsigned int* __restrict__ g_mat_id,
+    const float4* __restrict__ res_a_mid,
+    const float4* __restrict__ res_b_mid,
+    float4* __restrict__ res_a_out,
+    float4* __restrict__ res_b_out,
+    float4* __restrict__ shared_ray_in,
+    float cx, float cy, float cz,
+    int W, int H, int use_restir, unsigned long long seed,
+    int gi_mode, int has_godrays
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = W * H;
+    if (pix >= total) return;
+
+    shared_ray_in[pix * 2 + 1] = make_float4(0.0f, 1.0f, 0.0f, -1.0f);
+    if (has_godrays) {
+        shared_ray_in[(total + pix) * 2 + 1] = make_float4(0.0f, 1.0f, 0.0f, -1.0f);
+        shared_ray_in[(2 * total + pix) * 2 + 1] = make_float4(0.0f, 1.0f, 0.0f, -1.0f);
+    }
+
+    float4 pt = __ldg(&g_pos_t[pix]);
+    if (pt.w < 0.0f) {
+        res_a_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        res_b_out[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    unsigned long long rng;
+    pcg_init(seed, (unsigned long long)pix + 7919ULL, &rng);
+
+    f3 pos = mk3(pt.x, pt.y, pt.z);
+    float4 nr = __ldg(&g_norm_r[pix]);
+    f3 norm = mk3(nr.x, nr.y, nr.z);
+    float rough = nr.w;
+    f3 wo = norm3(sub3(mk3(cx, cy, cz), pos));
+    float4 da = __ldg(&g_diff_alb[pix]), sa = __ldg(&g_spec_alb[pix]);
+    f3 alb = mk3(da.x, da.y, da.z), spec_alb = mk3(sa.x, sa.y, sa.z);
+    float sf = sa.w;
+    unsigned int mid_full = __ldg(&g_mat_id[pix]);
+
+    float4 ca = __ldg(&res_a_mid[pix]), cb = __ldg(&res_b_mid[pix]);
+    unsigned int r_code = __float_as_uint(ca.x);
+    float r_u = ca.y, r_v = ca.z, r_W = ca.w;
+    float r_phat = cb.x, r_M = cb.y;
+    float w_sum = r_phat * r_W * r_M;
+    bool from_neighbor = (cb.w > 0.5f);
+
+    int x = pix % W, y = pix / W;
+    const bool is_new = (gi_mode == 7 || gi_mode == 9 || gi_mode == 10 || gi_mode == 11 || gi_mode == 17 || gi_mode == 18 || gi_mode == 19);
+    const float rad_sp = is_new ? 9.0f : 10.0f;
+    const float rz_max = is_new ? 0.05f : 0.06f;
+    if (use_restir == 1 || use_restir == 3) {
+        int sp_iters = is_new ? 4 : 3;
+        for (int k = 0; k < sp_iters; ++k) {
+            float ang = 6.283185307f * rng_f32(&rng);
+            float rr = rad_sp * sqrtf(rng_f32(&rng));
+            float sa_ang, ca_ang;
+            __sincosf(ang, &sa_ang, &ca_ang);
+            int qx = x + (int)llroundf(rr * ca_ang);
+            int qy = y + (int)llroundf(rr * sa_ang);
+            if (qx < 0 || qx >= W || qy < 0 || qy >= H) continue;
+            int qpix = qy * W + qx;
+            float4 pt_q = __ldg(&g_pos_t[qpix]);
+            if (pt_q.w < 0.0f || __ldg(&g_mat_id[qpix]) != mid_full) continue;
+            float4 nr_q = __ldg(&g_norm_r[qpix]);
+            if (dot3(norm, mk3(nr_q.x, nr_q.y, nr_q.z)) < 0.88f) continue;
+            if (fabsf(pt.w - pt_q.w) / fmaxf(pt.w, 0.25f) > rz_max) continue;
+
+            float4 na = __ldg(&res_a_mid[qpix]), nb = __ldg(&res_b_mid[qpix]);
+            unsigned int n_code = __float_as_uint(na.x);
+            float nW = na.w, nM = fminf(nb.y, 16.0f);
+            if (nM <= 0.0f) continue;
+            r_M += nM;
+            if (nW <= 0.0f || n_code == 0U) continue;
+            int lt = (int)(n_code >> 24), tid = (int)(n_code & 0x00FFFFFFU);
+            f3 rd_c, rs_c, wi; float dist, apdf;
+            eval_light_candidate_split(pos, norm, wo, alb, spec_alb, rough, sf, lt, tid, na.y, na.z, emissives, num_emit, env, &rd_c, &rs_c, &wi, &dist, &apdf);
+            float ph_here = lum3(add3(rd_c, rs_c));
+            float wn = ph_here * nW * nM;
+            w_sum += wn;
+            if (w_sum > 0.0f && rng_f32(&rng) * w_sum < wn) {
+                r_code = n_code; r_u = na.y; r_v = na.z; r_phat = ph_here;
+                from_neighbor = true;
+            }
+        }
+    }
+
+    float W_fin = (r_phat > 1e-8f && r_M > 0.0f) ? (w_sum / (r_phat * r_M)) : 0.0f;
+    if (W_fin > 0.0f && r_code != 0U && from_neighbor) {
+        int lt = (int)(r_code >> 24), tid = (int)(r_code & 0x00FFFFFFU);
+        f3 rd_c, rs_c, wi; float dist, apdf;
+        eval_light_candidate_split(pos, norm, wo, alb, spec_alb, rough, sf, lt, tid, r_u, r_v, emissives, num_emit, env, &rd_c, &rs_c, &wi, &dist, &apdf);
+        f3 orig = add3(pos, mul3(norm, 4e-4f));
+        float tmax = (lt == 2) ? FLT_BIG : (dist - 6e-4f);
+        if (tmax > 2e-4f) {
+            shared_ray_in[pix * 2 + 0] = make_float4(orig.x, orig.y, orig.z, 1e-4f);
+            shared_ray_in[pix * 2 + 1] = make_float4(wi.x, wi.y, wi.z, tmax);
+        }
+    }
+
+    float s0_t = -1.0f, s1_t = -1.0f;
+    if (has_godrays) {
+        float fog_t = env[7];
+        float sun_sum = env[4] + env[5] + env[6];
+        float t_max = fminf(pt.w, 28.0f);
+        if (fog_t > 1e-4f && sun_sum > 1e-4f && t_max > 0.05f) {
+            float dt = t_max * 0.5f;
+            f3 cam_o = mk3(cx, cy, cz);
+            f3 ray_d = mul3(wo, -1.0f);
+            f3 sdir = mk3(env[0], env[1], env[2]);
+            s0_t = rng_f32(&rng) * dt;
+            s1_t = (1.0f + rng_f32(&rng)) * dt;
+            f3 p0 = add3(cam_o, mul3(ray_d, s0_t));
+            f3 p1 = add3(cam_o, mul3(ray_d, s1_t));
+            shared_ray_in[(total + pix) * 2 + 0] = make_float4(p0.x, p0.y, p0.z, 1e-4f);
+            shared_ray_in[(total + pix) * 2 + 1] = make_float4(sdir.x, sdir.y, sdir.z, FLT_BIG);
+            shared_ray_in[(2 * total + pix) * 2 + 0] = make_float4(p1.x, p1.y, p1.z, 1e-4f);
+            shared_ray_in[(2 * total + pix) * 2 + 1] = make_float4(sdir.x, sdir.y, sdir.z, FLT_BIG);
+        }
+    }
+
+    res_a_out[pix] = make_float4(__uint_as_float(r_code), r_u, r_v, W_fin);
+    res_b_out[pix] = make_float4(r_phat, fminf(r_M, 20.0f), s0_t, s1_t);
+}
+
 

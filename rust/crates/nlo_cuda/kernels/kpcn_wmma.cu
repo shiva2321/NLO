@@ -2541,3 +2541,274 @@ extern "C" __global__ void kpcn_sym_spec_audit_edges_kernel(
     }
     s_out[pix] = sp;
 }
+
+// =================================================================================================
+// exp_040 OPT-2: Fused 16x16 SMEM-tiled temporal reproject + blend for NoSplitFixedEMA (u18/u19/T9/T19)
+// Eliminates 152 B/px dead intermediate writes + 144 B/px dead reads + 8x global DRAM cap_l gathers!
+// Exact mathematical parity with kpcn_temporal_reproject_kernel + kpcn_update_state_and_blend_kernel
+// when uniform_null == 1 && split_mode == 0.
+// =================================================================================================
+extern "C" __global__ void kpcn_reproject_blend_nosplit_kernel(
+    const float4* __restrict__ diff_raw,
+    const float4* __restrict__ spec_raw,
+    const float4* __restrict__ direct_raw,
+    const float4* __restrict__ g_pos_t,
+    const float4* __restrict__ g_norm_r,
+    const unsigned int* __restrict__ g_mat_id,
+    const float2* __restrict__ g_motion,
+    const float*  __restrict__ spec_hit_t,
+    const float4* __restrict__ diff_hist_prev,
+    const float4* __restrict__ spec_hist_prev,
+    const float4* __restrict__ dir_hist_prev,
+    const float4* __restrict__ g_pos_t_prev,
+    const float4* __restrict__ g_norm_r_prev,
+    const unsigned int* __restrict__ g_mat_id_prev,
+    float4* __restrict__ diff_hist_out,
+    float4* __restrict__ spec_hist_out,
+    float4* __restrict__ dir_hist_out,
+    uint4*  __restrict__ pack_gb_out,
+    float cx, float cy, float cz,
+    float pcx, float pcy, float pcz,
+    float pfx_u, float pfy_u, float pfz_u,
+    float prx_u, float pry_u, float prz_u,
+    float pux_u, float puy_u, float puz_u,
+    float prev_inv_half_w, float prev_inv_half_h,
+    float pjx, float pjy,
+    int W, int H, int has_prev
+) {
+    __shared__ float s_slum[18 * 18];
+    __shared__ unsigned int s_mid[18 * 18];
+
+    int tx = threadIdx.x, ty = threadIdx.y;
+    int bx = blockIdx.x * 16, by = blockIdx.y * 16;
+    int tid = ty * 16 + tx;
+    for (int i = tid; i < 18 * 18; i += 256) {
+        int lx = i % 18, ly = i / 18;
+        int gx = bx + lx - 1, gy = by + ly - 1;
+        float sl = -1.0f;
+        unsigned int md = 0xFFFFFFFFU;
+        if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
+            int qp = gy * W + gx;
+            if (__ldg(&g_pos_t[qp]).w >= 0.0f) {
+                md = __ldg(&g_mat_id[qp]);
+                float4 sq = __ldg(&spec_raw[qp]);
+                if (isfinite(sq.x) && isfinite(sq.y) && isfinite(sq.z)) {
+                    sl = fmaxf(kpcn_luma3(sq.x, sq.y, sq.z), 0.0f);
+                }
+            }
+        }
+        s_slum[i] = sl;
+        s_mid[i] = md;
+    }
+    __syncthreads();
+
+    int x = bx + tx, y = by + ty;
+    if (x >= W || y >= H) return;
+    int pix = y * W + x;
+
+    float4 pt = __ldg(&g_pos_t[pix]);
+    if (pt.w < 0.0f) {
+        diff_hist_out[pix] = make_float4(0, 0, 0, 0);
+        spec_hist_out[pix] = make_float4(0, 0, 0, 0);
+        dir_hist_out[pix] = make_float4(0, 0, 0, 0);
+        pack_gb_out[pix] = make_uint4(__float_as_uint(-1.0f), 0U, 0U, 0U);
+        return;
+    }
+
+    float4 cur_d = __ldg(&diff_raw[pix]);
+    float4 cur_s = __ldg(&spec_raw[pix]);
+    float4 rc = __ldg(&direct_raw[pix]);
+    if (!isfinite(cur_d.x) || !isfinite(cur_d.y) || !isfinite(cur_d.z)) cur_d = make_float4(0, 0, 0, 0);
+    if (!isfinite(cur_s.x) || !isfinite(cur_s.y) || !isfinite(cur_s.z)) cur_s = make_float4(0, 0, 0, 0);
+
+    float4 nr = __ldg(&g_norm_r[pix]);
+    float rough = nr.w;
+    unsigned int mid_c = s_mid[(ty + 1) * 18 + (tx + 1)];
+
+    if (rough >= 0.08f) {
+        float lum_s = kpcn_luma3(cur_s.x, cur_s.y, cur_s.z);
+        float ns_acc = 0.0f, ns_cnt = 0.0f;
+        #pragma unroll
+        for (int dy = 0; dy <= 2; ++dy) {
+            #pragma unroll
+            for (int dx = 0; dx <= 2; ++dx) {
+                if (dx == 1 && dy == 1) continue;
+                int si = (ty + dy) * 18 + (tx + dx);
+                float sl = s_slum[si];
+                if (sl >= 0.0f && s_mid[si] == mid_c) {
+                    ns_acc += sl;
+                    ns_cnt += 1.0f;
+                }
+            }
+        }
+        if (ns_cnt >= 2.0f) {
+            float cap_l = 16.0f * (ns_acc / ns_cnt) + 6.0f;
+            if (lum_s > cap_l) {
+                float sc = cap_l / fmaxf(lum_s, 1e-6f);
+                cur_s.x *= sc; cur_s.y *= sc; cur_s.z *= sc;
+            }
+        }
+    }
+
+    float sht = (spec_hit_t != nullptr) ? __ldg(&spec_hit_t[pix]) : -1.0f;
+    half2 rh_pk = __floats2half2_rn(rough, fminf(fmaxf(sht, -1.0f), 65000.0f));
+    pack_gb_out[pix] = make_uint4(__float_as_uint(pt.w), kpcn_pack_oct16(nr.x, nr.y, nr.z), *reinterpret_cast<unsigned int*>(&rh_pk), mid_c);
+
+    if (!has_prev) {
+        diff_hist_out[pix] = make_float4(cur_d.x, cur_d.y, cur_d.z, 1.0f);
+        spec_hist_out[pix] = make_float4(cur_s.x, cur_s.y, cur_s.z, 1.0f);
+        dir_hist_out[pix] = make_float4(fmaxf(rc.x, 0.0f), fmaxf(rc.y, 0.0f), fmaxf(rc.z, 0.0f), 1.0f);
+        return;
+    }
+
+    float2 mv = __ldg(&g_motion[pix]);
+    float fx = (float)x + mv.x;
+    float fy = (float)y + mv.y;
+    int ix0 = (int)floorf(fx), iy0 = (int)floorf(fy);
+    float wx = fx - (float)ix0, wy = fy - (float)iy0;
+    float plane_tol = fmaxf(0.055f * pt.w, 0.024f);
+
+    float wd_sum = 0.0f, ws_surf = 0.0f;
+    float3 acc_d = make_float3(0, 0, 0);
+    float3 acc_dir = make_float3(0, 0, 0);
+    float3 acc_s_surf = make_float3(0, 0, 0);
+
+    #pragma unroll
+    for (int dy = 0; dy <= 1; ++dy) {
+        int py = iy0 + dy;
+        if (py < 0 || py >= H) continue;
+        float wy_k = (dy == 0) ? (1.0f - wy) : wy;
+        #pragma unroll
+        for (int dx = 0; dx <= 1; ++dx) {
+            int px = ix0 + dx;
+            if (px < 0 || px >= W) continue;
+            float bw = ((dx == 0) ? (1.0f - wx) : wx) * wy_k;
+            if (bw < 1e-4f) continue;
+            int qp = py * W + px;
+            float4 ptq = __ldg(&g_pos_t_prev[qp]);
+            if (ptq.w < 0.0f) continue;
+            if (__ldg(&g_mat_id_prev[qp]) != mid_c) continue;
+            float4 nrq = __ldg(&g_norm_r_prev[qp]);
+            float nd = nr.x * nrq.x + nr.y * nrq.y + nr.z * nrq.z;
+            if (nd < 0.72f) continue;
+            float d_plane = fabsf((ptq.x - pt.x) * nr.x + (ptq.y - pt.y) * nr.y + (ptq.z - pt.z) * nr.z);
+            if (d_plane > plane_tol) continue;
+
+            float4 dh = __ldg(&diff_hist_prev[qp]);
+            float4 rh = __ldg(&dir_hist_prev[qp]);
+            acc_d.x += bw * dh.x; acc_d.y += bw * dh.y; acc_d.z += bw * dh.z;
+            acc_dir.x += bw * rh.x; acc_dir.y += bw * rh.y; acc_dir.z += bw * rh.z;
+            wd_sum += bw;
+
+            if (fabsf(rough - nrq.w) < 0.06f) {
+                float4 sh = __ldg(&spec_hist_prev[qp]);
+                acc_s_surf.x += bw * sh.x; acc_s_surf.y += bw * sh.y; acc_s_surf.z += bw * sh.z;
+                ws_surf += bw;
+            }
+        }
+    }
+
+    float3 dp = make_float3(0, 0, 0), rp = make_float3(0, 0, 0);
+    float dpw = 0.0f;
+    if (wd_sum > 1e-4f) {
+        float inv = 1.0f / wd_sum;
+        dp = make_float3(acc_d.x * inv, acc_d.y * inv, acc_d.z * inv);
+        rp = make_float3(acc_dir.x * inv, acc_dir.y * inv, acc_dir.z * inv);
+        dpw = fminf(wd_sum, 1.0f);
+    }
+
+    float3 acc_s = acc_s_surf;
+    float ws_sum = ws_surf;
+    if (rough < 0.32f && sht > 0.02f) {
+        float vx = pt.x - cx, vy = pt.y - cy, vz = pt.z - cz;
+        float inv_v = rsqrtf(fmaxf(vx * vx + vy * vy + vz * vz, 1e-12f));
+        float dxv = vx * inv_v, dyv = vy * inv_v, dzv = vz * inv_v;
+        float dvn = dxv * nr.x + dyv * nr.y + dzv * nr.z;
+        float vp_x = pt.x + (dxv - 2.0f * dvn * nr.x) * sht;
+        float vp_y = pt.y + (dyv - 2.0f * dvn * nr.y) * sht;
+        float vp_z = pt.z + (dzv - 2.0f * dvn * nr.z) * sht;
+        float qpx = vp_x - pcx, qpy = vp_y - pcy, qpz = vp_z - pcz;
+        float z_cam = qpx * pfx_u + qpy * pfy_u + qpz * pfz_u;
+        if (z_cam > 0.05f) {
+            float sx_n = (qpx * prx_u + qpy * pry_u + qpz * prz_u) / (z_cam * prev_inv_half_w);
+            float sy_n = (qpx * pux_u + qpy * puy_u + qpz * puz_u) / (z_cam * prev_inv_half_h);
+            float u = (sx_n * 0.5f + 0.5f) * (float)W - 0.5f + pjx;
+            float v = (0.5f - sy_n * 0.5f) * (float)H - 0.5f + pjy;
+            int px0 = (int)floorf(u), py0 = (int)floorf(v);
+            float fux = u - (float)px0, fvy = v - (float)py0;
+            float3 acc_pv = make_float3(0, 0, 0);
+            float w_pv = 0.0f;
+            #pragma unroll
+            for (int dy = 0; dy <= 1; ++dy) {
+                int py = py0 + dy;
+                if (py < 0 || py >= H) continue;
+                float wy_k = (dy == 0) ? (1.0f - fvy) : fvy;
+                #pragma unroll
+                for (int dx = 0; dx <= 1; ++dx) {
+                    int px = px0 + dx;
+                    if (px < 0 || px >= W) continue;
+                    float bw = ((dx == 0) ? (1.0f - fux) : fux) * wy_k;
+                    if (bw < 1e-4f) continue;
+                    int qp = py * W + px;
+                    float4 ptq = __ldg(&g_pos_t_prev[qp]);
+                    if (ptq.w < 0.0f || __ldg(&g_mat_id_prev[qp]) != mid_c) continue;
+                    float4 nrq = __ldg(&g_norm_r_prev[qp]);
+                    if (nr.x * nrq.x + nr.y * nrq.y + nr.z * nrq.z < 0.85f) continue;
+                    if (fabsf(rough - nrq.w) > 0.055f) continue;
+                    float4 sh = __ldg(&spec_hist_prev[qp]);
+                    acc_pv.x += bw * sh.x; acc_pv.y += bw * sh.y; acc_pv.z += bw * sh.z;
+                    w_pv += bw;
+                }
+            }
+            if (w_pv > 0.25f) {
+                float blend_pv = (rough < 0.14f) ? 1.0f : (1.0f - (rough - 0.14f) / 0.18f);
+                if (ws_surf > 1e-4f && blend_pv < 1.0f) {
+                    float is = 1.0f / ws_surf, ip = 1.0f / w_pv;
+                    acc_s.x = (1.0f - blend_pv) * (acc_s_surf.x * is) + blend_pv * (acc_pv.x * ip);
+                    acc_s.y = (1.0f - blend_pv) * (acc_s_surf.y * is) + blend_pv * (acc_pv.y * ip);
+                    acc_s.z = (1.0f - blend_pv) * (acc_s_surf.z * is) + blend_pv * (acc_pv.z * ip);
+                    ws_sum = (1.0f - blend_pv) * fminf(ws_surf, 1.0f) + blend_pv * fminf(w_pv, 1.0f);
+                } else {
+                    float ip = 1.0f / w_pv;
+                    acc_s = make_float3(acc_pv.x * ip, acc_pv.y * ip, acc_pv.z * ip);
+                    ws_sum = fminf(w_pv, 1.0f);
+                }
+            }
+        }
+    }
+
+    float3 sp = make_float3(0, 0, 0);
+    float spw = 0.0f;
+    if (ws_sum > 1e-4f) {
+        if (ws_sum == ws_surf) {
+            float inv = 1.0f / ws_surf;
+            sp = make_float3(acc_s.x * inv, acc_s.y * inv, acc_s.z * inv);
+        } else {
+            sp = acc_s;
+        }
+        spw = fminf(ws_sum, 1.0f);
+    }
+
+    float alpha_d = (dpw < 0.05f) ? 1.0f : 0.15f;
+    float alpha_r = (dpw < 0.05f) ? 1.0f : 0.20f;
+    float alpha_s = (spw < 0.05f) ? 1.0f : 0.25f;
+
+    diff_hist_out[pix] = make_float4(
+        (1.0f - alpha_d) * dp.x + alpha_d * cur_d.x,
+        (1.0f - alpha_d) * dp.y + alpha_d * cur_d.y,
+        (1.0f - alpha_d) * dp.z + alpha_d * cur_d.z,
+        1.0f
+    );
+    spec_hist_out[pix] = make_float4(
+        (1.0f - alpha_s) * sp.x + alpha_s * cur_s.x,
+        (1.0f - alpha_s) * sp.y + alpha_s * cur_s.y,
+        (1.0f - alpha_s) * sp.z + alpha_s * cur_s.z,
+        1.0f
+    );
+    dir_hist_out[pix] = make_float4(
+        fmaxf((1.0f - alpha_r) * rp.x + alpha_r * rc.x, 0.0f),
+        fmaxf((1.0f - alpha_r) * rp.y + alpha_r * rc.y, 0.0f),
+        fmaxf((1.0f - alpha_r) * rp.z + alpha_r * rc.z, 0.0f),
+        1.0f
+    );
+}
