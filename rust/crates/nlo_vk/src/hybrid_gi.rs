@@ -1195,6 +1195,10 @@ impl VkCudaHybridGiEngine {
         };
 
         let t_total = Instant::now();
+        let target_alpha_min = if (cfg.fast_opts & 1024) != 0 { 0.001f32 } else { 0.012f32 };
+        self.cu_ws
+            .set_ggx_alpha_min(&self.cu_eng, &self.cu_kernels, target_alpha_min)
+            .map_err(|e| format!("set_ggx_alpha_min: {e:?}"))?;
 
         // 1. Hardware RT Primary Rays -> CUDA PBR G-Buffer Shade
         let t0 = Instant::now();

@@ -607,9 +607,21 @@ __device__ f3 eval_volumetric_sun_shafts(
 
 // ---- Split Diffuse + GGX Specular BSDF ----
 
+// Runtime-selectable GGX roughness^2 floor (exp_041b):
+// default 0.012f (legacy frosted rough >= 0.1095) preserves exp_041 parity;
+// fast_opts & 1024 (or explicit set_ggx_alpha_min) sets 0.001f (true mirror rough >= 0.0316).
+__device__ float g_ggx_alpha_min = 0.012f;
+
+extern "C" __global__ void tlas_set_ggx_alpha_min_kernel(float val) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        g_ggx_alpha_min = val;
+    }
+}
+
 __inline__ __device__ float ggx_d_f(float ndoth, float alpha2) {
-    float d = ndoth * ndoth * (alpha2 - 1.0f) + 1.0f;
-    return alpha2 / fmaxf(3.14159265f * d * d, 1e-8f);
+    float sin2 = fmaxf(1.0f - ndoth * ndoth, 0.0f);
+    float d = sin2 + ndoth * ndoth * alpha2;
+    return alpha2 / fmaxf(3.14159265f * d * d, 1e-18f);
 }
 __inline__ __device__ float ggx_g1_f(float ndotv, float alpha2) {
     float s = sqrtf(fmaxf(alpha2 + (1.0f - alpha2) * ndotv * ndotv, 1e-8f));
@@ -640,7 +652,7 @@ __device__ void eval_bsdf_split(
         float ndoth = fmaxf(dot3(n, h), 0.0f);
         float wodoth = fmaxf(dot3(wo, h), 1e-4f);
         float widoth = fmaxf(dot3(wi, h), 0.0f);
-        float alpha = fminf(fmaxf(rough * rough, 0.012f), 1.0f);
+        float alpha = fminf(fmaxf(rough * rough, __ldg(&g_ggx_alpha_min)), 1.0f);
         float alpha2 = alpha * alpha;
         float dv = ggx_d_f(ndoth, alpha2);
         float gv = ggx_g1_f(ndotwo, alpha2) * ggx_g1_f(ndotwi, alpha2);
@@ -675,9 +687,9 @@ __device__ bool sample_bsdf_full_split(
     sincosf(6.283185307f * u2, &sp, &cp);
     f3 wi;
     if (u0 < spec_frac) {
-        float alpha = fminf(fmaxf(rough * rough, 0.012f), 1.0f);
+        float alpha = fminf(fmaxf(rough * rough, __ldg(&g_ggx_alpha_min)), 1.0f);
         float alpha2 = alpha * alpha;
-        float cos2 = (1.0f - u1) / fmaxf(1.0f + (alpha2 - 1.0f) * u1, 1e-6f);
+        float cos2 = (1.0f - u1) / fmaxf((1.0f - u1) + alpha2 * u1, 1e-18f);
         float cos_t = sqrtf(fmaxf(cos2, 0.0f));
         float sin_t = sqrtf(fmaxf(1.0f - cos2, 0.0f));
         f3 h = norm3(add3(add3(mul3(tx, sin_t * cp), mul3(bx, sin_t * sp)), mul3(n, cos_t)));
@@ -718,9 +730,9 @@ __device__ bool sample_bsdf_dual_weights(
     sincosf(6.283185307f * u2, &sp, &cp);
     f3 wi;
     if (u0 < spec_frac) {
-        float alpha = fminf(fmaxf(rough * rough, 0.012f), 1.0f);
+        float alpha = fminf(fmaxf(rough * rough, __ldg(&g_ggx_alpha_min)), 1.0f);
         float alpha2 = alpha * alpha;
-        float cos2 = (1.0f - u1) / fmaxf(1.0f + (alpha2 - 1.0f) * u1, 1e-6f);
+        float cos2 = (1.0f - u1) / fmaxf((1.0f - u1) + alpha2 * u1, 1e-18f);
         float cos_t = sqrtf(fmaxf(cos2, 0.0f));
         float sin_t = sqrtf(fmaxf(1.0f - cos2, 0.0f));
         f3 h = norm3(add3(add3(mul3(tx, sin_t * cp), mul3(bx, sin_t * sp)), mul3(n, cos_t)));
@@ -752,9 +764,9 @@ __device__ bool sample_ggx_spec_only(
     float u1 = rng_f32(rng), u2 = rng_f32(rng);
     float sp, cp;
     sincosf(6.283185307f * u2, &sp, &cp);
-    float alpha = fminf(fmaxf(rough * rough, 0.012f), 1.0f);
+    float alpha = fminf(fmaxf(rough * rough, __ldg(&g_ggx_alpha_min)), 1.0f);
     float alpha2 = alpha * alpha;
-    float cos2 = (1.0f - u1) / fmaxf(1.0f + (alpha2 - 1.0f) * u1, 1e-6f);
+    float cos2 = (1.0f - u1) / fmaxf((1.0f - u1) + alpha2 * u1, 1e-18f);
     float cos_t = sqrtf(fmaxf(cos2, 0.0f));
     float sin_t = sqrtf(fmaxf(1.0f - cos2, 0.0f));
     f3 h = norm3(add3(add3(mul3(tx, sin_t * cp), mul3(bx, sin_t * sp)), mul3(n, cos_t)));
@@ -1291,7 +1303,7 @@ extern "C" __global__ void tlas_restir_spatial_kernel(
                 f3 h = norm3(add3(wo, wi));
                 float ndoth = fmaxf(dot3(norm, h), 0.0f);
                 float wodoth = fmaxf(dot3(wo, h), 1e-4f);
-                float alpha = fminf(fmaxf(rough * rough, 0.012f), 1.0f);
+                float alpha = fminf(fmaxf(rough * rough, __ldg(&g_ggx_alpha_min)), 1.0f);
                 float pdf_sp = (ggx_d_f(ndoth, alpha * alpha) * ndoth) / fmaxf(4.0f * wodoth, 1e-6f);
                 w_mis_s = (p_mix * p_mix) / fmaxf(p_mix * p_mix + pdf_sp * pdf_sp, 1e-12f);
             }
@@ -1324,7 +1336,7 @@ extern "C" __global__ void tlas_restir_spatial_kernel(
                 f3 h = norm3(add3(wo, wi_s));
                 float ndoth = fmaxf(dot3(norm, h), 0.0f);
                 float wodoth = fmaxf(dot3(wo, h), 1e-4f);
-                float alpha = fminf(fmaxf(rough * rough, 0.012f), 1.0f);
+                float alpha = fminf(fmaxf(rough * rough, __ldg(&g_ggx_alpha_min)), 1.0f);
                 float pdf_sp = (ggx_d_f(ndoth, alpha * alpha) * ndoth) / fmaxf(4.0f * wodoth, 1e-6f);
                 w_mis_s = (ap_s * ap_s) / fmaxf(ap_s * ap_s + pdf_sp * pdf_sp, 1e-12f);
             }
@@ -2813,7 +2825,7 @@ extern "C" __global__ void tlas_restir_spatial_finish_kernel(
                 f3 h = norm3(add3(wo, wi));
                 float ndoth = fmaxf(dot3(norm, h), 0.0f);
                 float wodoth = fmaxf(dot3(wo, h), 1e-4f);
-                float alpha = fminf(fmaxf(rough * rough, 0.012f), 1.0f);
+                float alpha = fminf(fmaxf(rough * rough, __ldg(&g_ggx_alpha_min)), 1.0f);
                 float pdf_sp = (ggx_d_f(ndoth, alpha * alpha) * ndoth) / fmaxf(4.0f * wodoth, 1e-6f);
                 w_mis_s = (p_mix * p_mix) / fmaxf(p_mix * p_mix + pdf_sp * pdf_sp, 1e-12f);
             }
@@ -2846,7 +2858,7 @@ extern "C" __global__ void tlas_restir_spatial_finish_kernel(
                 f3 h = norm3(add3(wo, wi_s));
                 float ndoth = fmaxf(dot3(norm, h), 0.0f);
                 float wodoth = fmaxf(dot3(wo, h), 1e-4f);
-                float alpha = fminf(fmaxf(rough * rough, 0.012f), 1.0f);
+                float alpha = fminf(fmaxf(rough * rough, __ldg(&g_ggx_alpha_min)), 1.0f);
                 float pdf_sp = (ggx_d_f(ndoth, alpha * alpha) * ndoth) / fmaxf(4.0f * wodoth, 1e-6f);
                 w_mis_s = (ap_s * ap_s) / fmaxf(ap_s * ap_s + pdf_sp * pdf_sp, 1e-12f);
             }
@@ -8146,7 +8158,8 @@ extern "C" __global__ void tlas_psr_emit_kernel(
     if (pt.w < 0.0f) return;
     float4 nr = __ldg(&g_norm_r[pix]);
     float4 sa = __ldg(&g_spec_alb[pix]);
-    if (nr.w >= 0.08f || sa.w <= 0.25f) return;
+    // True mirrors only (avoids hijacking textured dielectrics like oak_floor or brushed brass).
+    if (nr.w >= 0.05f || sa.w <= 0.75f) return;
 
     f3 pos = mk3(pt.x, pt.y, pt.z);
     f3 n = mk3(nr.x, nr.y, nr.z);
@@ -8238,7 +8251,7 @@ extern "C" __global__ void tlas_psr_shade_kernel(
         return;
     }
 
-    if (bounce_id == 1 && mat.rough < 0.08f && mat.spec_frac > 0.25f) {
+    if (bounce_id == 1 && mat.rough < 0.05f && mat.spec_frac > 0.75f) {
         f3 wo = mul3(rd, -1.0f);
         float ndotwo = fmaxf(dot3(n, wo), 1e-4f);
         f3 r_next = norm3(sub3(mul3(n, 2.0f * ndotwo), wo));

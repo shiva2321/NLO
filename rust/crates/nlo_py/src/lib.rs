@@ -2539,6 +2539,28 @@ impl RustAaaGiEngine {
         Ok((a_in, a_aux, a_wf, a_swf, a_wh2, a_gt))
     }
 
+    /// exp_041b: Set GGX alpha_min floor in `tlas_trace.cu` (0.012 legacy frosted, 0.001 true mirror).
+    pub fn set_ggx_alpha_min(&mut self, val: f32) -> PyResult<()> {
+        #[cfg(windows)]
+        if let Some(ws) = self.ws.as_mut() {
+            return ws
+                .set_ggx_alpha_min(&self.eng, &self.kernels, val)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")));
+        } else if let Some(hw) = self.hwrt.as_mut() {
+            return hw
+                .cu_ws
+                .set_ggx_alpha_min(&hw.cu_eng, &hw.cu_kernels, val)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")));
+        }
+        #[cfg(not(windows))]
+        if let Some(ws) = self.ws.as_mut() {
+            return ws
+                .set_ggx_alpha_min(&self.eng, &self.kernels, val)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")));
+        }
+        Err(PyRuntimeError::new_err("No AAA workspace"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (cam_pos, look_at, up=[0.0, 1.0, 0.0], fov_deg=55.0, spp=16, max_bounces=8, use_alias_table=true, seed=1))]
     pub fn render_pure_mc<'py>(

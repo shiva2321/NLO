@@ -399,6 +399,7 @@ pub struct CudaAaaGiKernels {
     fn_collect_train_v5_bd: CudaFunction,
     fn_psr_emit: CudaFunction,
     fn_psr_shade: CudaFunction,
+    fn_set_ggx_alpha_min: CudaFunction,
     fn_v5_gi_emit_rays: CudaFunction,
     fn_v5_gi_shade_hits: CudaFunction,
     fn_copy_ray_pair: CudaFunction,
@@ -660,6 +661,7 @@ impl CudaAaaGiKernels {
             fn_collect_train_v5_bd: mod_tlas.load_function("tlas_collect_v5_train_bd_kernel")?,
             fn_psr_emit: mod_tlas.load_function("tlas_psr_emit_kernel")?,
             fn_psr_shade: mod_tlas.load_function("tlas_psr_shade_kernel")?,
+            fn_set_ggx_alpha_min: mod_tlas.load_function("tlas_set_ggx_alpha_min_kernel")?,
             fn_v5_gi_emit_rays: mod_tlas.load_function("tlas_v5_gi_emit_rays_kernel")?,
             fn_v5_gi_shade_hits: mod_tlas.load_function("tlas_v5_gi_shade_hits_kernel")?,
             fn_copy_ray_pair: mod_tlas.load_function("tlas_copy_ray_pair_kernel")?,
@@ -1214,6 +1216,7 @@ pub struct CudaAaaGiWorkspace {
     pub frame_idx: usize,
     pub adam_step: usize,
     pub has_sun: bool,
+    cur_ggx_alpha_min: f32,
 
     // TLAS / BLAS / PBR Texture Atlas
     d_tlas_nodes: CudaSlice<f32>,
@@ -1899,6 +1902,7 @@ impl CudaAaaGiWorkspace {
             frame_idx: 0,
             adam_step: 0,
             has_sun,
+            cur_ggx_alpha_min: -1.0,
 
             d_tlas_nodes: upload_nonempty(&packed.tlas_nodes_f32)?,
             d_tlas_instances: upload_nonempty(&packed.tlas_instances_f32)?,
@@ -4098,6 +4102,8 @@ impl CudaAaaGiWorkspace {
         };
 
         let prof = cfg.profile_stages;
+        let target_alpha_min = if (cfg.fast_opts & 1024) != 0 { 0.001f32 } else { 0.012f32 };
+        self.set_ggx_alpha_min(eng, kernels, target_alpha_min)?;
         let t_total_start = Instant::now();
 
         // 1. G-Buffer (TLAS/BLAS + PBR Texture Atlas + Exact Dynamic Motion Vectors)
@@ -6551,6 +6557,31 @@ impl CudaAaaGiWorkspace {
         }
         st.synchronize()?;
         Ok((train_ms, dispatch_rays))
+    }
+
+    /// exp_041b: Update `g_ggx_alpha_min` in `tlas_trace.cu` (cached so steady-state frames launch 0 kernels).
+    pub fn set_ggx_alpha_min(
+        &mut self,
+        eng: &CudaEngine,
+        kernels: &CudaAaaGiKernels,
+        val: f32,
+    ) -> Result<(), DriverError> {
+        let clamped = val.clamp(1e-5, 0.25);
+        if (self.cur_ggx_alpha_min - clamped).abs() <= 1e-7 {
+            return Ok(());
+        }
+        let cfg1 = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (1, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut b = eng.stream.launch_builder(&kernels.fn_set_ggx_alpha_min);
+            b.arg(&clamped);
+            b.launch(cfg1)?;
+        }
+        self.cur_ggx_alpha_min = clamped;
+        Ok(())
     }
 
     /// exp_041: Emit primary mirror PSR rays (`rough < 0.08 && spec_frac > 0.25`) into `shared_ray_in`.
