@@ -1899,6 +1899,7 @@ impl RustAaaGiEngine {
         d.set_item("total_ms", res.total_ms)?;
         d.set_item("gpu_only_ms", res.gpu_only_ms)?;
         d.set_item("solver_ms", res.solver_ms)?;
+        d.set_item("nedo_did_train", res.nedo_did_train)?;
         d.set_item("glossy_rays_skipped", res.glossy_rays_skipped)?;
         d.set_item("glossy_rays_traced", res.glossy_rays_traced)?;
         d.set_item("diffuse_rays_skipped", res.diffuse_rays_skipped)?;
@@ -1924,6 +1925,10 @@ impl RustAaaGiEngine {
         let cfg = nlo_cuda::cuda_aaa_gi::NedoConfig {
             node_mode,
             cap_mode,
+            lobe_mode: 0,
+            cap_d: cap_mode,
+            cap_s: cap_mode,
+            train_every: 1,
             n_tiles,
             lr,
             eps,
@@ -1959,6 +1964,79 @@ impl RustAaaGiEngine {
             {
                 let hw = self.hwrt.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
                 hw.nedo_audit_invariants(cap_mode, node_mode, use_rbar, seed)
+                    .map_err(PyRuntimeError::new_err)?
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(PyRuntimeError::new_err("No AAA workspace"));
+            }
+        };
+        let d = PyDict::new(py);
+        d.set_item("sym_err", res.0)?;
+        d.set_item("max_prin_viol", res.1)?;
+        d.set_item("cons_err", res.2)?;
+        d.set_item("init_parity_err", res.3)?;
+        d.set_item("max_rel_fd", res.4)?;
+        Ok(d)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (lobe_mode=1, cap_d=2, cap_s=0, train_every=4, n_tiles=4, lr=0.03, eps=0.05, wd_edge=1e-4, max_grad_norm=5.0, seed=42))]
+    pub fn configure_nedo38(
+        &mut self,
+        lobe_mode: i32,
+        cap_d: i32,
+        cap_s: i32,
+        train_every: usize,
+        n_tiles: usize,
+        lr: f32,
+        eps: f32,
+        wd_edge: f32,
+        max_grad_norm: f32,
+        seed: u64,
+    ) -> PyResult<()> {
+        let cfg = nlo_cuda::cuda_aaa_gi::NedoConfig {
+            node_mode: 2,
+            cap_mode: cap_s,
+            lobe_mode,
+            cap_d,
+            cap_s,
+            train_every,
+            n_tiles,
+            lr,
+            eps,
+            wd_edge,
+            max_grad_norm,
+        };
+        if let Some(ws) = self.ws.as_mut() {
+            ws.configure_nedo(&self.eng, &self.kernels, cfg, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
+        }
+        #[cfg(windows)]
+        if let Some(hw) = self.hwrt.as_mut() {
+            hw.configure_nedo(cfg, seed)
+                .map_err(PyRuntimeError::new_err)?;
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (cap_d=2, cap_s=0, spec_only=false, seed=38))]
+    pub fn nedo38_audit_invariants<'py>(
+        &mut self,
+        py: Python<'py>,
+        cap_d: i32,
+        cap_s: i32,
+        spec_only: bool,
+        seed: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let res = if let Some(ws) = self.ws.as_mut() {
+            ws.nedo38_audit_invariants(&self.eng, &self.kernels, cap_d, cap_s, spec_only, seed)
+                .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?
+        } else {
+            #[cfg(windows)]
+            {
+                let hw = self.hwrt.as_mut().ok_or_else(|| PyRuntimeError::new_err("No AAA workspace"))?;
+                hw.nedo38_audit_invariants(cap_d, cap_s, spec_only, seed)
                     .map_err(PyRuntimeError::new_err)?
             }
             #[cfg(not(windows))]

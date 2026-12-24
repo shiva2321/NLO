@@ -88,16 +88,17 @@ __device__ __forceinline__ float nedo_dasinhf(float x) {
 }
 
 __device__ __forceinline__ float3 nedo_unpack_oct16(unsigned int p) {
-    half2 h = *reinterpret_cast<const half2*>(&p);
-    float2 f = __half22float2(h);
-    float x = f.x, y = f.y, z = 1.0f - fabsf(x) - fabsf(y);
-    if (z < 0.0f) {
-        float ox = x;
-        x = (1.0f - fabsf(y)) * (ox >= 0.0f ? 1.0f : -1.0f);
-        y = (1.0f - fabsf(ox)) * (y >= 0.0f ? 1.0f : -1.0f);
+    // Exact match to kpcn_pack_oct16 / kpcn_unpack_oct16 (uint16 SNORM, NOT FP16 half2!)
+    float ox = ((float)(p & 0xFFFFU) - 32768.0f) * (1.0f / 32767.0f);
+    float oy = ((float)(p >> 16) - 32768.0f) * (1.0f / 32767.0f);
+    float oz = 1.0f - fabsf(ox) - fabsf(oy);
+    if (oz < 0.0f) {
+        float tx = (1.0f - fabsf(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
+        float ty = (1.0f - fabsf(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
+        ox = tx; oy = ty;
     }
-    float il = rsqrtf(fmaxf(x * x + y * y + z * z, 1e-12f));
-    return make_float3(x * il, y * il, z * il);
+    float il = rsqrtf(fmaxf(ox * ox + oy * oy + oz * oz, 1e-12f));
+    return make_float3(ox * il, oy * il, oz * il);
 }
 
 __device__ __forceinline__ float3 nedo_reconstruct_rel_pos(
@@ -106,13 +107,14 @@ __device__ __forceinline__ float3 nedo_reconstruct_rel_pos(
     float rx, float ry, float rz,
     float ux, float uy, float uz
 ) {
-    float px = (((float)x + 0.5f - jx) / (float)W) * 2.0f - 1.0f;
-    float py = 1.0f - (((float)y + 0.5f - jy) / (float)H) * 2.0f;
+    // Exact match to kpcn_reconstruct_rel_pos (+jx, +jy!)
+    float px = (((float)x + 0.5f + jx) / (float)W) * 2.0f - 1.0f;
+    float py = 1.0f - (((float)y + 0.5f + jy) / (float)H) * 2.0f;
     float dx = fx + px * rx + py * ux;
     float dy = fy + px * ry + py * uy;
     float dz = fz + px * rz + py * uz;
-    float il = rsqrtf(fmaxf(dx * dx + dy * dy + dz * dz, 1e-12f));
-    return make_float3(dx * il * t, dy * il * t, dz * il * t);
+    float il = rsqrtf(fmaxf(dx * dx + dy * dy + dz * dz, 1e-12f)) * t;
+    return make_float3(dx * il, dy * il, dz * il);
 }
 
 __device__ __forceinline__ unsigned int nedo_lin_to_srgb_u8(float x) {
@@ -1830,8 +1832,8 @@ struct NedoHalf4 {
 
 __device__ __forceinline__ NedoHalf4 nedo_f3_to_h4(float x, float y, float z) {
     NedoHalf4 o;
-    o.xy = __floats2half2_rn(x, y);
-    o.zw = __floats2half2_rn(z, 0.0f);
+    o.xy = __floats2half2_rn(fminf(fmaxf(x, -60000.0f), 60000.0f), fminf(fmaxf(y, -60000.0f), 60000.0f));
+    o.zw = __floats2half2_rn(fminf(fmaxf(z, -60000.0f), 60000.0f), 1.0f);
     return o;
 }
 
@@ -2544,9 +2546,9 @@ __device__ __forceinline__ void nedo_fused_k_impl(
         return;
     }
     int x = pix % W, y = pix / W;
-    float4 m4 = __ldg(&meta_prev_w[pix]);
+    float4 m4 = !FROZEN ? __ldg(&meta_prev_w[pix]) : make_float4(0,0,0,0);
     float2 mp = make_float2(m4.z, m4.w);
-    float2 vp = __half22float2(__ldg(&var_hist_prev[pix]));
+    float2 vp = !FROZEN ? __half22float2(__ldg(&var_hist_prev[pix])) : make_float2(0,0);
     const half* hp = h_in + (size_t)pix * HD;
     float gamma = (cap_mode == 1) ? 0.5f : 0.125f;
     float sp_d = (cap_mode == 1 && s_d_sum) ? __half2float(__ldg(&s_d_sum[pix])) : 0.0f;
@@ -2715,9 +2717,9 @@ __device__ __forceinline__ void nedo_fast_sum_s_impl(
         return;
     }
     int x = pix % W, y = pix / W;
-    float4 m4 = __ldg(&meta_prev_w[pix]);
+    float4 m4 = !FROZEN ? __ldg(&meta_prev_w[pix]) : make_float4(0,0,0,0);
     float2 mp = make_float2(m4.z, m4.w);
-    float2 vp = __half22float2(__ldg(&var_hist_prev[pix]));
+    float2 vp = !FROZEN ? __half22float2(__ldg(&var_hist_prev[pix])) : make_float2(0,0);
     const half* hp = h_in + (size_t)pix * HD;
     float tp = __uint_as_float(gbp.x);
     float3 np = nedo_unpack_oct16(gbp.y);
@@ -2917,5 +2919,1664 @@ extern "C" __global__ void nedo_fast_bwd_node_kernel(
         nedo_bwd_node_fast_impl<24, 24, 8>(params, t_gb, t_x, t_z0, t_a0, t_z1, t_a1, t_gh, g_params, n_tiles);
     } else {
         nedo_bwd_node_fast_impl<32, 32, 16>(params, t_gb, t_x, t_z0, t_a0, t_z1, t_a1, t_gh, g_params, n_tiles);
+    }
+}
+
+
+// ====================================================================================================
+// 5. exp_038_lobe_split_nedo_spec: Lazy-Symmetric Sinkhorn-1 (cap_mode=2) + Lobe-Split H9-D / NeDO-S
+//    cap_mode 0: fixed8  (c_pq <= 1/8, gamma=0.125, mpq=1)
+//    cap_mode 1: symnorm (gamma=0.5, mpq=max(1, Sp, Sq))
+//    cap_mode 2: lazy_sym (gamma=1.0, mpq=1 + max(Sp, Sq)) -> exact H9 match on flat walls/flutes at dz=0!
+//    lobe_mode 0: Full symmetric NeDO flux on D, S, R (cap_d on D/R, cap_s on S)
+//    lobe_mode 1: Exact H9 row-normalized D/R inline + symmetric NeDO flux on S ONLY (cap_s on S)
+// ====================================================================================================
+
+__device__ __forceinline__ float nedo38_prob_to_logit(float w, int cap_mode) {
+    float lo = (cap_mode == 2) ? 0.002f : 0.02f;
+    float hi = (cap_mode == 2) ? 0.995f : 0.96f;
+    float u = fminf(fmaxf(w, lo), hi);
+    return logf(u / (1.0f - u));
+}
+
+__device__ __forceinline__ float nedo38_sig_logit_add(float w0, float dz, int cap_mode) {
+    float lo = (cap_mode == 2) ? 0.002f : 0.02f;
+    float hi = (cap_mode == 2) ? 0.995f : 0.96f;
+    float u = fminf(fmaxf(w0, lo), hi);
+    float em = __expf(-fminf(fmaxf(dz, -6.0f), 6.0f));
+    return u / (u + (1.0f - u) * em);
+}
+
+__device__ __forceinline__ float nedo38_gamma(int cap_mode) {
+    return (cap_mode == 1) ? 0.5f : ((cap_mode == 2) ? 1.0f : 0.125f);
+}
+
+__device__ __forceinline__ float nedo38_denom(float sp, float sq, int cap_mode) {
+    if (cap_mode == 2) return 1.0f + fmaxf(sp, sq);
+    if (cap_mode == 1) return fmaxf(1.0f, fmaxf(sp, sq));
+    return 1.0f;
+}
+
+__device__ __forceinline__ void nedo38_edge_features_and_anchor(
+    int xp, int yp, uint4 gbp, float4 metap, float2 varp,
+    int xq, int yq, uint4 gbq, float4 metaq, float2 varq,
+    int pass_k, int lobe, int stride, float kd, int cap_mode,
+    int W, int H,
+    float fx, float fy, float fz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float jx, float jy,
+    float e_out[NEDO_E_DIM],
+    float* z_ana_out,
+    int* valid_out
+) {
+    *valid_out = 0;
+    *z_ana_out = 0.0f;
+    float tp = __uint_as_float(gbp.x);
+    float tq = __uint_as_float(gbq.x);
+    if (tp < 0.0f || tq < 0.0f) return;
+
+    float3 np = nedo_unpack_oct16(gbp.y);
+    float3 nq = nedo_unpack_oct16(gbq.y);
+    float nd = fmaxf(fminf(np.x * nq.x + np.y * nq.y + np.z * nq.z, 1.0f), 0.0f);
+    float2 rhp = __half22float2(*reinterpret_cast<const half2*>(&gbp.z));
+    float2 rhq = __half22float2(*reinterpret_cast<const half2*>(&gbq.z));
+    float rp = rhp.x, htp = rhp.y;
+    float rq = rhq.x, htq = rhq.y;
+    bool same_m = (gbp.w == gbq.w);
+
+    float3 ptp = nedo_reconstruct_rel_pos(xp, yp, tp, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+    float3 ptq = nedo_reconstruct_rel_pos(xq, yq, tq, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+    float vx = ptq.x - ptp.x, vy = ptq.y - ptp.y, vz = ptq.z - ptp.z;
+    float dp_sym = fmaxf(fabsf(vx * np.x + vy * np.y + vz * np.z), fabsf(vx * nq.x + vy * nq.y + vz * nq.z));
+    float t_sym = fmaxf(0.5f * (tp + tq), 0.0f);
+    float r_mean = 0.5f * (rp + rq);
+    float dr = fabsf(rp - rq);
+
+    float pd_mul = (pass_k == 0) ? 1.25f : ((pass_k == 1) ? 1.75f : 2.75f);
+    float sigma_pd = fmaxf(0.045f * t_sym, 0.018f) * pd_mul;
+    float sigma_ps = fmaxf(0.030f * t_sym, 0.012f);
+    float sigma_pr = fmaxf(0.022f * t_sym, 0.009f);
+
+    if (lobe == 0) {
+        if (nd >= 0.72f && dp_sym <= sigma_pd * 4.0f) {
+            float k_mul = (pass_k == 2) ? 0.5f : 1.0f;
+            float w0 = k_mul * kd * powf(nd, 64.0f) * expf(-dp_sym / sigma_pd) * (same_m ? 1.0f : 0.35f);
+            *z_ana_out = nedo38_prob_to_logit(w0, cap_mode);
+            *valid_out = 1;
+        }
+    } else if (lobe == 1) {
+        bool active = (pass_k == 0) || (pass_k == 1 && rp >= 0.12f && rq >= 0.12f) || (pass_k == 2 && rp >= 0.22f && rq >= 0.22f);
+        if (active && same_m) {
+            bool is_mir = (pass_k == 0) && (r_mean < 0.055f);
+            bool bumpy = (pass_k == 2) ? true : (!is_mir && r_mean >= 0.14f);
+            float nd_min = is_mir ? 0.96f : (bumpy ? 0.68f : 0.88f);
+            float nd_exp = is_mir ? 128.0f : (bumpy ? 16.0f : 128.0f);
+            float dr_tol = is_mir ? 0.02f : (bumpy ? (0.05f + 0.12f * r_mean) : 0.04f);
+            float dr_sig = is_mir ? 0.015f : (bumpy ? 0.05f : 0.03f);
+            float dp_tol = is_mir ? (sigma_ps * 2.0f) : (bumpy ? (sigma_ps * 4.0f) : (sigma_ps * 3.5f));
+            bool ok_ht = true;
+            if (is_mir && (htp > 0.02f || htq > 0.02f)) {
+                ok_ht = (htp > 0.02f && htq > 0.02f && fabsf(htp - htq) <= fmaxf(0.18f * fmaxf(htp, htq), 0.20f));
+            }
+            if (nd >= nd_min && dp_sym <= dp_tol && dr <= dr_tol && ok_ht) {
+                float k_mul = (pass_k == 0) ? 1.0f : ((pass_k == 1) ? 0.80f : 0.55f);
+                float w0 = k_mul * kd * powf(nd, nd_exp) * expf(-dp_sym / sigma_ps - dr / dr_sig);
+                *z_ana_out = nedo38_prob_to_logit(w0, cap_mode);
+                *valid_out = 1;
+            }
+        }
+    } else {
+        if (pass_k == 0 && same_m && nd >= 0.85f && dp_sym <= sigma_pr * 3.5f) {
+            float w0 = 0.225f * powf(nd, 128.0f) * expf(-dp_sym / sigma_pr);
+            *z_ana_out = nedo38_prob_to_logit(w0, cap_mode);
+            *valid_out = 1;
+        }
+    }
+    if (*valid_out) {
+        float sigma_ref = (lobe == 0) ? sigma_pd : ((lobe == 1) ? sigma_ps : sigma_pr);
+        e_out[0] = nd;
+        e_out[1] = fminf(dp_sym / fmaxf(sigma_ref, 1e-4f), 8.0f) * 0.25f;
+        e_out[2] = same_m ? 1.0f : 0.0f;
+        e_out[3] = r_mean;
+        e_out[4] = dr;
+        e_out[5] = log1pf(0.5f * (fabsf(metap.z - metaq.z) + fabsf(metap.w - metaq.w))) * 0.25f;
+        e_out[6] = log1pf(0.25f * (fmaxf(varp.x, 0.0f) + fmaxf(varq.x, 0.0f) + fmaxf(varp.y, 0.0f) + fmaxf(varq.y, 0.0f))) * 0.25f;
+        e_out[7] = (float)stride * (1.0f / 7.0f);
+    }
+}
+
+__device__ __forceinline__ float3 nedo38_flux_update_pixel(
+    int x, int y, int s, int W, int H,
+    const float4* __restrict__ r_in,
+    const float4* __restrict__ c_buf,
+    const float*  __restrict__ s_buf,
+    int cap_mode
+) {
+    int pix = y * W + x;
+    float4 rp = __ldg(&r_in[pix]);
+    float4 cf = __ldg(&c_buf[pix]);
+    float sp = (cap_mode >= 1 && s_buf != nullptr) ? __ldg(&s_buf[pix]) : 0.0f;
+    float3 acc = make_float3(rp.x, rp.y, rp.z);
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        float c_raw = nedo_get_c_slot(cf, e);
+        if (c_raw <= 0.0f) continue;
+        int dx, dy; float kd;
+        nedo_edge_offsets(e, s, &dx, &dy, &kd);
+        int xq = x + dx, yq = y + dy;
+        if (xq < 0 || xq >= W || yq < 0 || yq >= H) continue;
+        int qp = yq * W + xq;
+        float sq = (cap_mode >= 1 && s_buf != nullptr) ? __ldg(&s_buf[qp]) : 0.0f;
+        float c_pq = c_raw / nedo38_denom(sp, sq, cap_mode);
+        float4 rq = __ldg(&r_in[qp]);
+        acc.x += c_pq * (rq.x - rp.x);
+        acc.y += c_pq * (rq.y - rp.y);
+        acc.z += c_pq * (rq.z - rp.z);
+    }
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        int bx, by;
+        nedo_bwd_edge_offsets(e, s, &bx, &by);
+        int xq = x + bx, yq = y + by;
+        if (xq < 0 || xq >= W || yq < 0 || yq >= H) continue;
+        int qp = yq * W + xq;
+        float c_raw = nedo_get_c_slot(__ldg(&c_buf[qp]), e);
+        if (c_raw <= 0.0f) continue;
+        float sq = (cap_mode >= 1 && s_buf != nullptr) ? __ldg(&s_buf[qp]) : 0.0f;
+        float c_pq = c_raw / nedo38_denom(sp, sq, cap_mode);
+        float4 rq = __ldg(&r_in[qp]);
+        acc.x += c_pq * (rq.x - rp.x);
+        acc.y += c_pq * (rq.y - rp.y);
+        acc.z += c_pq * (rq.z - rp.z);
+    }
+    return acc;
+}
+
+// Reference edge/flux kernels supporting cap_d, cap_s (for strict invariant audit!)
+extern "C" __global__ void nedo38_edges_k0_audit_kernel(
+    const float*  __restrict__ params,
+    const uint4*  __restrict__ pack_gb,
+    const float4* __restrict__ meta_prev_w,
+    const half2*  __restrict__ var_hist_prev,
+    const half*   __restrict__ h_in,
+    float4* __restrict__ c_d_out,
+    float4* __restrict__ c_s_out,
+    float4* __restrict__ c_r_out,
+    int W, int H, int node_mode, int cap_d, int cap_s, int frozen_null,
+    float fx, float fy, float fz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float jx, float jy
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pix >= W * H) return;
+    int x = pix % W, y = pix / W;
+    uint4 gbp = __ldg(&pack_gb[pix]);
+    float cd[4] = {0,0,0,0}, cs[4] = {0,0,0,0}, cr[4] = {0,0,0,0};
+    if (__uint_as_float(gbp.x) >= 0.0f) {
+        NedoLayout L = nedo_get_layout(node_mode);
+        int hd = L.hd;
+        float4 metap = __ldg(&meta_prev_w[pix]);
+        float2 varp = __half22float2(__ldg(&var_hist_prev[pix]));
+        float hp[NEDO_MAX_HD], hq[NEDO_MAX_HD];
+        if (!frozen_null) {
+            const half* ph = h_in + (size_t)pix * hd;
+            for (int k = 0; k < hd; ++k) hp[k] = __half2float(__ldg(&ph[k]));
+        }
+        float gd = nedo38_gamma(cap_d), gs = nedo38_gamma(cap_s);
+        for (int e = 0; e < 4; ++e) {
+            int dx, dy; float kd;
+            nedo_edge_offsets(e, 1, &dx, &dy, &kd);
+            int xq = x + dx, yq = y + dy;
+            if (xq < 0 || xq >= W || yq < 0 || yq >= H) continue;
+            int qp = yq * W + xq;
+            uint4 gbq = __ldg(&pack_gb[qp]);
+            if (__uint_as_float(gbq.x) < 0.0f) continue;
+            float4 metaq = __ldg(&meta_prev_w[qp]);
+            float2 varq = __half22float2(__ldg(&var_hist_prev[qp]));
+            if (!frozen_null) {
+                const half* qh = h_in + (size_t)qp * hd;
+                for (int k = 0; k < hd; ++k) hq[k] = __half2float(__ldg(&qh[k]));
+            }
+            float epq[NEDO_E_DIM], z_ana; int val;
+            nedo38_edge_features_and_anchor(x, y, gbp, metap, varp, xq, yq, gbq, metaq, varq, 0, 0, 1, kd, cap_d, W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy, epq, &z_ana, &val);
+            if (val) cd[e] = gd * nedo_sigmoid(z_ana + (frozen_null ? 0.0f : nedo_eval_edge_dz(params, L, hp, hq, epq, 0)));
+            nedo38_edge_features_and_anchor(x, y, gbp, metap, varp, xq, yq, gbq, metaq, varq, 0, 1, 1, kd, cap_s, W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy, epq, &z_ana, &val);
+            if (val) cs[e] = gs * nedo_sigmoid(z_ana + (frozen_null ? 0.0f : nedo_eval_edge_dz(params, L, hp, hq, epq, 1)));
+            nedo38_edge_features_and_anchor(x, y, gbp, metap, varp, xq, yq, gbq, metaq, varq, 0, 2, 1, kd, cap_d, W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy, epq, &z_ana, &val);
+            if (val) cr[e] = gd * nedo_sigmoid(z_ana + (frozen_null ? 0.0f : nedo_eval_edge_dz(params, L, hp, hq, epq, 2)));
+        }
+    }
+    c_d_out[pix] = make_float4(cd[0], cd[1], cd[2], cd[3]);
+    c_s_out[pix] = make_float4(cs[0], cs[1], cs[2], cs[3]);
+    c_r_out[pix] = make_float4(cr[0], cr[1], cr[2], cr[3]);
+}
+
+extern "C" __global__ void nedo38_flux_k_audit_kernel(
+    const float4* __restrict__ r_d_in,
+    const float4* __restrict__ r_s_in,
+    const float4* __restrict__ r_r_in,
+    const float4* __restrict__ c_d,
+    const float4* __restrict__ c_s,
+    const float4* __restrict__ c_r,
+    const float*  __restrict__ s_d_sum,
+    const float*  __restrict__ s_s_sum,
+    const float*  __restrict__ s_r_sum,
+    float4* __restrict__ r_d_out,
+    float4* __restrict__ r_s_out,
+    float4* __restrict__ r_r_out,
+    int W, int H, int s_d, int s_s, int do_dir, int cap_d, int cap_s
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pix >= W * H) return;
+    int x = pix % W, y = pix / W;
+    float3 od = nedo38_flux_update_pixel(x, y, s_d, W, H, r_d_in, c_d, s_d_sum, cap_d);
+    float3 os = nedo38_flux_update_pixel(x, y, s_s, W, H, r_s_in, c_s, s_s_sum, cap_s);
+    r_d_out[pix] = make_float4(od.x, od.y, od.z, 0.0f);
+    r_s_out[pix] = make_float4(os.x, os.y, os.z, 0.0f);
+    if (do_dir && r_r_in && c_r && r_r_out) {
+        float3 or_ = nedo38_flux_update_pixel(x, y, 1, W, H, r_r_in, c_r, s_r_sum, cap_d);
+        r_r_out[pix] = make_float4(or_.x, or_.y, or_.z, 0.0f);
+    }
+}
+
+// ---------- exp_038 Training Kernels (cap_d, cap_s in {0, 1, 2}, spec_only in {0, 1}) ----------
+
+extern "C" __global__ void nedo38_train_scatter_targets_kernel(
+    const int*    __restrict__ tile_xy,
+    int n_tiles,
+    const int*    __restrict__ warp_d,
+    const int*    __restrict__ warp_s,
+    const float4* __restrict__ diff_raw,
+    const float4* __restrict__ spec_raw,
+    const float4* __restrict__ direct_raw,
+    const float4* __restrict__ chat_d_cur,
+    const float4* __restrict__ chat_s_cur,
+    const float4* __restrict__ diff_prev_w,
+    const float4* __restrict__ spec_prev_w,
+    const float4* __restrict__ meta_prev_w,
+    const uint4*  __restrict__ pack_gb_cur,
+    const uint4*  __restrict__ pack_gb_prev,
+    float4* __restrict__ tgt_d_sum,
+    float4* __restrict__ tgt_s_sum,
+    float4* __restrict__ tgt_r_sum,
+    float*  __restrict__ cg_d_sum,
+    float*  __restrict__ cg_s_sum,
+    int W, int H, int spec_only
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pix >= W * H) return;
+    uint4 gbc = __ldg(&pack_gb_cur[pix]);
+    if (__uint_as_float(gbc.x) < 0.0f) return;
+
+    float4 mp = __ldg(&meta_prev_w[pix]);
+    float3 nc = nedo_unpack_oct16(gbc.y);
+    float2 rhc = __half22float2(*reinterpret_cast<const half2*>(&gbc.z));
+
+    if (!spec_only) {
+        int qd = __ldg(&warp_d[pix]);
+        if (qd >= 0 && __ldg(&diff_prev_w[pix]).w >= 0.90f) {
+            int qx = qd % W, qy = qd / W;
+            int matched = -1;
+            for (int t = 0; t < n_tiles; ++t) {
+                int tx0 = __ldg(&tile_xy[t * 2 + 0]);
+                int ty0 = __ldg(&tile_xy[t * 2 + 1]);
+                if (qx >= tx0 && qx < tx0 + NEDO_TILE_W && qy >= ty0 && qy < ty0 + NEDO_TILE_W) {
+                    matched = t * NEDO_INT_AREA + (qy - ty0) * NEDO_TILE_W + (qx - tx0);
+                    break;
+                }
+            }
+            if (matched >= 0) {
+                uint4 gbp = __ldg(&pack_gb_prev[qd]);
+                if (__uint_as_float(gbp.x) >= 0.0f && gbp.w == gbc.w) {
+                    float3 np = nedo_unpack_oct16(gbp.y);
+                    float4 cdc = __ldg(&chat_d_cur[pix]);
+                    float g_cur_d = nedo_luma3(cdc.x, cdc.y, cdc.z);
+                    if (nc.x * np.x + nc.y * np.y + nc.z * np.z >= 0.95f &&
+                        fabsf(log1pf(fmaxf(g_cur_d, 0.0f)) - log1pf(fmaxf(mp.z, 0.0f))) <= 0.35f) {
+                        float4 dr = __ldg(&diff_raw[pix]);
+                        float4 rr = __ldg(&direct_raw[pix]);
+                        if (isfinite(dr.x) && isfinite(dr.y) && isfinite(dr.z) &&
+                            isfinite(rr.x) && isfinite(rr.y) && isfinite(rr.z)) {
+                            atomicAdd(&tgt_d_sum[matched].x, dr.x - cdc.x);
+                            atomicAdd(&tgt_d_sum[matched].y, dr.y - cdc.y);
+                            atomicAdd(&tgt_d_sum[matched].z, dr.z - cdc.z);
+                            atomicAdd(&tgt_d_sum[matched].w, 1.0f);
+                            atomicAdd(&tgt_r_sum[matched].x, rr.x);
+                            atomicAdd(&tgt_r_sum[matched].y, rr.y);
+                            atomicAdd(&tgt_r_sum[matched].z, rr.z);
+                            atomicAdd(&tgt_r_sum[matched].w, 1.0f);
+                            atomicAdd(&cg_d_sum[matched], fabsf(g_cur_d));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    int qs = __ldg(&warp_s[pix]);
+    if (qs >= 0 && __ldg(&spec_prev_w[pix]).w >= 0.90f) {
+        int qx = qs % W, qy = qs / W;
+        int matched = -1;
+        for (int t = 0; t < n_tiles; ++t) {
+            int tx0 = __ldg(&tile_xy[t * 2 + 0]);
+            int ty0 = __ldg(&tile_xy[t * 2 + 1]);
+            if (qx >= tx0 && qx < tx0 + NEDO_TILE_W && qy >= ty0 && qy < ty0 + NEDO_TILE_W) {
+                matched = t * NEDO_INT_AREA + (qy - ty0) * NEDO_TILE_W + (qx - tx0);
+                break;
+            }
+        }
+        if (matched >= 0) {
+            uint4 gbp = __ldg(&pack_gb_prev[qs]);
+            if (__uint_as_float(gbp.x) >= 0.0f && gbp.w == gbc.w) {
+                float3 np = nedo_unpack_oct16(gbp.y);
+                float2 rhp = __half22float2(*reinterpret_cast<const half2*>(&gbp.z));
+                float4 csc = __ldg(&chat_s_cur[pix]);
+                float g_cur_s = nedo_luma3(csc.x, csc.y, csc.z);
+                if (nc.x * np.x + nc.y * np.y + nc.z * np.z >= 0.95f &&
+                    fabsf(rhc.x - rhp.x) <= 0.055f &&
+                    fabsf(log1pf(fmaxf(g_cur_s, 0.0f)) - log1pf(fmaxf(mp.w, 0.0f))) <= 0.35f) {
+                    float4 sr = __ldg(&spec_raw[pix]);
+                    if (isfinite(sr.x) && isfinite(sr.y) && isfinite(sr.z)) {
+                        atomicAdd(&tgt_s_sum[matched].x, sr.x - csc.x);
+                        atomicAdd(&tgt_s_sum[matched].y, sr.y - csc.y);
+                        atomicAdd(&tgt_s_sum[matched].z, sr.z - csc.z);
+                        atomicAdd(&tgt_s_sum[matched].w, 1.0f);
+                        atomicAdd(&cg_s_sum[matched], fabsf(g_cur_s));
+                    }
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void nedo38_train_fwd_edges_kernel(
+    const float*  __restrict__ params,
+    const int*    __restrict__ tile_xy,
+    const uint4*  __restrict__ t_gb,
+    const float4* __restrict__ t_meta,
+    const half2*  __restrict__ t_var,
+    const float*  __restrict__ t_h,
+    float4* __restrict__ t_cd_raw,
+    float4* __restrict__ t_cs_raw,
+    float4* __restrict__ t_cr_raw,
+    float4* __restrict__ t_dz_d,
+    float4* __restrict__ t_dz_s,
+    float4* __restrict__ t_dz_r,
+    int n_tiles, int pass_k, int s_d, int s_s, int node_mode, int cap_d, int cap_s, int spec_only,
+    int W, int H,
+    float fx, float fy, float fz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float jx, float jy
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_tiles * NEDO_PAD_AREA) return;
+    uint4 gbp = __ldg(&t_gb[idx]);
+    float4 z = make_float4(0, 0, 0, 0);
+    if (__uint_as_float(gbp.x) < 0.0f) {
+        if (!spec_only) { t_cd_raw[idx] = z; t_dz_d[idx] = z; if (pass_k == 0 && t_cr_raw) { t_cr_raw[idx] = z; t_dz_r[idx] = z; } }
+        t_cs_raw[idx] = z; t_dz_s[idx] = z;
+        return;
+    }
+    NedoLayout L = nedo_get_layout(node_mode);
+    int t = idx / NEDO_PAD_AREA;
+    int rem = idx - t * NEDO_PAD_AREA;
+    int ly = rem / NEDO_PAD_W;
+    int lx = rem - ly * NEDO_PAD_W;
+    int base = t * NEDO_PAD_AREA;
+    int tx0 = __ldg(&tile_xy[t * 2 + 0]) - NEDO_TILE_HALO;
+    int ty0 = __ldg(&tile_xy[t * 2 + 1]) - NEDO_TILE_HALO;
+    int gx = tx0 + lx, gy = ty0 + ly;
+    float4 metap = __ldg(&t_meta[idx]);
+    float2 varp = __half22float2(__ldg(&t_var[idx]));
+    const float* hp = t_h + (size_t)idx * L.hd;
+    float gd = nedo38_gamma(cap_d), gs = nedo38_gamma(cap_s);
+
+    if (!spec_only) {
+        float cd[4] = {0,0,0,0}, dzd[4] = {0,0,0,0};
+        for (int e = 0; e < 4; ++e) {
+            int dx, dy; float kd;
+            nedo_edge_offsets(e, s_d, &dx, &dy, &kd);
+            int nlx = lx + dx, nly = ly + dy;
+            if (nlx < 0 || nlx >= NEDO_PAD_W || nly < 0 || nly >= NEDO_PAD_W) continue;
+            int qidx = base + nly * NEDO_PAD_W + nlx;
+            float epq[NEDO_E_DIM], z_ana; int val;
+            nedo38_edge_features_and_anchor(gx, gy, gbp, metap, varp, gx + dx, gy + dy, __ldg(&t_gb[qidx]), __ldg(&t_meta[qidx]), __half22float2(__ldg(&t_var[qidx])), pass_k, 0, s_d, kd, cap_d, W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy, epq, &z_ana, &val);
+            if (val) {
+                const float* hq = t_h + (size_t)qidx * L.hd;
+                float raw_dz = params[L.off_be + 0];
+                const float* w = params + L.off_we + 0 * L.edge_in;
+                for (int i = 0; i < L.hd; ++i) raw_dz += w[i] * fabsf(hp[i] - hq[i]) + w[L.hd + i] * 0.5f * (hp[i] + hq[i]);
+                for (int i = 0; i < NEDO_E_DIM; ++i) raw_dz += w[2 * L.hd + i] * epq[i];
+                dzd[e] = raw_dz;
+                cd[e] = gd * nedo_sigmoid(z_ana + fminf(fmaxf(raw_dz, -6.0f), 6.0f));
+            }
+        }
+        t_cd_raw[idx] = make_float4(cd[0], cd[1], cd[2], cd[3]);
+        t_dz_d[idx] = make_float4(dzd[0], dzd[1], dzd[2], dzd[3]);
+    }
+
+    float cs[4] = {0,0,0,0}, dzs[4] = {0,0,0,0};
+    for (int e = 0; e < 4; ++e) {
+        int dx, dy; float kd;
+        nedo_edge_offsets(e, s_s, &dx, &dy, &kd);
+        int nlx = lx + dx, nly = ly + dy;
+        if (nlx < 0 || nlx >= NEDO_PAD_W || nly < 0 || nly >= NEDO_PAD_W) continue;
+        int qidx = base + nly * NEDO_PAD_W + nlx;
+        float epq[NEDO_E_DIM], z_ana; int val;
+        nedo38_edge_features_and_anchor(gx, gy, gbp, metap, varp, gx + dx, gy + dy, __ldg(&t_gb[qidx]), __ldg(&t_meta[qidx]), __half22float2(__ldg(&t_var[qidx])), pass_k, 1, s_s, kd, cap_s, W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy, epq, &z_ana, &val);
+        if (val) {
+            const float* hq = t_h + (size_t)qidx * L.hd;
+            float raw_dz = params[L.off_be + 1];
+            const float* w = params + L.off_we + 1 * L.edge_in;
+            for (int i = 0; i < L.hd; ++i) raw_dz += w[i] * fabsf(hp[i] - hq[i]) + w[L.hd + i] * 0.5f * (hp[i] + hq[i]);
+            for (int i = 0; i < NEDO_E_DIM; ++i) raw_dz += w[2 * L.hd + i] * epq[i];
+            dzs[e] = raw_dz;
+            cs[e] = gs * nedo_sigmoid(z_ana + fminf(fmaxf(raw_dz, -6.0f), 6.0f));
+        }
+    }
+    t_cs_raw[idx] = make_float4(cs[0], cs[1], cs[2], cs[3]);
+    t_dz_s[idx] = make_float4(dzs[0], dzs[1], dzs[2], dzs[3]);
+
+    if (!spec_only && pass_k == 0 && t_cr_raw && t_dz_r) {
+        float cr[4] = {0,0,0,0}, dzr[4] = {0,0,0,0};
+        for (int e = 0; e < 4; ++e) {
+            int dx, dy; float kd;
+            nedo_edge_offsets(e, 1, &dx, &dy, &kd);
+            int nlx = lx + dx, nly = ly + dy;
+            if (nlx < 0 || nlx >= NEDO_PAD_W || nly < 0 || nly >= NEDO_PAD_W) continue;
+            int qidx = base + nly * NEDO_PAD_W + nlx;
+            float epq[NEDO_E_DIM], z_ana; int val;
+            nedo38_edge_features_and_anchor(gx, gy, gbp, metap, varp, gx + dx, gy + dy, __ldg(&t_gb[qidx]), __ldg(&t_meta[qidx]), __half22float2(__ldg(&t_var[qidx])), 0, 2, 1, kd, cap_d, W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy, epq, &z_ana, &val);
+            if (val) {
+                const float* hq = t_h + (size_t)qidx * L.hd;
+                float raw_dz = params[L.off_be + 2];
+                const float* w = params + L.off_we + 2 * L.edge_in;
+                for (int i = 0; i < L.hd; ++i) raw_dz += w[i] * fabsf(hp[i] - hq[i]) + w[L.hd + i] * 0.5f * (hp[i] + hq[i]);
+                for (int i = 0; i < NEDO_E_DIM; ++i) raw_dz += w[2 * L.hd + i] * epq[i];
+                dzr[e] = raw_dz;
+                cr[e] = gd * nedo_sigmoid(z_ana + fminf(fmaxf(raw_dz, -6.0f), 6.0f));
+            }
+        }
+        t_cr_raw[idx] = make_float4(cr[0], cr[1], cr[2], cr[3]);
+        t_dz_r[idx] = make_float4(dzr[0], dzr[1], dzr[2], dzr[3]);
+    }
+}
+
+extern "C" __global__ void nedo38_train_sum_s_kernel(
+    const float4* __restrict__ t_cd,
+    const float4* __restrict__ t_cs,
+    const float4* __restrict__ t_cr,
+    float* __restrict__ t_sd,
+    float* __restrict__ t_ss,
+    float* __restrict__ t_sr,
+    int n_tiles, int s_d, int s_s, int do_dir, int spec_only, int cap_d, int cap_s
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_tiles * NEDO_PAD_AREA) return;
+    int t = idx / NEDO_PAD_AREA;
+    int rem = idx - t * NEDO_PAD_AREA;
+    int ly = rem / NEDO_PAD_W;
+    int lx = rem - ly * NEDO_PAD_W;
+    int base = t * NEDO_PAD_AREA;
+    if (!spec_only && cap_d >= 1 && t_cd && t_sd) {
+        t_sd[idx] = nedo_sum_8_edges(t_cd + base, lx, ly, s_d, NEDO_PAD_W, NEDO_PAD_W);
+    }
+    if (cap_s >= 1 && t_cs && t_ss) {
+        t_ss[idx] = nedo_sum_8_edges(t_cs + base, lx, ly, s_s, NEDO_PAD_W, NEDO_PAD_W);
+    }
+    if (!spec_only && cap_d >= 1 && do_dir && t_cr && t_sr) {
+        t_sr[idx] = nedo_sum_8_edges(t_cr + base, lx, ly, 1, NEDO_PAD_W, NEDO_PAD_W);
+    }
+}
+
+extern "C" __global__ void nedo38_train_fwd_flux_kernel(
+    const float4* __restrict__ t_rd_in,
+    const float4* __restrict__ t_rs_in,
+    const float4* __restrict__ t_rr_in,
+    const float4* __restrict__ t_cd,
+    const float4* __restrict__ t_cs,
+    const float4* __restrict__ t_cr,
+    const float*  __restrict__ t_sd,
+    const float*  __restrict__ t_ss,
+    const float*  __restrict__ t_sr,
+    float4* __restrict__ t_rd_out,
+    float4* __restrict__ t_rs_out,
+    float4* __restrict__ t_rr_out,
+    int n_tiles, int s_d, int s_s, int do_dir, int cap_d, int cap_s, int spec_only
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_tiles * NEDO_PAD_AREA) return;
+    int t = idx / NEDO_PAD_AREA;
+    int rem = idx - t * NEDO_PAD_AREA;
+    int ly = rem / NEDO_PAD_W;
+    int lx = rem - ly * NEDO_PAD_W;
+    int base = t * NEDO_PAD_AREA;
+    if (!spec_only) {
+        float3 od = nedo38_flux_update_pixel(lx, ly, s_d, NEDO_PAD_W, NEDO_PAD_W, t_rd_in + base, t_cd + base, t_sd ? (t_sd + base) : nullptr, cap_d);
+        t_rd_out[idx] = make_float4(od.x, od.y, od.z, 0.0f);
+    }
+    float3 os = nedo38_flux_update_pixel(lx, ly, s_s, NEDO_PAD_W, NEDO_PAD_W, t_rs_in + base, t_cs + base, t_ss ? (t_ss + base) : nullptr, cap_s);
+    t_rs_out[idx] = make_float4(os.x, os.y, os.z, 0.0f);
+    if (!spec_only && do_dir && t_rr_in && t_cr && t_rr_out) {
+        float3 or_ = nedo38_flux_update_pixel(lx, ly, 1, NEDO_PAD_W, NEDO_PAD_W, t_rr_in + base, t_cr + base, t_sr ? (t_sr + base) : nullptr, cap_d);
+        t_rr_out[idx] = make_float4(or_.x, or_.y, or_.z, 0.0f);
+    }
+}
+
+extern "C" __global__ void nedo38_train_loss_grad_kernel(
+    const float4* __restrict__ t_rd_final,
+    const float4* __restrict__ t_rs_final,
+    const float4* __restrict__ t_rr_final,
+    const float4* __restrict__ t_rd0,
+    const float4* __restrict__ t_rs0,
+    const float4* __restrict__ t_rr0,
+    const float4* __restrict__ tgt_d_sum,
+    const float4* __restrict__ tgt_s_sum,
+    const float4* __restrict__ tgt_r_sum,
+    const float*  __restrict__ cg_d_sum,
+    const float*  __restrict__ cg_s_sum,
+    float4* __restrict__ g_rd_out,
+    float4* __restrict__ g_rs_out,
+    float4* __restrict__ g_rr_out,
+    float* __restrict__ loss_acc,
+    int n_tiles, float eps, int spec_only
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_tiles * NEDO_INT_AREA) return;
+    int t = i / NEDO_INT_AREA;
+    int rem = i - t * NEDO_INT_AREA;
+    int iy = rem / NEDO_TILE_W;
+    int ix = rem - iy * NEDO_TILE_W;
+    int pidx = t * NEDO_PAD_AREA + (iy + NEDO_TILE_HALO) * NEDO_PAD_W + (ix + NEDO_TILE_HALO);
+    float inv_n = 1.0f / (float)(n_tiles * NEDO_INT_AREA);
+    float my_loss = 0.0f, my_cnt = 0.0f;
+
+    if (!spec_only) {
+        float4 td = __ldg(&tgt_d_sum[i]);
+        if (td.w > 0.0f) {
+            float ic = 1.0f / td.w;
+            float tx = td.x * ic, ty = td.y * ic, tz = td.z * ic;
+            float4 pr = __ldg(&t_rd_final[pidx]);
+            float4 r0 = __ldg(&t_rd0[pidx]);
+            float cg = __ldg(&cg_d_sum[i]) * ic;
+            float den = fmaxf(cg + fabsf(nedo_luma3(r0.x, r0.y, r0.z)) + eps, eps);
+            float w = 2.0f * inv_n / (den * den);
+            float ex = pr.x - tx, ey = pr.y - ty, ez = pr.z - tz;
+            g_rd_out[pidx] = make_float4(w * ex, w * ey, w * ez, 0.0f);
+            my_loss += (ex * ex + ey * ey + ez * ez) / (den * den);
+            my_cnt += 1.0f;
+        } else {
+            g_rd_out[pidx] = make_float4(0, 0, 0, 0);
+        }
+        float4 tr = __ldg(&tgt_r_sum[i]);
+        if (tr.w > 0.0f) {
+            float ic = 1.0f / tr.w;
+            float tx = tr.x * ic, ty = tr.y * ic, tz = tr.z * ic;
+            float4 pr = __ldg(&t_rr_final[pidx]);
+            float4 r0 = __ldg(&t_rr0[pidx]);
+            float den = fmaxf(fabsf(nedo_luma3(r0.x, r0.y, r0.z)) + eps, eps);
+            float w = 2.0f * inv_n / (den * den);
+            float ex = pr.x - tx, ey = pr.y - ty, ez = pr.z - tz;
+            g_rr_out[pidx] = make_float4(w * ex, w * ey, w * ez, 0.0f);
+            my_loss += (ex * ex + ey * ey + ez * ez) / (den * den);
+        } else {
+            g_rr_out[pidx] = make_float4(0, 0, 0, 0);
+        }
+    }
+
+    float4 ts = __ldg(&tgt_s_sum[i]);
+    if (ts.w > 0.0f) {
+        float ic = 1.0f / ts.w;
+        float tx = ts.x * ic, ty = ts.y * ic, tz = ts.z * ic;
+        float4 pr = __ldg(&t_rs_final[pidx]);
+        float4 r0 = __ldg(&t_rs0[pidx]);
+        float cg = __ldg(&cg_s_sum[i]) * ic;
+        float den = fmaxf(cg + fabsf(nedo_luma3(r0.x, r0.y, r0.z)) + eps, eps);
+        float w = 2.0f * inv_n / (den * den);
+        float ex = pr.x - tx, ey = pr.y - ty, ez = pr.z - tz;
+        g_rs_out[pidx] = make_float4(w * ex, w * ey, w * ez, 0.0f);
+        my_loss += (ex * ex + ey * ey + ez * ez) / (den * den);
+        if (spec_only) my_cnt += 1.0f;
+    } else {
+        g_rs_out[pidx] = make_float4(0, 0, 0, 0);
+    }
+
+    if (loss_acc && (my_loss > 0.0f || my_cnt > 0.0f)) {
+        atomicAdd(&loss_acc[0], my_loss * inv_n);
+        atomicAdd(&loss_acc[1], my_cnt);
+    }
+}
+
+__device__ __forceinline__ void nedo38_bwd_flux_lobe(
+    int lx, int ly, int s, int base,
+    const float4* __restrict__ r_in,
+    const float4* __restrict__ g_r_out,
+    const float4* __restrict__ c_raw,
+    const float*  __restrict__ s_sum,
+    float4* __restrict__ g_r_in_out,
+    float4* __restrict__ g_c_out,
+    int cap_mode
+) {
+    int idx = base + ly * NEDO_PAD_W + lx;
+    float4 grp = __ldg(&g_r_out[idx]);
+    float4 rp = __ldg(&r_in[idx]);
+    float4 cf = __ldg(&c_raw[idx]);
+    float sp = (cap_mode >= 1 && s_sum) ? __ldg(&s_sum[idx]) : 0.0f;
+
+    float3 gacc = make_float3(grp.x, grp.y, grp.z);
+    float gc[4] = {0, 0, 0, 0};
+
+    for (int e = 0; e < 4; ++e) {
+        float cr = nedo_get_c_slot(cf, e);
+        if (cr <= 0.0f) continue;
+        int dx, dy; float kd;
+        nedo_edge_offsets(e, s, &dx, &dy, &kd);
+        int nlx = lx + dx, nly = ly + dy;
+        if (nlx < 0 || nlx >= NEDO_PAD_W || nly < 0 || nly >= NEDO_PAD_W) continue;
+        int qidx = base + nly * NEDO_PAD_W + nlx;
+        float sq = (cap_mode >= 1 && s_sum) ? __ldg(&s_sum[qidx]) : 0.0f;
+        float cpq = cr / nedo38_denom(sp, sq, cap_mode);
+        float4 grq = __ldg(&g_r_out[qidx]);
+        float4 rq = __ldg(&r_in[qidx]);
+        gacc.x += cpq * (grq.x - grp.x);
+        gacc.y += cpq * (grq.y - grp.y);
+        gacc.z += cpq * (grq.z - grp.z);
+        gc[e] = (grp.x - grq.x) * (rq.x - rp.x) + (grp.y - grq.y) * (rq.y - rp.y) + (grp.z - grq.z) * (rq.z - rp.z);
+    }
+    for (int e = 0; e < 4; ++e) {
+        int bx, by;
+        nedo_bwd_edge_offsets(e, s, &bx, &by);
+        int nlx = lx + bx, nly = ly + by;
+        if (nlx < 0 || nlx >= NEDO_PAD_W || nly < 0 || nly >= NEDO_PAD_W) continue;
+        int qidx = base + nly * NEDO_PAD_W + nlx;
+        float cr = nedo_get_c_slot(__ldg(&c_raw[qidx]), e);
+        if (cr <= 0.0f) continue;
+        float sq = (cap_mode >= 1 && s_sum) ? __ldg(&s_sum[qidx]) : 0.0f;
+        float cpq = cr / nedo38_denom(sp, sq, cap_mode);
+        float4 grq = __ldg(&g_r_out[qidx]);
+        gacc.x += cpq * (grq.x - grp.x);
+        gacc.y += cpq * (grq.y - grp.y);
+        gacc.z += cpq * (grq.z - grp.z);
+    }
+    if (g_r_in_out) {
+        atomicAdd(&g_r_in_out[idx].x, gacc.x);
+        atomicAdd(&g_r_in_out[idx].y, gacc.y);
+        atomicAdd(&g_r_in_out[idx].z, gacc.z);
+    }
+    g_c_out[idx] = make_float4(gc[0], gc[1], gc[2], gc[3]);
+}
+
+extern "C" __global__ void nedo38_train_bwd_flux_kernel(
+    const float4* __restrict__ t_rd_in,
+    const float4* __restrict__ t_rs_in,
+    const float4* __restrict__ t_rr_in,
+    const float4* __restrict__ g_rd_out,
+    const float4* __restrict__ g_rs_out,
+    const float4* __restrict__ g_rr_out,
+    const float4* __restrict__ t_cd_raw,
+    const float4* __restrict__ t_cs_raw,
+    const float4* __restrict__ t_cr_raw,
+    const float*  __restrict__ t_sd,
+    const float*  __restrict__ t_ss,
+    const float*  __restrict__ t_sr,
+    float4* __restrict__ g_rd_in,
+    float4* __restrict__ g_rs_in,
+    float4* __restrict__ g_rr_in,
+    float4* __restrict__ g_cd,
+    float4* __restrict__ g_cs,
+    float4* __restrict__ g_cr,
+    int n_tiles, int s_d, int s_s, int do_dir, int cap_d, int cap_s, int spec_only
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_tiles * NEDO_PAD_AREA) return;
+    int t = idx / NEDO_PAD_AREA;
+    int rem = idx - t * NEDO_PAD_AREA;
+    int ly = rem / NEDO_PAD_W;
+    int lx = rem - ly * NEDO_PAD_W;
+    int base = t * NEDO_PAD_AREA;
+    if (!spec_only) {
+        nedo38_bwd_flux_lobe(lx, ly, s_d, base, t_rd_in, g_rd_out, t_cd_raw, t_sd, g_rd_in, g_cd, cap_d);
+    }
+    nedo38_bwd_flux_lobe(lx, ly, s_s, base, t_rs_in, g_rs_out, t_cs_raw, t_ss, g_rs_in, g_cs, cap_s);
+    if (!spec_only && do_dir && t_rr_in && g_rr_out && t_cr_raw && g_cr) {
+        nedo38_bwd_flux_lobe(lx, ly, 1, base, t_rr_in, g_rr_out, t_cr_raw, t_sr, g_rr_in, g_cr, cap_d);
+    }
+}
+
+extern "C" __global__ void nedo38_train_bwd_symnorm_s_kernel(
+    const float4* __restrict__ g_cd,
+    const float4* __restrict__ g_cs,
+    const float4* __restrict__ g_cr,
+    const float4* __restrict__ t_cd_raw,
+    const float4* __restrict__ t_cs_raw,
+    const float4* __restrict__ t_cr_raw,
+    const float*  __restrict__ t_sd,
+    const float*  __restrict__ t_ss,
+    const float*  __restrict__ t_sr,
+    float* __restrict__ g_sd,
+    float* __restrict__ g_ss,
+    float* __restrict__ g_sr,
+    int n_tiles, int s_d, int s_s, int do_dir, int cap_d, int cap_s, int spec_only
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_tiles * NEDO_PAD_AREA) return;
+    int t = idx / NEDO_PAD_AREA;
+    int rem = idx - t * NEDO_PAD_AREA;
+    int ly = rem / NEDO_PAD_W;
+    int lx = rem - ly * NEDO_PAD_W;
+    int base = t * NEDO_PAD_AREA;
+
+    auto accum_lobe = [&](int s, int cm, const float4* gc, const float4* cr, const float* ss, float* gs) {
+        if (cm == 0) return;
+        float4 cf = __ldg(&cr[idx]);
+        float4 gf = __ldg(&gc[idx]);
+        float sp = __ldg(&ss[idx]);
+        for (int e = 0; e < 4; ++e) {
+            float c_raw = nedo_get_c_slot(cf, e);
+            if (c_raw <= 0.0f) continue;
+            int dx, dy; float kd;
+            nedo_edge_offsets(e, s, &dx, &dy, &kd);
+            int nlx = lx + dx, nly = ly + dy;
+            if (nlx < 0 || nlx >= NEDO_PAD_W || nly < 0 || nly >= NEDO_PAD_W) continue;
+            int qidx = base + nly * NEDO_PAD_W + nlx;
+            float sq = __ldg(&ss[qidx]);
+            float mpq = nedo38_denom(sp, sq, cm);
+            if (cm == 1 && mpq <= 1.0f) continue;
+            float g_c = nedo_get_c_slot(gf, e);
+            float dgs = -g_c * c_raw / (mpq * mpq);
+            if (sp > sq) atomicAdd(&gs[idx], dgs);
+            else if (sq > sp) atomicAdd(&gs[qidx], dgs);
+            else { atomicAdd(&gs[idx], 0.5f * dgs); atomicAdd(&gs[qidx], 0.5f * dgs); }
+        }
+    };
+    if (!spec_only) accum_lobe(s_d, cap_d, g_cd, t_cd_raw, t_sd, g_sd);
+    accum_lobe(s_s, cap_s, g_cs, t_cs_raw, t_ss, g_ss);
+    if (!spec_only && do_dir && g_cr && t_cr_raw && t_sr && g_sr) {
+        accum_lobe(1, cap_d, g_cr, t_cr_raw, t_sr, g_sr);
+    }
+}
+
+extern "C" __global__ void nedo38_train_bwd_edges_kernel(
+    const float*  __restrict__ params,
+    const int*    __restrict__ tile_xy,
+    const uint4*  __restrict__ t_gb,
+    const float4* __restrict__ t_meta,
+    const half2*  __restrict__ t_var,
+    const float*  __restrict__ t_h,
+    const float4* __restrict__ t_cd_raw,
+    const float4* __restrict__ t_cs_raw,
+    const float4* __restrict__ t_cr_raw,
+    const float4* __restrict__ t_dz_d,
+    const float4* __restrict__ t_dz_s,
+    const float4* __restrict__ t_dz_r,
+    const float*  __restrict__ t_sd,
+    const float*  __restrict__ t_ss,
+    const float*  __restrict__ t_sr,
+    const float4* __restrict__ g_cd,
+    const float4* __restrict__ g_cs,
+    const float4* __restrict__ g_cr,
+    const float*  __restrict__ g_sd,
+    const float*  __restrict__ g_ss,
+    const float*  __restrict__ g_sr,
+    float* __restrict__ g_h,
+    float* __restrict__ g_params,
+    int n_tiles, int pass_k, int s_d, int s_s, int node_mode, int cap_d, int cap_s, int spec_only,
+    int W, int H,
+    float fx, float fy, float fz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float jx, float jy
+) {
+    __shared__ float s_ge[NEDO_OUT_DIM * (2 * NEDO_MAX_HD + NEDO_E_DIM) + NEDO_OUT_DIM];
+    NedoLayout L = nedo_get_layout(node_mode);
+    int n_ge = NEDO_OUT_DIM * L.edge_in + NEDO_OUT_DIM;
+    for (int i = threadIdx.x; i < n_ge; i += blockDim.x) s_ge[i] = 0.0f;
+    __syncthreads();
+
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n_tiles * NEDO_PAD_AREA) {
+        uint4 gbp = __ldg(&t_gb[idx]);
+        if (__uint_as_float(gbp.x) >= 0.0f) {
+            int t = idx / NEDO_PAD_AREA;
+            int rem = idx - t * NEDO_PAD_AREA;
+            int ly = rem / NEDO_PAD_W;
+            int lx = rem - ly * NEDO_PAD_W;
+            int base = t * NEDO_PAD_AREA;
+            int tx0 = __ldg(&tile_xy[t * 2 + 0]) - NEDO_TILE_HALO;
+            int ty0 = __ldg(&tile_xy[t * 2 + 1]) - NEDO_TILE_HALO;
+            int gx = tx0 + lx, gy = ty0 + ly;
+            float4 metap = __ldg(&t_meta[idx]);
+            float2 varp = __half22float2(__ldg(&t_var[idx]));
+            const float* hp = t_h + (size_t)idx * L.hd;
+
+            auto bwd_lobe = [&](int lobe, int s, int cm, const float4* c_raw_b, const float4* dz_b, const float* s_b, const float4* gc_b, const float* gs_b) {
+                float gamma = nedo38_gamma(cm);
+                float4 cf = __ldg(&c_raw_b[idx]);
+                float4 dzf = __ldg(&dz_b[idx]);
+                float4 gcf = __ldg(&gc_b[idx]);
+                float sp = (cm >= 1 && s_b) ? __ldg(&s_b[idx]) : 0.0f;
+                float gsp = (cm >= 1 && gs_b) ? __ldg(&gs_b[idx]) : 0.0f;
+                const float* we = params + L.off_we + lobe * L.edge_in;
+                float* s_we = s_ge + lobe * L.edge_in;
+                float* s_be = s_ge + NEDO_OUT_DIM * L.edge_in + lobe;
+
+                for (int e = 0; e < 4; ++e) {
+                    float c_raw = nedo_get_c_slot(cf, e);
+                    if (c_raw <= 0.0f) continue;
+                    int dx, dy; float kd;
+                    nedo_edge_offsets(e, s, &dx, &dy, &kd);
+                    int nlx = lx + dx, nly = ly + dy;
+                    if (nlx < 0 || nlx >= NEDO_PAD_W || nly < 0 || nly >= NEDO_PAD_W) continue;
+                    int qidx = base + nly * NEDO_PAD_W + nlx;
+                    float g_cr = nedo_get_c_slot(gcf, e);
+                    if (cm >= 1 && s_b && gs_b) {
+                        float sq = __ldg(&s_b[qidx]);
+                        float mpq = nedo38_denom(sp, sq, cm);
+                        g_cr = g_cr / mpq + gsp + __ldg(&gs_b[qidx]);
+                    }
+                    float raw_dz = nedo_get_c_slot(dzf, e);
+                    if (raw_dz <= -6.0f || raw_dz >= 6.0f) continue;
+                    float g_dz = g_cr * c_raw * (1.0f - c_raw / gamma);
+                    if (fabsf(g_dz) < 1e-18f) continue;
+
+                    float epq[NEDO_E_DIM], z_ana; int val;
+                    nedo38_edge_features_and_anchor(gx, gy, gbp, metap, varp, gx + dx, gy + dy, __ldg(&t_gb[qidx]), __ldg(&t_meta[qidx]), __half22float2(__ldg(&t_var[qidx])), pass_k, lobe, s, kd, cm, W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy, epq, &z_ana, &val);
+                    if (!val) continue;
+                    const float* hq = t_h + (size_t)qidx * L.hd;
+                    atomicAdd(s_be, g_dz);
+                    for (int i = 0; i < L.hd; ++i) {
+                        float diff = hp[i] - hq[i];
+                        float ad = fabsf(diff);
+                        float av = 0.5f * (hp[i] + hq[i]);
+                        atomicAdd(&s_we[i], g_dz * ad);
+                        atomicAdd(&s_we[L.hd + i], g_dz * av);
+                        float sgn = (diff > 0.0f) ? 1.0f : ((diff < 0.0f) ? -1.0f : 0.0f);
+                        atomicAdd(&g_h[(size_t)idx * L.hd + i], g_dz * (we[i] * sgn + we[L.hd + i] * 0.5f));
+                        atomicAdd(&g_h[(size_t)qidx * L.hd + i], g_dz * (-we[i] * sgn + we[L.hd + i] * 0.5f));
+                    }
+                    for (int i = 0; i < NEDO_E_DIM; ++i) {
+                        atomicAdd(&s_we[2 * L.hd + i], g_dz * epq[i]);
+                    }
+                }
+            };
+            if (!spec_only) bwd_lobe(0, s_d, cap_d, t_cd_raw, t_dz_d, t_sd, g_cd, g_sd);
+            bwd_lobe(1, s_s, cap_s, t_cs_raw, t_dz_s, t_ss, g_cs, g_ss);
+            if (!spec_only && pass_k == 0 && t_cr_raw && t_dz_r && g_cr) {
+                bwd_lobe(2, 1, cap_d, t_cr_raw, t_dz_r, t_sr, g_cr, g_sr);
+            }
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n_ge; i += blockDim.x) {
+        if (s_ge[i] != 0.0f) atomicAdd(&g_params[L.off_we + i], s_ge[i]);
+    }
+}
+
+__device__ __forceinline__ float nedo38_silu_fast(float x) {
+    float xc = fminf(fmaxf(x, -16.0f), 16.0f);
+    return x / (1.0f + __expf(-xc));
+}
+
+// Fused R^(0) extraction + var_hist[cur] update + optional vectorized H8 (16->24->24->8) node embed!
+// Eliminates WMMA register/SMEM pressure and removes 1 full-screen 921K-px launch + 16MB redundant reads.
+template<int DO_EMB>
+__device__ __forceinline__ void nedo38_prep_embed_impl(
+    const float*  __restrict__ params,
+    const float4* __restrict__ diff_hist,
+    const float4* __restrict__ spec_hist,
+    const float4* __restrict__ dir_hist,
+    const float4* __restrict__ diff_cur,
+    const float4* __restrict__ spec_cur,
+    const float4* __restrict__ diff_prev_w,
+    const float4* __restrict__ spec_prev_w,
+    const float4* __restrict__ chat_d,
+    const float4* __restrict__ chat_s,
+    const uint4*  __restrict__ pack_gb,
+    const float4* __restrict__ meta_prev_w,
+    const half2*  __restrict__ var_hist_prev,
+    half2* __restrict__ var_hist_cur,
+    NedoHalf4* __restrict__ r_d_out,
+    NedoHalf4* __restrict__ r_s_out,
+    NedoHalf4* __restrict__ r_r_out,
+    half* __restrict__ h_out,
+    int W, int H
+) {
+    __shared__ float s_p[1208];
+    if (DO_EMB) {
+        for (int i = threadIdx.x; i < 1208; i += blockDim.x) s_p[i] = __ldg(&params[i]);
+        __syncthreads();
+    }
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pix >= W * H) return;
+    uint4 gb = __ldg(&pack_gb[pix]);
+    if (__uint_as_float(gb.x) < 0.0f) {
+        NedoHalf4 z = nedo_f3_to_h4(0.0f, 0.0f, 0.0f);
+        r_d_out[pix] = z; r_s_out[pix] = z; r_r_out[pix] = z;
+        var_hist_cur[pix] = __floats2half2_rn(0.0f, 0.0f);
+        if (DO_EMB) {
+            *reinterpret_cast<uint4*>(h_out + (size_t)pix * 8) = make_uint4(0U, 0U, 0U, 0U);
+        }
+        return;
+    }
+    float4 dh = __ldg(&diff_hist[pix]);
+    float4 sh = __ldg(&spec_hist[pix]);
+    float4 rh = __ldg(&dir_hist[pix]);
+    float4 cd = __ldg(&chat_d[pix]);
+    float4 cs = __ldg(&chat_s[pix]);
+    r_d_out[pix] = nedo_f3_to_h4(dh.x - cd.x, dh.y - cd.y, dh.z - cd.z);
+    r_s_out[pix] = nedo_f3_to_h4(sh.x - cs.x, sh.y - cs.y, sh.z - cs.z);
+    r_r_out[pix] = nedo_f3_to_h4(rh.x, rh.y, rh.z);
+
+    float4 dc = __ldg(&diff_cur[pix]);
+    float4 sc = __ldg(&spec_cur[pix]);
+    float4 dpw = __ldg(&diff_prev_w[pix]);
+    float4 spw = __ldg(&spec_prev_w[pix]);
+    half2 vh_p = __ldg(&var_hist_prev[pix]);
+    float2 vp = __half22float2(vh_p);
+    float dd_l = nedo_luma3(dc.x - dpw.x, dc.y - dpw.y, dc.z - dpw.z);
+    float ds_l = nedo_luma3(sc.x - spw.x, sc.y - spw.y, sc.z - spw.z);
+    float vd_n = fminf(dd_l * dd_l, 100.0f);
+    float vs_n = fminf(ds_l * ds_l, 100.0f);
+    float vd_out = (dpw.w < 0.05f) ? vd_n : (0.85f * fmaxf(vp.x, 0.0f) + 0.15f * vd_n);
+    float vs_out = (spw.w < 0.05f) ? vs_n : (0.85f * fmaxf(vp.y, 0.0f) + 0.15f * vs_n);
+    var_hist_cur[pix] = __floats2half2_rn(fminf(vd_out, 100.0f), fminf(vs_out, 100.0f));
+
+    if (DO_EMB) {
+        float4 meta = __ldg(&meta_prev_w[pix]);
+        float3 n = nedo_unpack_oct16(gb.y);
+        float2 rh2 = __half22float2(*reinterpret_cast<const half2*>(&gb.z));
+        float x[16];
+        x[0] = n.x; x[1] = n.y; x[2] = n.z;
+        x[3] = __logf(1.0f + fmaxf(__uint_as_float(gb.x), 0.0f)) * 0.25f;
+        x[4] = rh2.x;
+        x[5] = __logf(1.0f + fmaxf(rh2.y, 0.0f)) * 0.25f;
+        x[6] = __logf(1.0f + fmaxf(meta.z, 0.0f)) * 0.25f;
+        x[7] = __logf(1.0f + fmaxf(meta.w, 0.0f)) * 0.25f;
+        x[8] = __logf(1.0f + fmaxf(vp.x, 0.0f)) * 0.25f;
+        x[9] = __logf(1.0f + fmaxf(vp.y, 0.0f)) * 0.25f;
+        x[10] = fminf(fmaxf(meta.x * (1.0f / 12.0f), 0.0f), 1.0f);
+        x[11] = fminf(fmaxf(meta.y * (1.0f / 16.0f), 0.0f), 1.0f);
+        x[12] = 1.0f / 7.0f;
+        x[13] = 0.0f; x[14] = 0.0f; x[15] = 0.0f;
+
+        float a0[24], a1[24];
+        #pragma unroll
+        for (int i = 0; i < 24; ++i) {
+            float s = s_p[384 + i];
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) s += s_p[i * 16 + j] * x[j];
+            a0[i] = nedo38_silu_fast(s);
+        }
+        #pragma unroll
+        for (int i = 0; i < 24; ++i) {
+            float s = s_p[984 + i];
+            #pragma unroll
+            for (int j = 0; j < 24; ++j) s += s_p[408 + i * 24 + j] * a0[j];
+            a1[i] = nedo38_silu_fast(s);
+        }
+        half2 h2[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float s0 = s_p[1200 + 2 * i];
+            float s1 = s_p[1200 + 2 * i + 1];
+            #pragma unroll
+            for (int j = 0; j < 24; ++j) {
+                float av = a1[j];
+                s0 += s_p[1008 + (2 * i) * 24 + j] * av;
+                s1 += s_p[1008 + (2 * i + 1) * 24 + j] * av;
+            }
+            h2[i] = __floats2half2_rn(s0, s1);
+        }
+        uint4 pack;
+        pack.x = *reinterpret_cast<unsigned int*>(&h2[0]);
+        pack.y = *reinterpret_cast<unsigned int*>(&h2[1]);
+        pack.z = *reinterpret_cast<unsigned int*>(&h2[2]);
+        pack.w = *reinterpret_cast<unsigned int*>(&h2[3]);
+        *reinterpret_cast<uint4*>(h_out + (size_t)pix * 8) = pack;
+    }
+}
+
+extern "C" __global__ void nedo38_prep_r0_only_kernel(
+    const float* __restrict__ params,
+    const float4* __restrict__ diff_hist, const float4* __restrict__ spec_hist, const float4* __restrict__ dir_hist,
+    const float4* __restrict__ diff_cur, const float4* __restrict__ spec_cur,
+    const float4* __restrict__ diff_prev_w, const float4* __restrict__ spec_prev_w,
+    const float4* __restrict__ chat_d, const float4* __restrict__ chat_s,
+    const uint4* __restrict__ pack_gb, const float4* __restrict__ meta_prev_w,
+    const half2* __restrict__ var_hist_prev, half2* __restrict__ var_hist_cur,
+    NedoHalf4* __restrict__ r_d_out, NedoHalf4* __restrict__ r_s_out, NedoHalf4* __restrict__ r_r_out,
+    half* __restrict__ h_out, int W, int H
+) {
+    nedo38_prep_embed_impl<0>(params, diff_hist, spec_hist, dir_hist, diff_cur, spec_cur, diff_prev_w, spec_prev_w, chat_d, chat_s, pack_gb, meta_prev_w, var_hist_prev, var_hist_cur, r_d_out, r_s_out, r_r_out, h_out, W, H);
+}
+
+extern "C" __global__ void nedo38_prep_and_h8_embed_kernel(
+    const float* __restrict__ params,
+    const float4* __restrict__ diff_hist, const float4* __restrict__ spec_hist, const float4* __restrict__ dir_hist,
+    const float4* __restrict__ diff_cur, const float4* __restrict__ spec_cur,
+    const float4* __restrict__ diff_prev_w, const float4* __restrict__ spec_prev_w,
+    const float4* __restrict__ chat_d, const float4* __restrict__ chat_s,
+    const uint4* __restrict__ pack_gb, const float4* __restrict__ meta_prev_w,
+    const half2* __restrict__ var_hist_prev, half2* __restrict__ var_hist_cur,
+    NedoHalf4* __restrict__ r_d_out, NedoHalf4* __restrict__ r_s_out, NedoHalf4* __restrict__ r_r_out,
+    half* __restrict__ h_out, int W, int H
+) {
+    nedo38_prep_embed_impl<1>(params, diff_hist, spec_hist, dir_hist, diff_cur, spec_cur, diff_prev_w, spec_prev_w, chat_d, chat_s, pack_gb, meta_prev_w, var_hist_prev, var_hist_cur, r_d_out, r_s_out, r_r_out, h_out, W, H);
+}
+
+// ---------- exp_038 Fast Runtime Kernels (HD=8 / node_mode=2, lobe_mode in {0, 1}, cap in {0, 2}) ----------
+
+template<int FROZEN>
+__device__ __forceinline__ void nedo38_inline_eval_lobe_h8(
+    int xp, int yp, float tp, float3 np, float rp, float htp, unsigned int midp, float3 ptp, float2 mp, float2 vp, const half* __restrict__ hp,
+    int xq, int yq, uint4 gbq, float2 mq, float2 vq, const half* __restrict__ hq,
+    int pass_k, int stride, float kd, int lobe_mode, int cap_d, int cap_s,
+    const float* __restrict__ s_we, const float* __restrict__ s_be,
+    int W, int H, float fx, float fy, float fz, float rx, float ry, float rz, float ux, float uy, float uz, float jx, float jy,
+    int do_d, int do_s, int do_r,
+    float* w_d_out, float* c_s_out, float* w_r_out
+) {
+    *w_d_out = 0.0f; *c_s_out = 0.0f; *w_r_out = 0.0f;
+    float tq = __uint_as_float(gbq.x);
+    if (tq < 0.0f) return;
+    float3 nq = nedo_unpack_oct16(gbq.y);
+    float nd = fmaxf(fminf(np.x * nq.x + np.y * nq.y + np.z * nq.z, 1.0f), 0.0f);
+    float2 rhq = __half22float2(*reinterpret_cast<const half2*>(&gbq.z));
+    float rq = rhq.x, htq = rhq.y;
+    bool same_m = (midp == gbq.w);
+    float r_mean = 0.5f * (rp + rq);
+    float dr = fabsf(rp - rq);
+
+    // Early geometric rejection BEFORE reconstruct_rel_pos() (matches H9 speed!)
+    bool cand_d = do_d && (nd >= 0.72f);
+    bool cand_r = do_r && (pass_k == 0 && same_m && nd >= 0.85f);
+    bool cand_s = false, is_mir = false, bumpy = true;
+    if (do_s && same_m) {
+        bool act = (pass_k == 0) || (pass_k == 1 && rp >= 0.12f && rq >= 0.12f) || (pass_k == 2 && rp >= 0.22f && rq >= 0.22f);
+        if (act) {
+            is_mir = (pass_k == 0) && (r_mean < 0.055f);
+            bumpy = (pass_k == 2) ? true : (!is_mir && r_mean >= 0.14f);
+            float nd_min = is_mir ? 0.96f : (bumpy ? 0.68f : 0.88f);
+            float dr_tol = is_mir ? 0.02f : (bumpy ? (0.05f + 0.12f * r_mean) : 0.04f);
+            bool ok_ht = true;
+            if (is_mir && (htp > 0.02f || htq > 0.02f)) {
+                ok_ht = (htp > 0.02f && htq > 0.02f && fabsf(htp - htq) <= fmaxf(0.18f * fmaxf(htp, htq), 0.20f));
+            }
+            cand_s = (nd >= nd_min && dr <= dr_tol && ok_ht);
+        }
+    }
+    if (!cand_d && !cand_s && !cand_r) return;
+
+    float3 ptq = nedo_reconstruct_rel_pos(xq, yq, tq, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+    float vx = ptq.x - ptp.x, vy = ptq.y - ptp.y, vz = ptq.z - ptp.z;
+    float dp_p = fabsf(vx * np.x + vy * np.y + vz * np.z);
+    float dp_sym = (lobe_mode == 1 && !cand_s) ? dp_p : fmaxf(dp_p, fabsf(vx * nq.x + vy * nq.y + vz * nq.z));
+    float t_ref_d = (lobe_mode == 1) ? tp : fmaxf(0.5f * (tp + tq), 0.0f);
+    float t_sym = fmaxf(0.5f * (tp + tq), 0.0f);
+
+    float pd_mul = (pass_k == 0) ? 1.25f : ((pass_k == 1) ? 1.75f : 2.75f);
+    float sigma_pd = fmaxf(0.045f * t_ref_d, 0.018f) * pd_mul;
+    float sigma_ps = fmaxf(0.030f * t_sym, 0.012f);
+    float sigma_pr = fmaxf(0.022f * t_ref_d, 0.009f);
+
+    float dp_d_chk = (lobe_mode == 1) ? dp_p : dp_sym;
+    bool vd = cand_d && (dp_d_chk <= sigma_pd * 4.0f);
+    bool vr = cand_r && (dp_d_chk <= sigma_pr * 3.5f);
+    float dp_tol = is_mir ? (sigma_ps * 2.0f) : (bumpy ? (sigma_ps * 4.0f) : (sigma_ps * 3.5f));
+    bool vs = cand_s && (dp_sym <= dp_tol);
+    if (!vd && !vs && !vr) return;
+
+    // Exact H9 row-normalized diffuse/direct shortcut when lobe_mode == 1 (ZERO h dot products!)
+    if (lobe_mode == 1) {
+        if (vd) {
+            float k_mul = (pass_k == 2) ? 0.5f : 1.0f;
+            *w_d_out = k_mul * kd * nedo_pow64(nd) * __expf(-dp_p / sigma_pd) * (same_m ? 1.0f : 0.35f);
+        }
+        if (vr) {
+            *w_r_out = 0.225f * nedo_pow128(nd) * __expf(-dp_p / sigma_pr);
+        }
+        if (!vs) return;
+    }
+
+    bool need_nn = !FROZEN && (vs || (lobe_mode == 0 && (vd || vr)));
+    float h_part[3] = {0.0f, 0.0f, 0.0f};
+    if (need_nn) {
+        const int ein = 24;
+        float e0 = nd, e2 = same_m ? 1.0f : 0.0f, e3 = r_mean, e4 = dr;
+        float e5 = __logf(1.0f + 0.5f * (fabsf(mp.x - mq.x) + fabsf(mp.y - mq.y))) * 0.25f;
+        float e6 = __logf(1.0f + 0.25f * (fmaxf(vp.x, 0.0f) + fmaxf(vq.x, 0.0f) + fmaxf(vp.y, 0.0f) + fmaxf(vq.y, 0.0f))) * 0.25f;
+        float e7 = (float)stride * (1.0f / 7.0f);
+        bool nn_d = (lobe_mode == 0) && vd;
+        bool nn_r = (lobe_mode == 0) && vr;
+        const float* wd = s_we;
+        const float* ws = s_we + ein;
+        const float* wr = s_we + 2 * ein;
+        float sd_h = nn_d ? s_be[0] : 0.0f;
+        float ss_h = vs   ? s_be[1] : 0.0f;
+        float sr_h = nn_r ? s_be[2] : 0.0f;
+        // Vectorized half2 dot products (safe for both __shared__ and global memory!)
+        const uint4 hpu = *reinterpret_cast<const uint4*>(hp);
+        const uint4 hqu = *reinterpret_cast<const uint4*>(hq);
+        const half2 hp2[4] = {
+            *reinterpret_cast<const half2*>(&hpu.x),
+            *reinterpret_cast<const half2*>(&hpu.y),
+            *reinterpret_cast<const half2*>(&hpu.z),
+            *reinterpret_cast<const half2*>(&hpu.w),
+        };
+        const half2 hq2[4] = {
+            *reinterpret_cast<const half2*>(&hqu.x),
+            *reinterpret_cast<const half2*>(&hqu.y),
+            *reinterpret_cast<const half2*>(&hqu.z),
+            *reinterpret_cast<const half2*>(&hqu.w),
+        };
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            float2 vf = __half22float2(hp2[g]);
+            float2 wf = __half22float2(hq2[g]);
+            float ad0 = fabsf(vf.x - wf.x), av0 = 0.5f * (vf.x + wf.x);
+            float ad1 = fabsf(vf.y - wf.y), av1 = 0.5f * (vf.y + wf.y);
+            int i0 = 2 * g, i1 = 2 * g + 1;
+            if (nn_d) sd_h += wd[i0]*ad0 + wd[i1]*ad1 + wd[8+i0]*av0 + wd[8+i1]*av1;
+            if (vs)   ss_h += ws[i0]*ad0 + ws[i1]*ad1 + ws[8+i0]*av0 + ws[8+i1]*av1;
+            if (nn_r) sr_h += wr[i0]*ad0 + wr[i1]*ad1 + wr[8+i0]*av0 + wr[8+i1]*av1;
+        }
+        if (nn_d) {
+            float e1 = fminf(dp_sym / fmaxf(sigma_pd, 1e-4f), 8.0f) * 0.25f;
+            h_part[0] = sd_h + wd[16]*e0 + wd[17]*e1 + wd[18]*e2 + wd[19]*e3 + wd[20]*e4 + wd[21]*e5 + wd[22]*e6 + wd[23]*e7;
+        }
+        if (vs) {
+            float e1 = fminf(dp_sym / fmaxf(sigma_ps, 1e-4f), 8.0f) * 0.25f;
+            h_part[1] = ss_h + ws[16]*e0 + ws[17]*e1 + ws[18]*e2 + ws[19]*e3 + ws[20]*e4 + ws[21]*e5 + ws[22]*e6 + ws[23]*e7;
+        }
+        if (nn_r) {
+            float e1 = fminf(dp_sym / fmaxf(sigma_pr, 1e-4f), 8.0f) * 0.25f;
+            h_part[2] = sr_h + wr[16]*e0 + wr[17]*e1 + wr[18]*e2 + wr[19]*e3 + wr[20]*e4 + wr[21]*e5 + wr[22]*e6 + wr[23]*e7;
+        }
+    }
+    if (lobe_mode == 0) {
+        float gd = nedo38_gamma(cap_d);
+        if (vd) {
+            float w0 = ((pass_k == 2) ? 0.5f : 1.0f) * kd * nedo_pow64(nd) * __expf(-dp_sym / sigma_pd) * (same_m ? 1.0f : 0.35f);
+            *w_d_out = gd * (FROZEN ? nedo38_sig_logit_add(w0, 0.0f, cap_d) : nedo38_sig_logit_add(w0, h_part[0], cap_d));
+        }
+        if (vr) {
+            float w0 = 0.225f * nedo_pow128(nd) * __expf(-dp_sym / sigma_pr);
+            *w_r_out = gd * (FROZEN ? nedo38_sig_logit_add(w0, 0.0f, cap_d) : nedo38_sig_logit_add(w0, h_part[2], cap_d));
+        }
+    }
+    if (vs) {
+        float gs = nedo38_gamma(cap_s);
+        float nd_p = is_mir ? nedo_pow128(nd) : (bumpy ? nedo_pow16(nd) : nedo_pow128(nd));
+        float dr_sig = is_mir ? 0.015f : (bumpy ? 0.05f : 0.03f);
+        float k_mul = (pass_k == 0) ? 1.0f : ((pass_k == 1) ? 0.80f : 0.55f);
+        float w0 = k_mul * kd * nd_p * __expf(-dp_sym / sigma_ps - dr / dr_sig);
+        *c_s_out = gs * (FROZEN ? nedo38_sig_logit_add(w0, 0.0f, cap_s) : nedo38_sig_logit_add(w0, h_part[1], cap_s));
+    }
+}
+
+template<int FROZEN>
+__device__ __forceinline__ void nedo38_fused_k0_impl(
+    const float* __restrict__ params,
+    const uint4* __restrict__ pack_gb,
+    const float4* __restrict__ meta_prev_w,
+    const half2* __restrict__ var_hist_prev,
+    const half* __restrict__ h_in,
+    const NedoHalf4* __restrict__ rd_in,
+    const NedoHalf4* __restrict__ rs_in,
+    const NedoHalf4* __restrict__ rr_in,
+    NedoHalf4* __restrict__ rd_out,
+    NedoHalf4* __restrict__ rs_out,
+    NedoHalf4* __restrict__ rr_out,
+    int W, int H, int lobe_mode, int cap_d, int cap_s,
+    const half* __restrict__ s_d_sum,
+    const half* __restrict__ s_s_sum,
+    const half* __restrict__ s_r_sum,
+    float fx, float fy, float fz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float jx, float jy
+) {
+    __shared__ float s_we[72];
+    __shared__ float s_be[3];
+    __shared__ uint4 s_gb[18 * 18];
+    __shared__ half2 s_met[18 * 18];
+    __shared__ half2 s_var[18 * 18];
+    __shared__ NedoHalf4 s_d[18 * 18];
+    __shared__ NedoHalf4 s_s[18 * 18];
+    __shared__ NedoHalf4 s_r[18 * 18];
+    __shared__ half s_h[18 * 18 * 8];
+
+    int bx = (int)blockIdx.x * 16;
+    int by = (int)blockIdx.y * 16;
+    int tid = (int)threadIdx.y * 16 + (int)threadIdx.x;
+    if (!FROZEN) {
+        if (tid < 72) s_we[tid] = __ldg(&params[1208 + tid]);
+        if (tid < 3) s_be[tid] = __ldg(&params[1280 + tid]);
+    }
+    for (int i = tid; i < 18 * 18; i += 256) {
+        int ty = i / 18, tx = i - ty * 18;
+        int gx = bx + tx - 1, gy = by + ty - 1;
+        if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
+            int p = gy * W + gx;
+            uint4 gb = __ldg(&pack_gb[p]);
+            s_gb[i] = gb;
+            if (__uint_as_float(gb.x) >= 0.0f) {
+                s_d[i] = nedo_ldg_h4(&rd_in[p]);
+                s_s[i] = nedo_ldg_h4(&rs_in[p]);
+                s_r[i] = nedo_ldg_h4(&rr_in[p]);
+                if (!FROZEN) {
+                    float4 m = __ldg(&meta_prev_w[p]);
+                    s_met[i] = __floats2half2_rn(m.z, m.w);
+                    s_var[i] = __ldg(&var_hist_prev[p]);
+                    uint4 hv = __ldg(reinterpret_cast<const uint4*>(h_in + (size_t)p * 8));
+                    *reinterpret_cast<uint4*>(&s_h[i * 8]) = hv;
+                }
+            } else {
+                NedoHalf4 z = nedo_f3_to_h4(0, 0, 0);
+                s_d[i] = z; s_s[i] = z; s_r[i] = z;
+                s_met[i] = __floats2half2_rn(0, 0); s_var[i] = __floats2half2_rn(0, 0);
+            }
+        } else {
+            s_gb[i] = make_uint4(__float_as_uint(-1.0f), 0U, 0U, 0U);
+        }
+    }
+    __syncthreads();
+
+    int x = bx + (int)threadIdx.x;
+    int y = by + (int)threadIdx.y;
+    if (x >= W || y >= H) return;
+    int pix = y * W + x;
+    int si = ((int)threadIdx.y + 1) * 18 + ((int)threadIdx.x + 1);
+    uint4 gbp = s_gb[si];
+    if (__uint_as_float(gbp.x) < 0.0f) {
+        NedoHalf4 z = nedo_f3_to_h4(0, 0, 0);
+        rd_out[pix] = z; rs_out[pix] = z; rr_out[pix] = z;
+        return;
+    }
+    float3 rp_d = nedo_h4_to_f3(s_d[si]);
+    float3 rp_s = nedo_h4_to_f3(s_s[si]);
+    float3 rp_r = nedo_h4_to_f3(s_r[si]);
+    float3 ad = rp_d, as_ = rp_s, ar = rp_r;
+    float d_ws = 1.0f, r_ws = 1.0f;
+    float tp = __uint_as_float(gbp.x);
+    float3 np = nedo_unpack_oct16(gbp.y);
+    float2 rhp = __half22float2(*reinterpret_cast<const half2*>(&gbp.z));
+    float3 ptp = nedo_reconstruct_rel_pos(x, y, tp, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+    float2 mp = !FROZEN ? __half22float2(s_met[si]) : make_float2(0.0f, 0.0f);
+    float2 vp = !FROZEN ? __half22float2(s_var[si]) : make_float2(0.0f, 0.0f);
+    float sp_d = (lobe_mode == 0 && cap_d >= 1 && s_d_sum) ? __half2float(__ldg(&s_d_sum[pix])) : 0.0f;
+    float sp_s = (cap_s >= 1 && s_s_sum) ? __half2float(__ldg(&s_s_sum[pix])) : 0.0f;
+    float sp_r = (lobe_mode == 0 && cap_d >= 1 && s_r_sum) ? __half2float(__ldg(&s_r_sum[pix])) : 0.0f;
+
+    #pragma unroll
+    for (int dy = -1; dy <= 1; ++dy) {
+        #pragma unroll
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int xq = x + dx, yq = y + dy;
+            if (xq < 0 || xq >= W || yq < 0 || yq >= H) continue;
+            int qi = si + dy * 18 + dx;
+            uint4 gbq = s_gb[qi];
+            if (__uint_as_float(gbq.x) < 0.0f) continue;
+            float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+            float2 mq = !FROZEN ? __half22float2(s_met[qi]) : make_float2(0.0f, 0.0f);
+            float2 vq = !FROZEN ? __half22float2(s_var[qi]) : make_float2(0.0f, 0.0f);
+            int qp = yq * W + xq;
+            float wd, cs, wr;
+            nedo38_inline_eval_lobe_h8<FROZEN>(
+                x, y, tp, np, rhp.x, rhp.y, gbp.w, ptp, mp, vp, &s_h[si * 8],
+                xq, yq, gbq, mq, vq, &s_h[qi * 8],
+                0, 1, kd, lobe_mode, cap_d, cap_s, s_we, s_be, W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy,
+                1, 1, 1, &wd, &cs, &wr
+            );
+            if (wd > 0.0f) {
+                float3 rq = nedo_h4_to_f3(s_d[qi]);
+                if (lobe_mode == 1) {
+                    ad.x += wd * rq.x; ad.y += wd * rq.y; ad.z += wd * rq.z; d_ws += wd;
+                } else {
+                    float cd = (cap_d >= 1 && s_d_sum) ? (wd / nedo38_denom(sp_d, __half2float(__ldg(&s_d_sum[qp])), cap_d)) : wd;
+                    ad.x += cd * (rq.x - rp_d.x); ad.y += cd * (rq.y - rp_d.y); ad.z += cd * (rq.z - rp_d.z);
+                }
+            }
+            if (cs > 0.0f) {
+                float cs_n = (cap_s >= 1 && s_s_sum) ? (cs / nedo38_denom(sp_s, __half2float(__ldg(&s_s_sum[qp])), cap_s)) : cs;
+                float3 rq = nedo_h4_to_f3(s_s[qi]);
+                as_.x += cs_n * (rq.x - rp_s.x); as_.y += cs_n * (rq.y - rp_s.y); as_.z += cs_n * (rq.z - rp_s.z);
+            }
+            if (wr > 0.0f) {
+                float3 rq = nedo_h4_to_f3(s_r[qi]);
+                if (lobe_mode == 1) {
+                    ar.x += wr * rq.x; ar.y += wr * rq.y; ar.z += wr * rq.z; r_ws += wr;
+                } else {
+                    float cr = (cap_d >= 1 && s_r_sum) ? (wr / nedo38_denom(sp_r, __half2float(__ldg(&s_r_sum[qp])), cap_d)) : wr;
+                    ar.x += cr * (rq.x - rp_r.x); ar.y += cr * (rq.y - rp_r.y); ar.z += cr * (rq.z - rp_r.z);
+                }
+            }
+        }
+    }
+    if (lobe_mode == 1) {
+        float idw = 1.0f / fmaxf(d_ws, 1e-8f);
+        float irw = 1.0f / fmaxf(r_ws, 1e-8f);
+        ad.x *= idw; ad.y *= idw; ad.z *= idw;
+        ar.x *= irw; ar.y *= irw; ar.z *= irw;
+    }
+    rd_out[pix] = nedo_f3_to_h4(ad.x, ad.y, ad.z);
+    rs_out[pix] = nedo_f3_to_h4(as_.x, as_.y, as_.z);
+    rr_out[pix] = nedo_f3_to_h4(ar.x, ar.y, ar.z);
+}
+
+extern "C" __global__ void nedo38_fused_k0_h8_kernel(
+    const float* __restrict__ params, const uint4* __restrict__ pack_gb,
+    const float4* __restrict__ meta_prev_w, const half2* __restrict__ var_hist_prev,
+    const half* __restrict__ h_in,
+    const NedoHalf4* __restrict__ rd_in, const NedoHalf4* __restrict__ rs_in, const NedoHalf4* __restrict__ rr_in,
+    NedoHalf4* __restrict__ rd_out, NedoHalf4* __restrict__ rs_out, NedoHalf4* __restrict__ rr_out,
+    int W, int H, int lobe_mode, int cap_d, int cap_s,
+    const half* __restrict__ s_d_sum, const half* __restrict__ s_s_sum, const half* __restrict__ s_r_sum,
+    float fx, float fy, float fz, float rx, float ry, float rz, float ux, float uy, float uz, float jx, float jy
+) {
+    nedo38_fused_k0_impl<0>(params, pack_gb, meta_prev_w, var_hist_prev, h_in, rd_in, rs_in, rr_in, rd_out, rs_out, rr_out, W, H, lobe_mode, cap_d, cap_s, s_d_sum, s_s_sum, s_r_sum, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy);
+}
+
+extern "C" __global__ void nedo38_fused_k0_frozen_kernel(
+    const float* __restrict__ params, const uint4* __restrict__ pack_gb,
+    const float4* __restrict__ meta_prev_w, const half2* __restrict__ var_hist_prev,
+    const half* __restrict__ h_in,
+    const NedoHalf4* __restrict__ rd_in, const NedoHalf4* __restrict__ rs_in, const NedoHalf4* __restrict__ rr_in,
+    NedoHalf4* __restrict__ rd_out, NedoHalf4* __restrict__ rs_out, NedoHalf4* __restrict__ rr_out,
+    int W, int H, int lobe_mode, int cap_d, int cap_s,
+    const half* __restrict__ s_d_sum, const half* __restrict__ s_s_sum, const half* __restrict__ s_r_sum,
+    float fx, float fy, float fz, float rx, float ry, float rz, float ux, float uy, float uz, float jx, float jy
+) {
+    nedo38_fused_k0_impl<1>(params, pack_gb, meta_prev_w, var_hist_prev, h_in, rd_in, rs_in, rr_in, rd_out, rs_out, rr_out, W, H, lobe_mode, cap_d, cap_s, s_d_sum, s_s_sum, s_r_sum, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy);
+}
+
+template<int FROZEN>
+__device__ __forceinline__ void nedo38_fused_k_impl(
+    const float* __restrict__ params,
+    const uint4* __restrict__ pack_gb,
+    const float4* __restrict__ meta_prev_w,
+    const half2* __restrict__ var_hist_prev,
+    const half* __restrict__ h_in,
+    const NedoHalf4* __restrict__ rd_in,
+    const NedoHalf4* __restrict__ rs_in,
+    const NedoHalf4* __restrict__ rr_in,
+    NedoHalf4* __restrict__ rd_out,
+    NedoHalf4* __restrict__ rs_out,
+    const float4* __restrict__ vol_in,
+    const float4* __restrict__ g_diff_alb,
+    const float4* __restrict__ g_spec_alb,
+    const float4* __restrict__ g_emit,
+    const float4* __restrict__ chat_d_in,
+    const float4* __restrict__ chat_s_in,
+    float* __restrict__ out_rgb,
+    int W, int H, int pass_k, int s_d, int s_s, int lobe_mode, int cap_d, int cap_s, int do_comp,
+    const half* __restrict__ s_d_sum,
+    const half* __restrict__ s_s_sum,
+    float fx, float fy, float fz,
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float jx, float jy
+) {
+    __shared__ float s_we[72];
+    __shared__ float s_be[3];
+    if (!FROZEN) {
+        if (threadIdx.x < 72) s_we[threadIdx.x] = __ldg(&params[1208 + threadIdx.x]);
+        if (threadIdx.x < 3) s_be[threadIdx.x] = __ldg(&params[1280 + threadIdx.x]);
+        __syncthreads();
+    }
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pix >= W * H) return;
+    uint4 gbp = __ldg(&pack_gb[pix]);
+    if (__uint_as_float(gbp.x) < 0.0f) {
+        if (!do_comp) {
+            NedoHalf4 z = nedo_f3_to_h4(0, 0, 0);
+            rd_out[pix] = z; rs_out[pix] = z;
+        } else {
+            float4 em = __ldg(&g_emit[pix]);
+            out_rgb[pix * 3 + 0] = (isfinite(em.x) && em.x > 0.0f) ? em.x : 0.0f;
+            out_rgb[pix * 3 + 1] = (isfinite(em.y) && em.y > 0.0f) ? em.y : 0.0f;
+            out_rgb[pix * 3 + 2] = (isfinite(em.z) && em.z > 0.0f) ? em.z : 0.0f;
+        }
+        return;
+    }
+    int x = pix % W, y = pix / W;
+    float4 m4 = !FROZEN ? __ldg(&meta_prev_w[pix]) : make_float4(0,0,0,0);
+    float2 mp = make_float2(m4.z, m4.w);
+    float2 vp = !FROZEN ? __half22float2(__ldg(&var_hist_prev[pix])) : make_float2(0,0);
+    const half* hp = h_in + (size_t)pix * 8;
+    float sp_d = (lobe_mode == 0 && cap_d >= 1 && s_d_sum) ? __half2float(__ldg(&s_d_sum[pix])) : 0.0f;
+    float sp_s = (cap_s >= 1 && s_s_sum) ? __half2float(__ldg(&s_s_sum[pix])) : 0.0f;
+
+    float3 rp_d = nedo_h4_to_f3(nedo_ldg_h4(&rd_in[pix]));
+    float3 ad = rp_d;
+    float d_ws = 1.0f;
+    float tp = __uint_as_float(gbp.x);
+    float3 np = nedo_unpack_oct16(gbp.y);
+    float2 rhp = __half22float2(*reinterpret_cast<const half2*>(&gbp.z));
+    float3 ptp = nedo_reconstruct_rel_pos(x, y, tp, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+    #pragma unroll
+    for (int dy = -1; dy <= 1; ++dy) {
+        int yq = y + dy * s_d; if (yq < 0 || yq >= H) continue;
+        #pragma unroll
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int xq = x + dx * s_d; if (xq < 0 || xq >= W) continue;
+            int qp = yq * W + xq;
+            uint4 gbq = __ldg(&pack_gb[qp]);
+            if (__uint_as_float(gbq.x) < 0.0f) continue;
+            float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+            float4 mq4 = (lobe_mode == 0 && !FROZEN) ? __ldg(&meta_prev_w[qp]) : make_float4(0,0,0,0);
+            float2 vq = (lobe_mode == 0 && !FROZEN) ? __half22float2(__ldg(&var_hist_prev[qp])) : make_float2(0,0);
+            float wd, cs_u, wr_u;
+            nedo38_inline_eval_lobe_h8<FROZEN>(
+                x, y, tp, np, rhp.x, rhp.y, gbp.w, ptp, mp, vp, hp,
+                xq, yq, gbq, make_float2(mq4.z, mq4.w), vq, h_in + (size_t)qp * 8,
+                pass_k, s_d, kd, lobe_mode, cap_d, cap_s, s_we, s_be, W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy,
+                1, 0, 0, &wd, &cs_u, &wr_u
+            );
+            if (wd > 0.0f) {
+                float3 rq = nedo_h4_to_f3(nedo_ldg_h4(&rd_in[qp]));
+                if (lobe_mode == 1) {
+                    ad.x += wd * rq.x; ad.y += wd * rq.y; ad.z += wd * rq.z; d_ws += wd;
+                } else {
+                    float cd = (cap_d >= 1 && s_d_sum) ? (wd / nedo38_denom(sp_d, __half2float(__ldg(&s_d_sum[qp])), cap_d)) : wd;
+                    ad.x += cd * (rq.x - rp_d.x); ad.y += cd * (rq.y - rp_d.y); ad.z += cd * (rq.z - rp_d.z);
+                }
+            }
+        }
+    }
+    if (lobe_mode == 1) {
+        float idw = 1.0f / fmaxf(d_ws, 1e-8f);
+        ad.x *= idw; ad.y *= idw; ad.z *= idw;
+    }
+
+    float3 rp_s = nedo_h4_to_f3(nedo_ldg_h4(&rs_in[pix]));
+    float3 as_ = rp_s;
+    float r_min = (pass_k == 1) ? 0.12f : 0.22f;
+    if (rhp.x >= r_min) {
+        #pragma unroll
+        for (int dy = -1; dy <= 1; ++dy) {
+            int yq = y + dy * s_s; if (yq < 0 || yq >= H) continue;
+            #pragma unroll
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int xq = x + dx * s_s; if (xq < 0 || xq >= W) continue;
+                int qp = yq * W + xq;
+                uint4 gbq = __ldg(&pack_gb[qp]);
+                if (__uint_as_float(gbq.x) < 0.0f) continue;
+                float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+                float4 mq4 = !FROZEN ? __ldg(&meta_prev_w[qp]) : make_float4(0,0,0,0);
+                float2 vq = !FROZEN ? __half22float2(__ldg(&var_hist_prev[qp])) : make_float2(0,0);
+                float wd_u, cs, wr_u;
+                nedo38_inline_eval_lobe_h8<FROZEN>(
+                    x, y, tp, np, rhp.x, rhp.y, gbp.w, ptp, mp, vp, hp,
+                    xq, yq, gbq, make_float2(mq4.z, mq4.w), vq, h_in + (size_t)qp * 8,
+                    pass_k, s_s, kd, lobe_mode, cap_d, cap_s, s_we, s_be, W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy,
+                    0, 1, 0, &wd_u, &cs, &wr_u
+                );
+                if (cs > 0.0f) {
+                    float cs_n = (cap_s >= 1 && s_s_sum) ? (cs / nedo38_denom(sp_s, __half2float(__ldg(&s_s_sum[qp])), cap_s)) : cs;
+                    float3 rq = nedo_h4_to_f3(nedo_ldg_h4(&rs_in[qp]));
+                    as_.x += cs_n * (rq.x - rp_s.x); as_.y += cs_n * (rq.y - rp_s.y); as_.z += cs_n * (rq.z - rp_s.z);
+                }
+            }
+        }
+    }
+
+    if (!do_comp) {
+        rd_out[pix] = nedo_f3_to_h4(ad.x, ad.y, ad.z);
+        rs_out[pix] = nedo_f3_to_h4(as_.x, as_.y, as_.z);
+    } else {
+        float4 em = __ldg(&g_emit[pix]);
+        float3 dd = nedo_h4_to_f3(nedo_ldg_h4(&rr_in[pix]));
+        float4 cd = __ldg(&chat_d_in[pix]);
+        float4 cs = __ldg(&chat_s_in[pix]);
+        float4 da = __ldg(&g_diff_alb[pix]);
+        float4 sa = __ldg(&g_spec_alb[pix]);
+        float dk0 = fmaxf(da.x * da.w, 0.03f), dk1 = fmaxf(da.y * da.w, 0.03f), dk2 = fmaxf(da.z * da.w, 0.03f);
+        float sk0 = fmaxf(sa.x * sa.w, 0.03f), sk1 = fmaxf(sa.y * sa.w, 0.03f), sk2 = fmaxf(sa.z * sa.w, 0.03f);
+        float r = em.x + fmaxf(ad.x + cd.x + dd.x, 0.0f) * dk0 + fmaxf(as_.x + cs.x, 0.0f) * sk0;
+        float g = em.y + fmaxf(ad.y + cd.y + dd.y, 0.0f) * dk1 + fmaxf(as_.y + cs.y, 0.0f) * sk1;
+        float b = em.z + fmaxf(ad.z + cd.z + dd.z, 0.0f) * dk2 + fmaxf(as_.z + cs.z, 0.0f) * sk2;
+        if (vol_in != nullptr) {
+            float4 vv = __ldg(&vol_in[pix]);
+            r += fmaxf(vv.x, 0.0f); g += fmaxf(vv.y, 0.0f); b += fmaxf(vv.z, 0.0f);
+        }
+        out_rgb[pix * 3 + 0] = (isfinite(r) && r > 0.0f) ? r : 0.0f;
+        out_rgb[pix * 3 + 1] = (isfinite(g) && g > 0.0f) ? g : 0.0f;
+        out_rgb[pix * 3 + 2] = (isfinite(b) && b > 0.0f) ? b : 0.0f;
+    }
+}
+
+extern "C" __global__ void nedo38_fused_k_kernel(
+    const float* __restrict__ params, const uint4* __restrict__ pack_gb,
+    const float4* __restrict__ meta_prev_w, const half2* __restrict__ var_hist_prev,
+    const half* __restrict__ h_in,
+    const NedoHalf4* __restrict__ rd_in, const NedoHalf4* __restrict__ rs_in, const NedoHalf4* __restrict__ rr_in,
+    NedoHalf4* __restrict__ rd_out, NedoHalf4* __restrict__ rs_out,
+    const float4* __restrict__ vol_in, const float4* __restrict__ g_diff_alb, const float4* __restrict__ g_spec_alb,
+    const float4* __restrict__ g_emit, const float4* __restrict__ chat_d_in, const float4* __restrict__ chat_s_in,
+    float* __restrict__ out_rgb,
+    int W, int H, int pass_k, int s_d, int s_s, int lobe_mode, int cap_d, int cap_s, int frozen_null, int do_comp,
+    const half* __restrict__ s_d_sum, const half* __restrict__ s_s_sum,
+    float fx, float fy, float fz, float rx, float ry, float rz, float ux, float uy, float uz, float jx, float jy
+) {
+    if (frozen_null) {
+        nedo38_fused_k_impl<1>(params, pack_gb, meta_prev_w, var_hist_prev, h_in, rd_in, rs_in, rr_in, rd_out, rs_out, vol_in, g_diff_alb, g_spec_alb, g_emit, chat_d_in, chat_s_in, out_rgb, W, H, pass_k, s_d, s_s, lobe_mode, cap_d, cap_s, do_comp, s_d_sum, s_s_sum, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy);
+    } else {
+        nedo38_fused_k_impl<0>(params, pack_gb, meta_prev_w, var_hist_prev, h_in, rd_in, rs_in, rr_in, rd_out, rs_out, vol_in, g_diff_alb, g_spec_alb, g_emit, chat_d_in, chat_s_in, out_rgb, W, H, pass_k, s_d, s_s, lobe_mode, cap_d, cap_s, do_comp, s_d_sum, s_s_sum, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy);
+    }
+}
+
+template<int FROZEN>
+__device__ __forceinline__ void nedo38_sum_s_impl(
+    const float* __restrict__ params, const uint4* __restrict__ pack_gb,
+    const float4* __restrict__ meta_prev_w, const half2* __restrict__ var_hist_prev,
+    const half* __restrict__ h_in,
+    half* __restrict__ sd_out, half* __restrict__ ss_out, half* __restrict__ sr_out,
+    int W, int H, int pass_k, int s_d, int s_s, int lobe_mode, int cap_d, int cap_s, int do_dir,
+    float fx, float fy, float fz, float rx, float ry, float rz, float ux, float uy, float uz, float jx, float jy
+) {
+    __shared__ float s_we[72];
+    __shared__ float s_be[3];
+    if (!FROZEN) {
+        if (threadIdx.x < 72) s_we[threadIdx.x] = __ldg(&params[1208 + threadIdx.x]);
+        if (threadIdx.x < 3) s_be[threadIdx.x] = __ldg(&params[1280 + threadIdx.x]);
+        __syncthreads();
+    }
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pix >= W * H) return;
+    bool need_d = (lobe_mode == 0 && cap_d >= 1);
+    bool need_s = (cap_s >= 1);
+    bool need_r = (lobe_mode == 0 && cap_d >= 1 && do_dir);
+    uint4 gbp = __ldg(&pack_gb[pix]);
+    if (__uint_as_float(gbp.x) < 0.0f) {
+        if (need_d && sd_out) sd_out[pix] = __float2half(0.0f);
+        if (need_s && ss_out) ss_out[pix] = __float2half(0.0f);
+        if (need_r && sr_out) sr_out[pix] = __float2half(0.0f);
+        return;
+    }
+    int x = pix % W, y = pix / W;
+    float4 m4 = !FROZEN ? __ldg(&meta_prev_w[pix]) : make_float4(0,0,0,0);
+    float2 mp = make_float2(m4.z, m4.w);
+    float2 vp = !FROZEN ? __half22float2(__ldg(&var_hist_prev[pix])) : make_float2(0,0);
+    const half* hp = h_in + (size_t)pix * 8;
+    float tp = __uint_as_float(gbp.x);
+    float3 np = nedo_unpack_oct16(gbp.y);
+    float2 rhp = __half22float2(*reinterpret_cast<const half2*>(&gbp.z));
+    float3 ptp = nedo_reconstruct_rel_pos(x, y, tp, W, H, jx, jy, fx, fy, fz, rx, ry, rz, ux, uy, uz);
+    float sd = 0.0f, ss = 0.0f, sr = 0.0f;
+
+    if (need_d || (need_s && do_dir)) {
+        int do_s_here = (need_s && do_dir) ? 1 : 0;
+        #pragma unroll
+        for (int dy = -1; dy <= 1; ++dy) {
+            int yq = y + dy * s_d; if (yq < 0 || yq >= H) continue;
+            #pragma unroll
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int xq = x + dx * s_d; if (xq < 0 || xq >= W) continue;
+                int qp = yq * W + xq;
+                uint4 gbq = __ldg(&pack_gb[qp]); if (__uint_as_float(gbq.x) < 0.0f) continue;
+                float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+                float4 mq4 = !FROZEN ? __ldg(&meta_prev_w[qp]) : make_float4(0,0,0,0);
+                float2 vq = !FROZEN ? __half22float2(__ldg(&var_hist_prev[qp])) : make_float2(0,0);
+                float wd, cs, wr;
+                nedo38_inline_eval_lobe_h8<FROZEN>(
+                    x, y, tp, np, rhp.x, rhp.y, gbp.w, ptp, mp, vp, hp,
+                    xq, yq, gbq, make_float2(mq4.z, mq4.w), vq, h_in + (size_t)qp * 8,
+                    pass_k, s_d, kd, lobe_mode, cap_d, cap_s, s_we, s_be, W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy,
+                    need_d ? 1 : 0, do_s_here, need_r ? 1 : 0, &wd, &cs, &wr
+                );
+                sd += wd; ss += cs; sr += wr;
+            }
+        }
+    }
+    float r_min = (pass_k == 1) ? 0.12f : 0.22f;
+    if (need_s && !do_dir && rhp.x >= r_min) {
+        #pragma unroll
+        for (int dy = -1; dy <= 1; ++dy) {
+            int yq = y + dy * s_s; if (yq < 0 || yq >= H) continue;
+            #pragma unroll
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int xq = x + dx * s_s; if (xq < 0 || xq >= W) continue;
+                int qp = yq * W + xq;
+                uint4 gbq = __ldg(&pack_gb[qp]); if (__uint_as_float(gbq.x) < 0.0f) continue;
+                float kd = ((dx != 0) ? 0.70f : 1.0f) * ((dy != 0) ? 0.70f : 1.0f);
+                float4 mq4 = !FROZEN ? __ldg(&meta_prev_w[qp]) : make_float4(0,0,0,0);
+                float2 vq = !FROZEN ? __half22float2(__ldg(&var_hist_prev[qp])) : make_float2(0,0);
+                float wd_u, cs, wr_u;
+                nedo38_inline_eval_lobe_h8<FROZEN>(
+                    x, y, tp, np, rhp.x, rhp.y, gbp.w, ptp, mp, vp, hp,
+                    xq, yq, gbq, make_float2(mq4.z, mq4.w), vq, h_in + (size_t)qp * 8,
+                    pass_k, s_s, kd, lobe_mode, cap_d, cap_s, s_we, s_be, W, H, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy,
+                    0, 1, 0, &wd_u, &cs, &wr_u
+                );
+                ss += cs;
+            }
+        }
+    }
+    if (need_d && sd_out) sd_out[pix] = __float2half(sd);
+    if (need_s && ss_out) ss_out[pix] = __float2half(ss);
+    if (need_r && sr_out) sr_out[pix] = __float2half(sr);
+}
+
+extern "C" __global__ void nedo38_sum_s_kernel(
+    const float* __restrict__ params, const uint4* __restrict__ pack_gb,
+    const float4* __restrict__ meta_prev_w, const half2* __restrict__ var_hist_prev,
+    const half* __restrict__ h_in,
+    half* __restrict__ sd_out, half* __restrict__ ss_out, half* __restrict__ sr_out,
+    int W, int H, int pass_k, int s_d, int s_s, int lobe_mode, int cap_d, int cap_s, int frozen_null, int do_dir,
+    float fx, float fy, float fz, float rx, float ry, float rz, float ux, float uy, float uz, float jx, float jy
+) {
+    if (frozen_null) {
+        nedo38_sum_s_impl<1>(params, pack_gb, meta_prev_w, var_hist_prev, h_in, sd_out, ss_out, sr_out, W, H, pass_k, s_d, s_s, lobe_mode, cap_d, cap_s, do_dir, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy);
+    } else {
+        nedo38_sum_s_impl<0>(params, pack_gb, meta_prev_w, var_hist_prev, h_in, sd_out, ss_out, sr_out, W, H, pass_k, s_d, s_s, lobe_mode, cap_d, cap_s, do_dir, fx, fy, fz, rx, ry, rz, ux, uy, uz, jx, jy);
     }
 }
