@@ -1,0 +1,287 @@
+{
+  "charts": [
+    "chart_claims_tally.png",
+    "chart_exp042_pareto.png",
+    "chart_frame_breakdown.png",
+    "chart_oracle_decomp.png",
+    "chart_pipeline_arch.png",
+    "chart_timeline_evolution.png"
+  ],
+  "curated_renders": [
+    {
+      "source": "results/exp_034a_spec_unbiased_mb/renders/CyberHallPBR_compare_2x2.png",
+      "output": "docs/figures/fig_cyberhall_spec_recovery.jpg",
+      "orig_size": [
+        1950,
+        1256
+      ],
+      "saved_size": [
+        1440,
+        928
+      ],
+      "bytes": 567919
+    },
+    {
+      "source": "results/exp_039b_external_2k_gen/renders/ThinWallLanternLab_compare_2x2.png",
+      "output": "docs/figures/fig_ext_thinwall.jpg",
+      "orig_size": [
+        1950,
+        1256
+      ],
+      "saved_size": [
+        1440,
+        928
+      ],
+      "bytes": 233357
+    },
+    {
+      "source": "results/exp_039b_external_2k_gen/renders/AtelierStillLife_compare_2x2.png",
+      "output": "docs/figures/fig_ext_atelier.jpg",
+      "orig_size": [
+        1950,
+        1256
+      ],
+      "saved_size": [
+        1440,
+        928
+      ],
+      "bytes": 323038
+    },
+    {
+      "source": "results/exp_039b_external_2k_gen/renders/FireMirrorsRoom_compare_2x2.png",
+      "output": "docs/figures/fig_firemirrors_confetti.jpg",
+      "orig_size": [
+        1950,
+        1256
+      ],
+      "saved_size": [
+        1440,
+        928
+      ],
+      "bytes": 243994
+    },
+    {
+      "source": "results/exp_041b_true_mirror_ggx/renders/FireMirrorsRoom_v0_trueggx.png",
+      "output": "docs/figures/fig_firemirrors_trueggx.jpg",
+      "orig_size": [
+        1280,
+        764
+      ],
+      "saved_size": [
+        1280,
+        764
+      ],
+      "bytes": 183076
+    },
+    {
+      "source": "results/exp_042_path_b_nvc/renders/CrytekSponza_nvc_2k.png",
+      "output": "docs/figures/fig_sponza_path_ab.jpg",
+      "orig_size": [
+        1280,
+        764
+      ],
+      "saved_size": [
+        1280,
+        764
+      ],
+      "bytes": 274872
+    },
+    {
+      "source": "results/exp_042_path_b_nvc/renders/CyberHallPBR_nvc_2k.png",
+      "output": "docs/figures/fig_cyberhall_path_ab.jpg",
+      "orig_size": [
+        1280,
+        764
+      ],
+      "saved_size": [
+        1280,
+        764
+      ],
+      "bytes": 420012
+    }
+  ],
+  "claims_tally": {
+    "total": 123,
+    "counts": {
+      "IMPLEMENTED": 20,
+      "REPRODUCED": 2,
+      "CONTROLLED": 5,
+      "REFUTED": 49,
+      "GENERALIZES": 3,
+      "OBSERVED": 44
+    }
+  },
+  "oracle_decomp": {
+    "pred_ssim": 0.690894362064545,
+    "pred_hdr": 0.2015568652793664,
+    "swaps": {
+      "Oracle_GT_DirDiff": {
+        "tm_ssim": 0.6972327652393866,
+        "hdr_mse": 0.1976635981527177
+      },
+      "Oracle_GT_EmitVol": {
+        "tm_ssim": 0.6947539596663354,
+        "hdr_mse": 0.08175169656971759
+      },
+      "Oracle_GT_IndDiff": {
+        "tm_ssim": 0.8233245329589941,
+        "hdr_mse": 0.1994763455952861
+      },
+      "Oracle_GT_AllSpec": {
+        "tm_ssim": 0.8772220325258072,
+        "hdr_mse": 0.1362443800847932
+      },
+      "Oracle_GT_IndDiff_And_Spec": {
+        "tm_ssim": 0.9892530789412735,
+        "hdr_mse": 0.13517119158442986
+      }
+    }
+  },
+  "timeline": {
+    "p1": {
+      "exp_014 SplitLobe": 0.7275631623007288,
+      "exp_015 N-BSRF": 0.7137766238879291,
+      "exp_016 CV-NBSRF": 0.7024266794095798,
+      "exp_017 +TAA": 0.7183445347306697,
+      "exp_019 N-BSRF3": 0.7047669583042325,
+      "exp_022 N-BSRF5": 0.7095740132761081
+    },
+    "p2": {
+      "exp_023 NoShad": 0.706036377937548,
+      "exp_025 NBSRF5": 0.6879917653670908,
+      "exp_030 ReBLUR": 0.6944507052957201,
+      "exp_032 UnbGeo": 0.6908904053419259,
+      "exp_034a MB3": 0.6889310473458264,
+      "exp_035c LinTAA": 0.7198160838970062,
+      "exp_036 HWRT": 0.7060893632946709,
+      "exp_038b SymSpec": 0.7252350952679876,
+      "exp_039a u18": 0.7236939003302758,
+      "exp_040b W12+Chk": 0.7207656696098821,
+      "exp_042 PathA": 0.7192195478587438
+    },
+    "c2k": {
+      "exp_036 HighCov": 0.7853812601150214,
+      "exp_035c LinTAA": 0.8052101019941137,
+      "exp_038b H14": 0.8101809978589198,
+      "exp_039a u18": 0.809466298584639,
+      "exp_040b u19 Ex.": 0.8124129654988366,
+      "exp_042 PathA": 0.8072931656881763
+    },
+    "ext": {
+      "exp_039b ReBLUR": 0.8957043127907784,
+      "exp_039b Muller21": 0.8837537358740848,
+      "exp_039b u18": 0.9025885099461872,
+      "exp_039b u19": 0.9053728524074138,
+      "exp_040b W12+Chk": 0.8970288344375028,
+      "exp_042 PathA": 0.8940501207119433,
+      "exp_042 PathB": 0.8938165259356055
+    },
+    "ext_ref512_vs_2k": 0.9107622910077244
+  },
+  "frame_breakdown": {
+    "exp_040 Anchor (u18, fo=0)": {
+      "gbuf_ms": 1.01235125,
+      "restir_ms": 5.579141458333334,
+      "nrc_train_ms": 4.947394166666667,
+      "nrc_eval_ms": 12.206610625,
+      "svgf_ms": 6.513304583333334,
+      "gpu_only_ms": 28.671791666666667
+    },
+    "exp_040 Exact (u18, fo=15)": {
+      "gbuf_ms": 1.0119306250000002,
+      "restir_ms": 5.096698541666666,
+      "nrc_train_ms": 4.975435,
+      "nrc_eval_ms": 11.861289375,
+      "svgf_ms": 2.2272980069120725,
+      "gpu_only_ms": 26.935679374999996
+    },
+    "exp_040b Exact (u18, fo=63)": {
+      "gbuf_ms": 1.0679796875,
+      "restir_ms": 5.261049375,
+      "nrc_train_ms": 4.184527968749999,
+      "nrc_eval_ms": 12.28223265625,
+      "svgf_ms": 2.28352130278945,
+      "gpu_only_ms": 26.91397859375
+    },
+    "exp_040b W12_s2 + Checkerboard": {
+      "gbuf_ms": 1.071895625,
+      "restir_ms": 5.2343609375,
+      "nrc_train_ms": 2.09881078125,
+      "nrc_eval_ms": 11.37075625,
+      "svgf_ms": 2.2867305994033815,
+      "gpu_only_ms": 23.89247203125
+    },
+    "exp_040b T9 (s1+Chk+L8)": {
+      "gbuf_ms": 1.0614590625,
+      "restir_ms": 5.22454015625,
+      "nrc_train_ms": 1.0788514062499999,
+      "nrc_eval_ms": 7.36304640625,
+      "svgf_ms": 2.2767546460032464,
+      "gpu_only_ms": 18.65999953125
+    },
+    "ReBLUR_Fixed (m17 baseline)": {
+      "gbuf_ms": 1.07689203125,
+      "restir_ms": 5.750616875,
+      "nrc_train_ms": 5.02229734375,
+      "nrc_eval_ms": 9.8951621875,
+      "svgf_ms": 8.242209531250001,
+      "gpu_only_ms": 28.419715000000004
+    }
+  },
+  "exp042_pareto": {
+    "PathA_u18_Base": {
+      "int_ms": 22.327851406249998,
+      "int_2k_ssim": 0.8072931656881763,
+      "ext_ms": 20.8233878125,
+      "ext_ssim": 0.8940501207119433
+    },
+    "PathA_u18_CompactRS": {
+      "int_ms": 22.55309921875,
+      "int_2k_ssim": 0.8073430171367434,
+      "ext_ms": 20.930701250000002,
+      "ext_ssim": 0.8941377450986359
+    },
+    "PathB_NVC_RS": {
+      "int_ms": 23.176505937500004,
+      "int_2k_ssim": 0.8073455302984234,
+      "ext_ms": 21.2938165625,
+      "ext_ssim": 0.8941285055941304
+    },
+    "PathB_NVC_Both": {
+      "int_ms": 23.745462187500003,
+      "int_2k_ssim": 0.8069163429304922,
+      "ext_ms": 22.0178078125,
+      "ext_ssim": 0.8938165259356055
+    },
+    "PathB_NVC_T9": {
+      "int_ms": 19.400436250000002,
+      "int_2k_ssim": 0.8002878427598599,
+      "ext_ms": 17.180600312499998,
+      "ext_ssim": 0.8910069814127883
+    },
+    "Null_NVC_HashOnly": {
+      "int_ms": 22.9349328125,
+      "int_2k_ssim": 0.8070439084249132,
+      "ext_ms": 21.2681215625,
+      "ext_ssim": 0.8939003959386869
+    },
+    "Null_NVC_UniformSkip": {
+      "int_ms": 22.443427343750002,
+      "int_2k_ssim": 0.8005936368504605,
+      "ext_ms": 20.8655184375,
+      "ext_ssim": 0.8801631772326747
+    },
+    "ReBLUR_Fixed_MIS": {
+      "int_ms": 26.827430312499995,
+      "int_2k_ssim": 0.7881425991010396,
+      "ext_ms": 24.278846250000004,
+      "ext_ssim": 0.8883105132741992
+    },
+    "Null_BlindZero_u18": {
+      "int_ms": 16.526335625,
+      "int_2k_ssim": 0.752692571561397,
+      "ext_ms": 14.0578165625,
+      "ext_ssim": 0.8828521777073937
+    }
+  }
+}

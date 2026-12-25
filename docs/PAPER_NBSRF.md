@@ -1,3 +1,5 @@
+> **Superseded (archived snapshot):** This draft stops at `exp_016_nbsrf_shadow_gi` (with earlier `exp_015` tables). For the current end-to-end record through `exp_042_path_b_nvc`, read [docs/TECH_REPORT_NLO.md](TECH_REPORT_NLO.md) and the LaTeX report [docs/paper/nlo_report.tex](paper/nlo_report.tex).
+
 # Zero-Data Control-Variate Dual-Head Neural Radiance Fields (`CV-NBSRF`), Decoupled PCSS Shadows, and Unified Vulkan Hardware Ray Tracing
 
 > **Reproducible Preprint & Empirical Audit (`exp_015_nbsrf_hwrt_gi` + `exp_016_nbsrf_shadow_gi`)** — All code, shaders, CUDA kernels, pre-registered protocols (`PREREG.md`), tuning logs, and raw per-seed JSON outputs are included verbatim in this repository. Claim strengths strictly follow our three-tier evidence ledger ([docs/CLAIMS.md](CLAIMS.md)): **`OBSERVED`** (`28`-seed frozen RTX 3060 benchmarks), **`IMPLEMENTED`** (unit/parity-tested kernels, `.obj/.mtl` loader, and interop), and **`REFUTED`** (explicitly reported negative results where pre-registered hypotheses did not clear controls).

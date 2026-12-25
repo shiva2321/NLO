@@ -3,6 +3,8 @@ __pycache__/
 *$py.class
 *.egg-info/
 .pytest_cache/
+.benchmarks/
+scratch/
 dist/
 build/
 results/*/checkpoints/
@@ -14,6 +16,18 @@ results/*/videos/*.gif
 dist_wheels/
 target/
 *.ppm
-assets/benchmarks/*.obj
-assets/benchmarks/*.mtl
+assets/
 Real-Time Neural Global Illumination.docx
+# LaTeX build intermediates
+docs/paper/*.aux
+docs/paper/*.log
+docs/paper/*.out
+docs/paper/*.toc
+docs/paper/*.fls
+docs/paper/*.fdb_latexmk
+docs/paper/*.bbl
+docs/paper/*.blg
+docs/paper/*.synctex.gz
+docs/paper/*.nav
+docs/paper/*.snm
+
