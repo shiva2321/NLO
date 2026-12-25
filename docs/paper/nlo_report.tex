@@ -3,7 +3,7 @@
 \usepackage[utf8]{inputenc}
 \usepackage[T1]{fontenc}
 \usepackage{lmodern}
-\usepackage[margin=0.62in,columnsep=0.21in]{geometry}
+\usepackage[margin=0.58in,columnsep=0.22in]{geometry}
 \usepackage{amsmath,amssymb}
 \usepackage{booktabs}
 \usepackage{graphicx}
@@ -11,22 +11,45 @@
 \usepackage{xcolor}
 \usepackage{float}
 \usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
 \setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
 \setlength{\floatsep}{6pt plus 2pt minus 2pt}
 \setlength{\intextsep}{6pt plus 2pt minus 2pt}
 \setlength{\dbltextfloatsep}{8pt plus 2pt minus 2pt}
 \setlength{\dblfloatsep}{6pt plus 2pt minus 2pt}
-\renewcommand{\dbltopfraction}{0.92}
-\renewcommand{\textfraction}{0.05}
-\setcounter{dbltopnumber}{3}
+\renewcommand{\dbltopfraction}{0.95}
+\renewcommand{\topfraction}{0.95}
+\renewcommand{\bottomfraction}{0.95}
+\renewcommand{\textfraction}{0.04}
+\setcounter{dbltopnumber}{4}
+\setcounter{topnumber}{4}
 
 \definecolor{boxbg}{HTML}{F4F6F8}
 \definecolor{boxborder}{HTML}{94A3B8}
 \newcommand{\techbox}[2]{%
-  \vspace{4pt}\noindent\fcolorbox{boxborder}{boxbg}{%
+  \vspace{3pt}\noindent\fcolorbox{boxborder}{boxbg}{%
     \begin{minipage}{\dimexpr\columnwidth-2\fboxsep-2\fboxrule\relax}
-      \small\textbf{#1}\par\vspace{2pt}#2
-    \end{minipage}}\vspace{4pt}%
+      \small\textbf{#1}\par\vspace{1.5pt}#2
+    \end{minipage}}\vspace{3pt}%
+}
+% Deterministic non-floating caption helper for dedicated showcase pages
+\newcommand{\figblock}[4]{%
+  \refstepcounter{figure}\label{#3}%
+  \begin{center}
+    \includegraphics[width=#1]{#2}\par\vspace{3pt}
+    \begin{minipage}{\dimexpr\textwidth-0.3in\relax}
+      \small\textbf{Figure~\thefigure:} #4
+    \end{minipage}
+  \end{center}%
+}
+\newcommand{\tabblock}[3]{%
+  \refstepcounter{table}\label{#1}%
+  \begin{center}
+    \begin{minipage}{\dimexpr\textwidth-0.3in\relax}
+      \small\textbf{Table~\thetable:} #2
+    \end{minipage}\par\vspace{4pt}
+    #3
+  \end{center}%
 }
 
 \title{\textbf{Building a Real-Time Neural Global Illumination Engine:\\What Worked, What Failed, and Why}\\[4pt]
@@ -45,17 +68,17 @@ Real-time path tracing sits between speed and noise: tracing one or two rays per
 \end{abstract}
 
 \section{Plain-English Overview and Rules}
-This report documents what we actually measured across 53 experiment directories, starting from 2D radiative-transfer grids and ending with a live 1280$\times$720 swapchain viewer offering two selectable paths (\texttt{Path~A} default and \texttt{Path~B} online NVC). To stay readable for both engineers who want the story and researchers who want the math, Sections~\ref{sec:act1}--\ref{sec:act5} explain what we tried, what broke, and what changed in plain language, while Section~\ref{sec:algos} packs the exact equations, pseudocode, and worked numerical checks into boxed notes.
+This report documents what we actually measured across 53 experiment directories, starting from 2D radiative-transfer grids and ending with a live 1280$\times$720 swapchain viewer offering two selectable paths (\texttt{Path~A} default and \texttt{Path~B} online NVC). Sections~\ref{sec:act1}--\ref{sec:act5} walk through what we tried, what broke, and what changed in plain language; Pages~5--6 collect the quantitative charts, summary table, and 1:1 visual comparisons; Section~\ref{sec:algos} packs the exact equations, pseudocode, and worked checks into boxed notes.
 
 \begin{figure}[t]
   \centering
   \includegraphics[width=\columnwidth]{../figures/chart_claims_tally.png}
-  \caption{Breakdown of all 123 claims in \texttt{docs/CLAIMS.md} (\texttt{C01}--\texttt{C123}). Almost 40\% of claims (49/123) are explicitly \textsc{Refuted}.}
+  \caption{Breakdown of all 123 claims in \texttt{docs/CLAIMS.md} (\texttt{C01}--\texttt{C123}). Almost 40\% (49/123) are explicitly \textsc{Refuted}.}
   \label{fig:claims}
 \end{figure}
 
 Every experiment followed a written protocol (\texttt{PREREG.md} present in all 53 directories):
-\begin{itemize}\setlength\itemsep{1pt}
+\begin{itemize}\setlength\itemsep{2pt}
   \item \textbf{Null controls.} Each claim ran against the simplest alternative that could mimic it: zeroing the neural cache (\texttt{Null\_BlindZero}), freezing weights at init (\texttt{Null\_Untrained}), dropping rays uniformly at the same rate (\texttt{Null\_UniformCV} / \texttt{Null\_NVC\_UniformSkip}), or dropping the MLP (\texttt{Null\_NVC\_HashOnly}).
   \item \textbf{Clustered intervals.} Forty views across 10 scene families are not 40 independent draws. Starting in \texttt{exp\_022}--\texttt{exp\_023}, paired scripts report exact shot wins, family wins, and 10{,}000-sample family-cluster bootstrap 95\% confidence intervals.
   \item \textbf{Baselines.} \texttt{ReBLUR\_Fixed\_MIS} (\texttt{m17}, inspired by Zhdan~\cite{zhdan2021}), \texttt{MullerNRC\_SVGF\_HWRT} (\texttt{m11}, M\"uller et al.~\cite{muller2021}), and \texttt{ReSTIR\_GI} (Ouyang et al.~\cite{ouyang2021}) are faithful in-engine CUDA re-implementations, not official NVIDIA NRD SDK or vendor binaries. All comparisons run on the same scene loader, hardware, and reference pipeline.
@@ -64,7 +87,7 @@ Every experiment followed a written protocol (\texttt{PREREG.md} present in all 
 
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=0.96\textwidth]{../figures/chart_pipeline_arch.png}
+  \includegraphics[width=0.92\textwidth]{../figures/chart_pipeline_arch.png}
   \caption{Real-time \texttt{NLO-GI} architecture showing shared Vulkan HWRT front-end and linear-HDR TAA back-end with selectable \texttt{Path~A} (default, faster on RTX 3060) and \texttt{Path~B} (online NVC shadow control variate, \texttt{C123} refuted for RTX 3060 speed).}
   \label{fig:arch}
 \end{figure*}
@@ -80,6 +103,8 @@ Only in optically thick, high-albedo closed 2D media (\texttt{exp\_011}, \texttt
 \section{Act II: Triangle Meshes, HWRT, and \texttt{N-BSRF 1.0}--\texttt{5.0} (\texttt{exp\_012}--\texttt{exp\_023})}
 \label{sec:act2}
 Starting in \texttt{exp\_012}, we left voxel grids behind and built a continuous 3D Monte Carlo path tracer with an online Neural Radiance Cache inspired by M\"uller et al.~\cite{muller2021,muller2022}. Table~\ref{tab:act2} summarizes the build-out across twelve experiments.
+
+Two design lessons carried forward. First, replacing deterministic uncertainty ray skipping (\texttt{exp\_015}) with an unbiased stochastic control variate (\texttt{exp\_016}) stopped coherent skipped holes from hurting SVGF reuse. Second, a dedicated neural shadow-skip head (\texttt{Head~2}) repeatedly lost to tracing primary shadow rays directly on hardware RT Cores.
 
 \begin{table*}[t]
 \centering
@@ -103,8 +128,6 @@ Exp. (Claims) & Key Addition & Headline Result (own suite) & Refuted / Caveat \\
 \bottomrule
 \end{tabular}}
 \end{table*}
-
-Two design lessons carried forward. First, replacing deterministic uncertainty ray skipping (\texttt{exp\_015}) with an unbiased stochastic control variate (\texttt{exp\_016}) stopped coherent skipped holes from hurting SVGF reuse. Second, a dedicated neural shadow-skip head (\texttt{Head~2}) repeatedly lost to tracing primary shadow rays directly on hardware RT Cores.
 
 \section{Act III: Why Pure Neural Denoisers Lost (\texttt{exp\_024}--\texttt{exp\_033a})}
 \label{sec:act3}
@@ -160,50 +183,33 @@ With the real bottlenecks exposed, each experiment in Act IV targeted one cause:
   \label{fig:cyberhall_rec}
 \end{figure}
 
-\begin{figure*}[t]
-  \centering
-  \includegraphics[width=0.84\textwidth]{../figures/chart_timeline_evolution.png}
-  \caption{SSIM evolution separated by benchmark regime so different scene suites and reference noise floors are never mixed: (A) internal 512-spp suites, (B) clean 2048-spp 10-scene diagnostic, and (C) four unseen external \texttt{.obj/.mtl} families ($n=20$, 2048-spp).}
-  \label{fig:timeline}
-\end{figure*}
-
-In \texttt{exp\_039b}, we evaluated four brand-new Wavefront \texttt{.obj/.mtl} scenes (5 views each, $n=20$, clean 2048-spp refs, zero tuning). Here, keeping \texttt{Fixed8} specular flux (\texttt{u19}) beat \texttt{u18} on 18/20 \texttt{tm\_mse}, 19/20 \texttt{hdr\_mse}, and 16/20 \texttt{tm\_ssim} ($+$0.093\,ms), reaching \textbf{0.9054} (\texttt{u18}=0.9026) vs.\ 512-spp offline MC (0.9108), \texttt{ReBLUR} (0.8957), and \texttt{Muller-2021} (0.8838). Figure~\ref{fig:ext_pair} shows \texttt{ThinWallLanternLab} (zero leak across 6\,cm limestone) and \texttt{AtelierStillLife}. Honest misses remained (\texttt{C113} \textsc{Refuted}): \texttt{hdr\_mse} vs.\ \texttt{BlindZero} won only 11/20 (\texttt{u18}) and 13/20 (\texttt{u19}) due to bright flame cores ($k_e=55.0$), dark views \texttt{FireMirrorsRoom~v1/v2} fell to \texttt{e\_ratio}=0.625--0.699 across all real-time arms, and the right tilted mirror shattered into orange confetti (Figure~\ref{fig:mirrors}, left).
-
-\begin{figure*}[t]
-  \centering
-  \includegraphics[width=0.455\textwidth]{../figures/fig_ext_thinwall.jpg}\hfill
-  \includegraphics[width=0.455\textwidth]{../figures/fig_ext_atelier.jpg}
-  \caption{Unseen external \texttt{.obj/.mtl} scenes from \texttt{exp\_039b} (zero tuning, clean 2048-spp references): \texttt{ThinWallLanternLab} (left, 6\,cm wall, \texttt{u18}=0.9523 SSIM) and \texttt{AtelierStillLife} (right, \texttt{u18}=0.9102 SSIM).}
-  \label{fig:ext_pair}
-\end{figure*}
+In \texttt{exp\_039b}, we evaluated four brand-new Wavefront \texttt{.obj/.mtl} scenes (5 views each, $n=20$, clean 2048-spp refs, zero tuning). Here, keeping \texttt{Fixed8} specular flux (\texttt{u19}) beat \texttt{u18} on 18/20 \texttt{tm\_mse}, 19/20 \texttt{hdr\_mse}, and 16/20 \texttt{tm\_ssim} ($+$0.093\,ms), reaching \textbf{0.9054} (\texttt{u18}=0.9026) vs.\ 512-spp offline MC (0.9108), \texttt{ReBLUR} (0.8957), and \texttt{Muller-2021} (0.8838). Figure~\ref{fig:ext_pair} shows \texttt{ThinWallLanternLab} (zero leak across 6\,cm limestone) and \texttt{AtelierStillLife}. Honest misses remained (\texttt{C113} \textsc{Refuted}): \texttt{hdr\_mse} vs.\ \texttt{BlindZero} won only 11/20 (\texttt{u18}) and 13/20 (\texttt{u19}) due to bright flame cores ($k_e=55.0$), dark views \texttt{FireMirrorsRoom~v1/v2} fell to \texttt{e\_ratio}=0.625--0.699 across all real-time arms, and the right tilted mirror shattered into orange confetti (Figure~\ref{fig:mirrors}, Row~A).
 
 \section{Act V: Speed Sprint, Mirrors, and Path B (\texttt{exp\_040}--\texttt{exp\_042})}
 \label{sec:act5}
 \paragraph{Speed Sprint (\texttt{exp\_040}, \texttt{exp\_040b}).} Exact \texttt{sm\_86} optimizations (\texttt{fast\_opts=15}) cut \texttt{gpu\_only\_ms} from 28.67 to 26.94\,ms ($-$1.74\,ms, 40/40) and isolated true \texttt{svgf\_ms} to 2.23\,ms (previously masked by $\sim$4.3\,ms of \texttt{fin\_restir}, \texttt{emit\_b1}, and readback). In \texttt{exp\_040b}, FP16 WMMA \texttt{eval\_tail\_fast} plus \texttt{eval\_primary\_fast} saved $-$1.009\,ms at exact parity (26.91\,ms), warmup-then-amortize (\texttt{W12\_s2}: 4 steps for frames 0--11, then 2 steps) cut training from 4.18 to 2.10\,ms (\texttt{dtm}=+0.72\%, \texttt{Dyn24f}=$-$0.07\%), and checkerboard \texttt{eval\_primary} saved another $-$0.821\,ms. \textbf{\texttt{Opt40b\_u18\_W12\_s2\_Chkr} reached 23.89\,ms internal (22.32\,ms external), beating \texttt{ReBLUR\_Fixed\_MIS} (28.42\,ms) on speed (40/40, $-$4.527\,ms) and all four internal quality metrics.} \texttt{Opt40b\_T9\_W12\_s1\_Chkr\_L8} reached 18.66\,ms internal (53.6 FPS) and 16.49\,ms external (60.6 FPS), narrowly missing the strict 20/16\,ms pre-registered gates (\texttt{C117} \textsc{Refuted}). Figure~\ref{fig:breakdown} shows where frame time sits.
 
-\begin{figure}[t]
-  \centering
-  \includegraphics[width=\columnwidth]{../figures/chart_frame_breakdown.png}
-  \caption{RTX 3060 GPU-only stage breakdown across \texttt{exp\_040} and \texttt{exp\_040b} ($n=40$, 1280$\times$720). \texttt{nrc\_eval} accounts for 47.6\% of \texttt{W12\_s2\_Chkr} (23.89\,ms).}
-  \label{fig:breakdown}
-\end{figure}
-
 \paragraph{Mirror GGX Fix and PSR Failure (\texttt{exp\_041}, \texttt{exp\_041b}).} A $2\times 2$ probe (\texttt{exp\_041a}, $n=10$, 2048-spp) proved \texttt{NoSplit} (\texttt{split\_mode=0}), not \texttt{FixedEMA}, drove the \texttt{exp\_039a} gain ($-$10.0\% \texttt{tm\_mse}, $+$0.0085 \texttt{tm\_ssim}, $-$1.41\,ms). \texttt{BD-NBSRF} blew up \texttt{BunnyTeapotGallery} (0.00167$\to$0.00530, \texttt{C119} \textsc{Refuted}). Debugging Primary Surface Replacement (PSR)~\cite{panteleev2020} then revealed \emph{eight legacy $\alpha \ge 0.012$ GGX clamps} in \texttt{tlas\_trace.cu}, frosting even the 2048-spp reference. Lowering all eight to runtime \texttt{g\_ggx\_alpha\_min=0.001} with cancellation-safe $D(\mathbf{h})$ kept \texttt{non\_finite\_count=0} and improved \texttt{Base\_TrueGGX\_u18} over \texttt{Base\_OldGGX\_u18} on 18/20 \texttt{tm\_mse} ($-$0.000103), 18/20 \texttt{hdr\_mse} ($-$0.004063), 18/20 \texttt{tm\_ssim} ($+$0.005218), and 20/20 \texttt{grad\_l1} at $+$0.014\,ms. Conversely, 2-bounce Mirror PSR lost 0/5 on \texttt{FireMirrorsRoom} and ran $+$0.564\,ms slower (\texttt{C121} \textsc{Refuted}): overwriting \texttt{g\_pos\_t} broke downstream \texttt{wo = norm3(cam.pos - h.pos)}, producing a 349.29 HDR streak along the left mirror's bottom edge (Figure~\ref{fig:mirrors}, Row~B).
-
-\begin{figure*}[t]
-  \centering
-  \includegraphics[width=0.92\textwidth]{../figures/fig_zoom_firemirrors.jpg}
-  \caption{Zoomed 1:1 mirror crops on \texttt{FireMirrorsRoom}. (A) Right tilted mirror: \texttt{exp\_039b u18} confetti, frosted \texttt{OldRef} ($\alpha\ge 0.012$), crisp \texttt{TrueRef} ($\alpha\ge 0.001$), and clean \texttt{Base\_TrueGGX\_u18} (no PSR). (B) Left mirror bottom edge: \texttt{PSR\_TrueGGX\_u18} introduces a 349.29 HDR streak when \texttt{g\_pos\_t} is rewritten without storing reflected \texttt{wo}.}
-  \label{fig:mirrors}
-\end{figure*}
 
 \paragraph{Path B: Online Neural Visibility Cache (\texttt{exp\_042}).} Adapting the online visibility caching idea of Bok\v{s}ansk\'y and Meister~\cite{boksansky2025} to binary shadow control variates, we added \texttt{hash\_nvc.cu} (656\,KB FP32: 4+2-level hash tables + $16{\to}16{\to}1$ ReLU MLP, trained online via BCE + AdamW on up to 16{,}384 shadow rays/frame, $p_{\min}=0.30$) with compacted HWRT queues. Zeroing occluded reservoirs (\texttt{res\_a\_out.w=0} when $v_{\mathrm{ray}}=0$) fixed a feedback leak that inflated active rays from 379K to 560K. Table~\ref{tab:exp042} and Figure~\ref{fig:pareto} show the frozen results ($n=40$ internal / $n=20$ external, $p_{\mathrm{uni}}=0.6581$). Note on run-to-run timing: \texttt{exp\_042} ran $\sim$1.56\,ms faster than \texttt{exp\_040b} on identical \texttt{W12\_s2\_Chkr} flags (and \texttt{ReBLUR\_Fixed\_MIS} shifted identically, 28.42$\to$26.83\,ms int and 25.77$\to$24.28\,ms ext), reflecting lower GPU power/VRAM load (116.7\,W, 6{,}035\,MB, 74\,$^\circ$C vs.\ 128.1\,W, 6{,}875\,MB, 76\,$^\circ$C); \texttt{exp\_041b} confirmed $\alpha_{\min}=0.001$ adds only $+$0.014\,ms. \texttt{PathB\_NVC\_Both} replaced 37.7\% of \texttt{rs\_vk} and 22.3\% of \texttt{mb\_sh} (58.9\% in \texttt{NVC\_RS}) and beat \texttt{Null\_NVC\_UniformSkip} on all four metrics (\textsc{Pass}), yet ran $+$1.192\,ms slower than \texttt{CompactRS} (0/40) and $+$0.811\,ms slower than \texttt{Null\_NVC\_HashOnly} (0/40). Even dropping 34.2\% of shadow rays for free in \texttt{UniformSkip} saved only $-$0.110\,ms on RTX 3060 RT Cores.
 
-\begin{table*}[t]
-\centering
-\caption{Frozen \texttt{exp\_042} Path~A vs.\ Path~B results (RTX 3060, 1280$\times$720, true-mirror GGX $\alpha_{\min}=0.001$, \texttt{non\_finite\_count=0}).}
-\label{tab:exp042}
-\resizebox{\textwidth}{!}{%
+Both paths remain selectable via keys \texttt{1}--\texttt{7} (\texttt{P} for PSR, \texttt{G} for GGX $\alpha_{\min}$, \texttt{R} for reset) in \texttt{nlo\_cli --vk-live}, which also accepts arbitrary \texttt{.obj} files directly. Figure~\ref{fig:exp42_renders} shows zoomed 1:1 crops from \texttt{CyberHallPBR} and \texttt{CrytekSponza}.
+
+% ====================================================================
+% DEDICATED PAGE: QUANTITATIVE RESULTS & TIMINGS (SINGLE COLUMN)
+% ====================================================================
+\clearpage
+\onecolumn
+\section*{Quantitative Results Overview (\texttt{exp\_014}--\texttt{exp\_042})}
+\vspace{2pt}
+
+\figblock{0.68\textwidth}{../figures/chart_timeline_evolution.png}{fig:timeline}{%
+SSIM evolution separated by benchmark regime so different scene suites and reference noise floors are never mixed: (A) internal 512-spp suites, (B) clean 2048-spp 10-scene diagnostic, and (C) four unseen external \texttt{.obj/.mtl} families ($n=20$, 2048-spp).}
+
+\vspace{8pt}
+\tabblock{tab:exp042}{%
+Frozen \texttt{exp\_042} Path~A vs.\ Path~B results (RTX 3060, 1280$\times$720, true-mirror GGX $\alpha_{\min}=0.001$, \texttt{non\_finite\_count=0}).}{%
+\resizebox{0.96\textwidth}{!}{%
 \begin{tabular}{lcccccccc}
 \toprule
 Arm & Int ms & Int \texttt{2k} SSIM & Int \texttt{2k} HDR & Ext ms & Ext SSIM & Ext HDR & \texttt{rs\_k} / \texttt{sh\_k} (int) & \texttt{Dyn24f} \\
@@ -219,25 +225,51 @@ Arm & Int ms & Int \texttt{2k} SSIM & Int \texttt{2k} HDR & Ext ms & Ext SSIM & 
 \texttt{ReBLUR\_Fixed\_MIS} & 26.83 & 0.7881 & 0.3312 & 24.28 & 0.8883 & 0.0937 & 1.000 / 1.000 & 0.000758 \\
 \texttt{Null\_BlindZero\_u18} & 16.53 & 0.7527 & 0.1765 & 14.06 & 0.8829 & 0.0641 & 1.000 / 1.000 & --- \\
 \bottomrule
-\end{tabular}}
-\end{table*}
+\end{tabular}}}
 
-\begin{figure*}[t]
+\vspace{10pt}
+\noindent\begin{minipage}[t]{0.47\textwidth}
+  \refstepcounter{figure}\label{fig:breakdown}
   \centering
-  \includegraphics[width=0.77\textwidth]{../figures/chart_exp042_pareto.png}
-  \caption{Speed--quality Pareto plot for \texttt{exp\_042} (\texttt{n=40} internal timing with 10-scene 2048-spp SSIM; \texttt{n=20} external 2048-spp). \texttt{Path~A} dominates \texttt{Path~B} on RTX 3060 clock time, while both beat \texttt{ReBLUR\_Fixed\_MIS} and \texttt{Null\_BlindZero}.}
-  \label{fig:pareto}
-\end{figure*}
-
-Both paths remain selectable via keys \texttt{1}--\texttt{7} (\texttt{P} for PSR, \texttt{G} for GGX $\alpha_{\min}$, \texttt{R} for reset) in \texttt{nlo\_cli --vk-live}, which also accepts arbitrary \texttt{.obj} files directly. Figure~\ref{fig:exp42_renders} shows \texttt{CrytekSponza} and \texttt{CyberHallPBR} side by side.
-
-\begin{figure*}[t]
+  \includegraphics[width=\textwidth]{../figures/chart_frame_breakdown.png}\par\vspace{3pt}
+  \small\textbf{Figure~\thefigure:} RTX 3060 GPU-only stage breakdown across \texttt{exp\_040} and \texttt{exp\_040b} ($n=40$, 1280$\times$720). \texttt{nrc\_eval} accounts for 47.6\% of \texttt{W12\_s2\_Chkr} (23.89\,ms).
+\end{minipage}\hfill
+\begin{minipage}[t]{0.50\textwidth}
+  \refstepcounter{figure}\label{fig:pareto}
   \centering
-  \includegraphics[width=0.92\textwidth]{../figures/fig_zoom_cyberhall_sponza.jpg}
-  \caption{Zoomed 1:1 region crops from \texttt{exp\_042} (2048-spp \texttt{TrueRef}). (A) \texttt{CyberHallPBR} hex neon ceiling: \texttt{PathA\_CompactRS} (24.9\,ms) and \texttt{PathB\_NVC\_Both} (26.5\,ms) preserve the rainbow gradient smeared out in \texttt{ReBLUR\_m17} (29.3\,ms). (B) \texttt{CrytekSponza} left blue curtain and arch: all real-time arms leave mild low-frequency mottling on the curtain compared to \texttt{TrueRef}.}
-  \label{fig:exp42_renders}
-\end{figure*}
+  \includegraphics[width=\textwidth]{../figures/chart_exp042_pareto.png}\par\vspace{3pt}
+  \small\textbf{Figure~\thefigure:} Speed--quality Pareto plot for \texttt{exp\_042} ($n=40$ internal timing with 10-scene 2048-spp SSIM; $n=20$ external 2048-spp). \texttt{Path~A} beats \texttt{Path~B} on RTX 3060 clock time.
+\end{minipage}
 
+% ====================================================================
+% DEDICATED PAGE: VISUAL EVIDENCE & 1:1 ZOOMED CROPS (SINGLE COLUMN)
+% ====================================================================
+\clearpage
+\section*{Visual Comparisons and 1:1 Zoomed Crops}
+\vspace{4pt}
+
+\refstepcounter{figure}\label{fig:ext_pair}
+\begin{center}
+  \includegraphics[width=0.415\textwidth]{../figures/fig_ext_thinwall.jpg}\hfill
+  \includegraphics[width=0.415\textwidth]{../figures/fig_ext_atelier.jpg}\par\vspace{3pt}
+  \begin{minipage}{\dimexpr\textwidth-0.3in\relax}
+    \small\textbf{Figure~\thefigure:} Unseen external \texttt{.obj/.mtl} scenes from \texttt{exp\_039b} (zero tuning, clean 2048-spp references): \texttt{ThinWallLanternLab} (left, 6\,cm limestone divider, \texttt{u18}=0.9523 SSIM, zero light leak) and \texttt{AtelierStillLife} (right, \texttt{u18}=0.9102 SSIM).
+  \end{minipage}
+\end{center}
+
+\vspace{6pt}
+\figblock{0.79\textwidth}{../figures/fig_zoom_firemirrors.jpg}{fig:mirrors}{%
+Zoomed 1:1 mirror crops on \texttt{FireMirrorsRoom}. (A) Right tilted mirror: \texttt{exp\_039b u18} confetti under the old clamp, frosted \texttt{OldRef} ($\alpha\ge 0.012$), crisp \texttt{TrueRef} ($\alpha\ge 0.001$), and clean \texttt{Base\_TrueGGX\_u18} (no PSR). (B) Left mirror bottom edge: \texttt{PSR\_TrueGGX\_u18} introduces a 349.29 HDR streak when \texttt{g\_pos\_t} is rewritten without storing reflected \texttt{wo}.}
+
+\vspace{6pt}
+\figblock{0.79\textwidth}{../figures/fig_zoom_cyberhall_sponza.jpg}{fig:exp42_renders}{%
+Zoomed 1:1 region crops from \texttt{exp\_042} (2048-spp \texttt{TrueRef}). (A) \texttt{CyberHallPBR} hex neon ceiling: \texttt{PathA\_CompactRS} (24.9\,ms) and \texttt{PathB\_NVC\_Both} (26.5\,ms) preserve the rainbow gradient smeared out in \texttt{ReBLUR\_m17} (29.3\,ms). (B) \texttt{CrytekSponza} left blue curtain and arch: all real-time arms leave mild low-frequency mottling on the curtain compared to \texttt{TrueRef}.}
+
+% ====================================================================
+% SECTION 7 & 8 + REPRODUCIBILITY (TWO COLUMN, NO FLOATS)
+% ====================================================================
+\clearpage
+\twocolumn
 \section{Key Algorithms and Worked Checks}
 \label{sec:algos}
 
@@ -266,29 +298,41 @@ $p = \max(0.30, 1-|2\hat{V}-1|)$; trace if $u<p$ and output $\hat{V}+(V-\hat{V})
 \techbox{8. Paired Family-Cluster Bootstrap CI}{%
 Average deltas within each of $F=10$ families, then resample $F$ family means with replacement $10{,}000$ times; take 2.5th and 97.5th percentiles. Resampling families avoids treating four views of one room as independent samples.}
 
+\newpage
 \section{Lessons, Open Limits, and Next Steps}
-The 49 \textsc{Refuted} claims cluster into five lessons: (1) a network cannot speed up a step faster than the network itself (\texttt{U-FNO} on fast sweeps, \texttt{KPCN}, \texttt{NeDO} MLP, and \texttt{Path~B} on 0.9\,ms RT-Core shadow rays); (2) hard skipping breaks temporal reuse, whereas unbiased control variates preserve it; (3) noisy bilateral guides symmetrically trap fireflies (\texttt{exp\_034b}); (4) $2\times 2$ confound checks catch accidental misattribution (\texttt{exp\_039a}, \texttt{exp\_041a}); and (5) reference flaws (\texttt{512-spp} noise, frosted $\alpha\ge 0.012$ clamps, \texttt{oct16} FP16 decode) masquerade as renderer bugs until probed at the pixel level.
+The 49 \textsc{Refuted} claims cluster into five lessons:
+\begin{enumerate}\setlength\itemsep{2pt}
+  \item A neural network cannot speed up a step faster than the network itself (\texttt{U-FNO} on fast sweeps, \texttt{KPCN}, \texttt{NeDO} MLP, and \texttt{Path~B} on 0.9\,ms RT-Core shadow rays).
+  \item Hard skipping breaks temporal reuse, whereas unbiased control variates preserve it.
+  \item Noisy bilateral guides symmetrically trap fireflies (\texttt{exp\_034b}).
+  \item $2\times 2$ confound checks catch accidental misattribution (\texttt{exp\_039a}, \texttt{exp\_041a}).
+  \item Reference flaws (\texttt{512-spp} noise, frosted $\alpha\ge 0.012$ clamps, \texttt{oct16} FP16 decode) masquerade as renderer bugs until probed at the pixel level.
+\end{enumerate}
 
 \paragraph{Open limits.} Full-quality \texttt{Path~A} (\texttt{W12\_s2\_Chkr}) runs 23.89\,ms internal / 22.32\,ms external (42--45 FPS), below a locked 60 FPS; \texttt{T9} hits 18.66 / 16.49\,ms. Dark corner views \texttt{FireMirrorsRoom~v1/v2} stay at \texttt{e\_ratio}=0.625--0.699 across all real-time arms. Saved runs across \texttt{exp\_011}--\texttt{exp\_042} record \texttt{git\_dirty=true}, and \texttt{exp\_039b} covers four families (\textsc{Observed}). Mirror PSR stays off until reflected \texttt{wo} is stored instead of rewriting \texttt{g\_pos\_t}. The largest remaining millisecond target is \texttt{nrc\_eval} (11.37\,ms, 47.6\% of the frame), not binary shadow rays or the 0.9\,ms spatial filter.
 
-\section*{Reproducibility}
-All 53 \texttt{results/exp\_*} directories contain \texttt{PREREG.md}, and 48 contain \texttt{results.json}. Figures and charts in \texttt{docs/figures/} are regenerated by \texttt{scripts/build\_report\_figures.py} with provenance logged in \texttt{figure\_data\_manifest.json}. Build instructions and viewer keys live in \texttt{README.md}.
+\paragraph{Reproducibility.} All 53 \texttt{results/exp\_*} directories contain \texttt{PREREG.md}, and 48 contain \texttt{results.json}. Charts and zoomed crops in \texttt{docs/figures/} are regenerated by \texttt{scripts/build\_report\_figures.py} with provenance logged in \texttt{figure\_data\_manifest.json}. Build instructions and live viewer controls live in \texttt{README.md}, and the full 53-directory appendix sits in \texttt{docs/TECH\_REPORT\_NLO.md}.
 
-\begin{thebibliography}{14}
-\bibitem{muller2021} T. M\"uller, F. Rousselle, J. Nov\'ak, and A. Keller, ``Real-time neural radiance caching for path tracing,'' \emph{ACM TOG (SIGGRAPH)}, 2021.
-\bibitem{muller2022} T. M\"uller, A. Evans, C. Schied, and A. Keller, ``Instant neural graphics primitives with a multiresolution hash encoding,'' \emph{ACM TOG (SIGGRAPH)}, 2022.
-\bibitem{bitterli2020} B. Bitterli et al., ``Spatiotemporal reservoir resampling for real-time ray tracing with direct lighting,'' \emph{ACM TOG (SIGGRAPH)}, 2020.
+% ====================================================================
+% DEDICATED FINAL PAGE: REFERENCES ONLY (SINGLE COLUMN)
+% ====================================================================
+\clearpage
+\onecolumn
+\begin{thebibliography}{14}\setlength{\itemsep}{11pt}\setlength{\parskip}{0pt}
+\bibitem{muller2021} T. M\"uller, F. Rousselle, J. Nov\'ak, and A. Keller, ``Real-time neural radiance caching for path tracing,'' \emph{ACM Transactions on Graphics (SIGGRAPH)}, 2021.
+\bibitem{muller2022} T. M\"uller, A. Evans, C. Schied, and A. Keller, ``Instant neural graphics primitives with a multiresolution hash encoding,'' \emph{ACM Transactions on Graphics (SIGGRAPH)}, 2022.
+\bibitem{bitterli2020} B. Bitterli et al., ``Spatiotemporal reservoir resampling for real-time ray tracing with direct lighting,'' \emph{ACM Transactions on Graphics (SIGGRAPH)}, 2020.
 \bibitem{ouyang2021} Y. Ouyang et al., ``ReSTIR GI: Path resampling for real-time path tracing,'' \emph{Computer Graphics Forum (HPG)}, 2021.
-\bibitem{schied2017} C. Schied et al., ``Spatiotemporal variance-guided filtering: Real-time reconstruction for path-traced global illumination,'' \emph{HPG}, 2017.
-\bibitem{zhdan2021} D. Zhdan, ``ReBLUR: A hierarchical recurrent denoiser,'' Ch.~49 in \emph{Ray Tracing Gems II}, Apress, 2021.
-\bibitem{bako2017} S. Bako et al., ``Kernel-predicting convolutional networks for denoising Monte Carlo renderings,'' \emph{ACM TOG (SIGGRAPH)}, 2017.
+\bibitem{schied2017} C. Schied et al., ``Spatiotemporal variance-guided filtering: Real-time reconstruction for path-traced global illumination,'' \emph{High-Performance Graphics (HPG)}, 2017.
+\bibitem{zhdan2021} D. Zhdan, ``ReBLUR: A hierarchical recurrent denoiser,'' Chapter~49 in \emph{Ray Tracing Gems II}, Apress, 2021.
+\bibitem{bako2017} S. Bako et al., ``Kernel-predicting convolutional networks for denoising Monte Carlo renderings,'' \emph{ACM Transactions on Graphics (SIGGRAPH)}, 2017.
 \bibitem{karis2014} B. Karis, ``High-quality temporal supersampling,'' \emph{SIGGRAPH Advances in Real-Time Rendering in Games}, 2014.
 \bibitem{panteleev2020} A. Panteleev, ``Rendering perfect reflections and refractions in path-traced games,'' \emph{NVIDIA Technical Blog}, Aug.~2020.
 \bibitem{turquin2019} E. Turquin, ``Practical multiple scattering compensation for microfacet models,'' \emph{ILM Technical Memo}, 2019.
 \bibitem{back2023} J. Back, B.-S. Hua, T. Hachisuka, and B. Moon, ``Input-dependent uncorrelated weighting for Monte Carlo denoising,'' \emph{SIGGRAPH Asia}, 2023.
 \bibitem{boksansky2025} J. Bok\v{s}ansk\'y and D. Meister, ``Neural visibility cache for real-time light sampling,'' \emph{arXiv:2506.05930}, 2025.
 \bibitem{zhou2026} J. Zhou, C. Zhou, J. Cao, M. Macklin, and A. He Chen, ``Neural deformable optimizer,'' \emph{arXiv preprint}, 2026.
-\bibitem{li2021} Z. Li et al., ``Fourier neural operator for parametric partial differential equations,'' \emph{ICLR}, 2021.
+\bibitem{li2021} Z. Li et al., ``Fourier neural operator for parametric partial differential equations,'' \emph{International Conference on Learning Representations (ICLR)}, 2021.
 \end{thebibliography}
 
 \end{document}
