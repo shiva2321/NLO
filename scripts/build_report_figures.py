@@ -49,6 +49,7 @@ plt.rcParams.update({
     "savefig.facecolor": "white",
     "savefig.dpi": 200,
     "savefig.bbox": "tight",
+    "savefig.pad_inches": 0.16,
 })
 
 
@@ -467,7 +468,8 @@ def make_exp042_pareto(manifest: dict) -> None:
     fig.suptitle("Path A vs Path B (Online NVC) Speed–Quality Trade-off (RTX 3060, 1280×720)",
                  y=1.02, fontsize=11.5, fontweight="bold")
     fig.tight_layout()
-    fig.savefig(OUT / "chart_exp042_pareto.png")
+    # Slightly widen subplot padding so suptitle never crowds top border
+    fig.savefig(OUT / "chart_exp042_pareto.png", pad_inches=0.22)
     plt.close(fig)
     manifest["exp042_pareto"] = {
         k: {
@@ -541,6 +543,104 @@ def make_pipeline_arch() -> None:
     plt.close(fig)
 
 
+def _crop_quad(im: Image.Image, row: int, col: int, header_top: int, bar_h: int, gap_x: int, gap_y: int, fx0: float, fy0: float, fx1: float, fy1: float) -> Image.Image:
+    W, H = im.size
+    pw = (W - gap_x) // 2
+    ph = (H - header_top - 2 * bar_h - gap_y) // 2
+    px = col * (pw + gap_x)
+    py = header_top + row * (ph + bar_h + gap_y) + bar_h
+    box = (
+        int(round(px + fx0 * pw)),
+        int(round(py + fy0 * ph)),
+        int(round(px + fx1 * pw)),
+        int(round(py + fy1 * ph)),
+    )
+    return im.crop(box)
+
+
+def _compose_strip(rows_data: list[tuple[str, list[tuple[str, Image.Image]]]], dst_name: str, cell_w: int = 360, cell_h: int = 240) -> dict:
+    from PIL import ImageDraw, ImageFont
+    n_cols = len(rows_data[0][1])
+    n_rows = len(rows_data)
+    pad = 10
+    lbl_h = 28
+    row_lbl_h = 24
+    W = pad + n_cols * (cell_w + pad)
+    H = pad + n_rows * (row_lbl_h + lbl_h + cell_h + pad)
+    canvas = Image.new("RGB", (W, H), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    try:
+        font_b = ImageFont.truetype("C:/Windows/Fonts/arialbd.ttf", 14)
+        font_r = ImageFont.truetype("C:/Windows/Fonts/arial.ttf", 13)
+    except Exception:
+        font_b = ImageFont.load_default()
+        font_r = font_b
+
+    y = pad
+    for row_title, cells in rows_data:
+        draw.text((pad, y + 3), row_title, fill=(15, 23, 42), font=font_b)
+        y += row_lbl_h
+        for c, (caption, crop) in enumerate(cells):
+            x = pad + c * (cell_w + pad)
+            # Cover-resize preserving aspect ratio
+            cw, ch = crop.size
+            scale = max(cell_w / cw, cell_h / ch)
+            rw, rh = int(round(cw * scale)), int(round(ch * scale))
+            rsz = crop.resize((rw, rh), Image.Resampling.LANCZOS)
+            ox, oy = (rw - cell_w) // 2, (rh - cell_h) // 2
+            panel = rsz.crop((ox, oy, ox + cell_w, oy + cell_h))
+            draw.rectangle([x - 1, y + lbl_h - 1, x + cell_w, y + lbl_h + cell_h], outline=(203, 213, 225), width=1)
+            canvas.paste(panel, (x, y + lbl_h))
+            draw.text((x + 2, y + 6), caption, fill=(30, 41, 59), font=font_r)
+        y += lbl_h + cell_h + pad
+
+    dst = OUT / dst_name
+    canvas.save(dst, "JPEG", quality=92, optimize=True)
+    return {"output": f"docs/figures/{dst_name}", "saved_size": list(canvas.size), "bytes": dst.stat().st_size}
+
+
+def make_zoom_crops(manifest: dict) -> None:
+    fm39 = Image.open(ROOT / "results/exp_039b_external_2k_gen/renders/FireMirrorsRoom_compare_2x2.png").convert("RGB")
+    fm41 = Image.open(ROOT / "results/exp_041b_true_mirror_ggx/renders/FireMirrorsRoom_v0_trueggx.png").convert("RGB")
+    ch42 = Image.open(ROOT / "results/exp_042_path_b_nvc/renders/CyberHallPBR_nvc_2k.png").convert("RGB")
+    sp42 = Image.open(ROOT / "results/exp_042_path_b_nvc/renders/CrytekSponza_nvc_2k.png").convert("RGB")
+
+    # exp_039b layout (1950x1256): top header ~50, per-panel bar ~32, 2x2 of ~960x540
+    # exp_041b / exp_042 layout (1280x764): 2x2 of 640x360 with 22px bar above each row
+    fm_rows = [
+        ("A. Right tilted mirror crop (confetti vs. frosted clamp vs. true GGX alpha_min = 0.001)", [
+            ("exp_039b u18 (old clamp)", _crop_quad(fm39, 1, 0, 50, 32, 10, 10, 0.67, 0.24, 0.89, 0.82)),
+            ("exp_041b OldRef (alpha>=0.012)", _crop_quad(fm41, 0, 1, 0, 22, 0, 0, 0.67, 0.24, 0.89, 0.82)),
+            ("exp_041b TrueRef (alpha>=0.001)", _crop_quad(fm41, 0, 0, 0, 22, 0, 0, 0.67, 0.24, 0.89, 0.82)),
+            ("Base_TrueGGX_u18 (no PSR)", _crop_quad(fm41, 1, 0, 0, 22, 0, 0, 0.67, 0.24, 0.89, 0.82)),
+        ]),
+        ("B. Left mirror bottom-edge crop (349.29 HDR streak caused by PSR overwriting g_pos_t)", [
+            ("exp_041b TrueRef (alpha>=0.001)", _crop_quad(fm41, 0, 0, 0, 22, 0, 0, 0.09, 0.36, 0.36, 0.90)),
+            ("exp_041b OldRef (alpha>=0.012)", _crop_quad(fm41, 0, 1, 0, 22, 0, 0, 0.09, 0.36, 0.36, 0.90)),
+            ("Base_TrueGGX_u18 (clean)", _crop_quad(fm41, 1, 0, 0, 22, 0, 0, 0.09, 0.36, 0.36, 0.90)),
+            ("PSR_TrueGGX_u18 (streak bug)", _crop_quad(fm41, 1, 1, 0, 22, 0, 0, 0.09, 0.36, 0.36, 0.90)),
+        ]),
+    ]
+    z1 = _compose_strip(fm_rows, "fig_zoom_firemirrors.jpg", cell_w=310, cell_h=230)
+
+    ab_rows = [
+        ("A. CyberHallPBR hex neon ceiling (exp_042, 2048-spp TrueRef)", [
+            ("TrueRef 2048-spp", _crop_quad(ch42, 0, 0, 0, 22, 0, 0, 0.14, 0.01, 0.86, 0.42)),
+            ("PathA_CompactRS (24.9 ms)", _crop_quad(ch42, 0, 1, 0, 22, 0, 0, 0.14, 0.01, 0.86, 0.42)),
+            ("PathB_NVC_Both (26.5 ms)", _crop_quad(ch42, 1, 0, 0, 22, 0, 0, 0.14, 0.01, 0.86, 0.42)),
+            ("ReBLUR_m17 (29.3 ms)", _crop_quad(ch42, 1, 1, 0, 22, 0, 0, 0.14, 0.01, 0.86, 0.42)),
+        ]),
+        ("B. CrytekSponza left blue curtain & arch (exp_042, 2048-spp TrueRef)", [
+            ("TrueRef 2048-spp", _crop_quad(sp42, 0, 0, 0, 22, 0, 0, 0.00, 0.16, 0.46, 0.88)),
+            ("PathA_CompactRS (24.1 ms)", _crop_quad(sp42, 0, 1, 0, 22, 0, 0, 0.00, 0.16, 0.46, 0.88)),
+            ("PathB_NVC_Both (24.7 ms)", _crop_quad(sp42, 1, 0, 0, 22, 0, 0, 0.00, 0.16, 0.46, 0.88)),
+            ("ReBLUR_m17 (30.4 ms)", _crop_quad(sp42, 1, 1, 0, 22, 0, 0, 0.00, 0.16, 0.46, 0.88)),
+        ]),
+    ]
+    z2 = _compose_strip(ab_rows, "fig_zoom_cyberhall_sponza.jpg", cell_w=310, cell_h=205)
+    manifest["curated_renders"].extend([z1, z2])
+
+
 def main() -> None:
     manifest: dict = {"charts": [], "curated_renders": []}
     make_claims_tally(manifest)
@@ -562,6 +662,7 @@ def main() -> None:
     ]
     for src, dst in curated:
         manifest["curated_renders"].append(save_curated_jpg(src, dst))
+    make_zoom_crops(manifest)
 
     (OUT / "figure_data_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     total_mb = sum(p.stat().st_size for p in OUT.iterdir() if p.is_file()) / 1048576

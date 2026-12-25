@@ -24,7 +24,7 @@ On a single RTX 3060 at 1280×720 with no offline weights, the engine exposes tw
 | **Classical `ReBLUR_Fixed_MIS` (`m17`)** | Baseline (`exp_042`) | 26.83 / 24.28 ms | 0.7881 / 0.8883 | 0.3312 / 0.0937 | Reference classical baseline |
 | **Null `BlindZero_u18` (`exp_042`)** | Zeroed neural cache control | 16.53 / 14.06 ms | 0.7527 / 0.8829 | 0.1765 / 0.0641 | Confirms N-BSRF cache contributes load-bearing transport |
 
-*Internal `int` = `TEST_SEEDS_EXP25` (n = 40 at `512-spp`, 10-scene diagnostic at `2048-spp`). External `ext` = `exp_039b` (4 unseen `.obj/.mtl` families × 5 views = n = 20 at `2048-spp`). Because `exp_039b`–`exp_042` use mixed or 4-family suites (and dirty working trees during runs), those claims sit at `OBSERVED` rather than `REPRODUCED` or `CONTROLLED`.*
+*Internal `int` = `TEST_SEEDS_EXP25` (n = 40 at `512-spp`, 10-scene diagnostic at `2048-spp`). External `ext` = `exp_039b` (4 unseen `.obj/.mtl` families × 5 views = n = 20 at `2048-spp`). `ReBLUR_Fixed_MIS` (`m17`) and `Muller-2021` (`m11`) are faithful in-engine CUDA re-implementations, not official vendor SDK binaries. The ~1.56 ms difference between `exp_040b` (`23.89 ms`) and `exp_042` (`22.33 ms`) reflects run-to-run GPU power/VRAM state (`ReBLUR` shifted identically, `28.42 → 26.83 ms` int), not `α_min = 0.001` (`+0.014 ms` in `exp_041b`). Because `exp_039b`–`exp_042` use mixed or 4-family suites (and dirty working trees during runs), those claims sit at `OBSERVED` rather than `REPRODUCED` or `CONTROLLED`.*
 
 The honest summary across all 53 experiment directories is straightforward:
 
@@ -45,7 +45,7 @@ Four new `.obj/.mtl` scenes were tested in `exp_039b` with zero tuning and clean
 ### Fixing mirror frosting vs the PSR bug (`FireMirrorsRoom`, `exp_041b`)
 Lowering eight legacy GGX roughness clamps from `α ≥ 0.012` to `α ≥ 0.001` cleared the frosted mirror mismatch without PSR (`18/20` wins on `tm_mse`, `hdr_mse`, `tm_ssim`, `20/20` on `grad_l1`, `+0.014 ms`). The bottom-right panel shows why 2-bounce Mirror PSR stayed off by default: rewriting `g_pos_t` made downstream ReSTIR use the wrong view vector, creating a bright streak on the left mirror edge (`C121 REFUTED`).
 
-![FireMirrorsRoom true-mirror GGX vs PSR comparison](docs/figures/fig_firemirrors_trueggx.jpg)
+![Zoomed FireMirrorsRoom crops: confetti vs frosted clamp vs true GGX vs PSR edge streak](docs/figures/fig_zoom_firemirrors.jpg)
 
 ### Path A vs Path B speed–quality trade-off (`exp_042`)
 

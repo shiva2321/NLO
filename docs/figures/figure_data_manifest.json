@@ -98,6 +98,22 @@
         764
       ],
       "bytes": 420012
+    },
+    {
+      "output": "docs/figures/fig_zoom_firemirrors.jpg",
+      "saved_size": [
+        1290,
+        594
+      ],
+      "bytes": 146260
+    },
+    {
+      "output": "docs/figures/fig_zoom_cyberhall_sponza.jpg",
+      "saved_size": [
+        1290,
+        544
+      ],
+      "bytes": 219921
     }
   ],
   "claims_tally": {
